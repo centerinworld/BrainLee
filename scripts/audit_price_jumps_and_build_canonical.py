@@ -11,7 +11,9 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
+# The workspace root has a legacy config.py; force runtime imports so this
+# price audit uses the PostgreSQL primary regardless of cwd.
+if not sys.path or sys.path[0] != str(ROOT):
     sys.path.insert(0, str(ROOT))
 
 from config import IS_POSTGRES  # noqa: E402
@@ -58,9 +60,9 @@ def _iso(raw: str) -> str:
     return value if "-" in value else f"{value[:4]}-{value[4:6]}-{value[6:8]}"
 
 
-def run(conn: sqlite3.Connection, rebuild: bool = True) -> dict:
+def run(conn: sqlite3.Connection, rebuild: bool = True, persist: bool = True) -> dict:
     conn.row_factory = sqlite3.Row
-    if rebuild:
+    if rebuild and persist:
         # --classify-only(2026-09-28): 뷰 재생성은 price_history를 수 분간 배타 잠금한다.
         # 기업행위 확정 직후처럼 분류만 다시 계산하면 될 때는 기존 뷰를 그대로 쓴다.
         native_script(conn, DDL)
@@ -210,11 +212,12 @@ def run(conn: sqlite3.Connection, rebuild: bool = True) -> dict:
                         action["event_type"] if action else None,
                         (action["evidence_report_name"] if action else None) or (disclosure["report_nm"] if disclosure else None),
                         evidence,now))
-    # The audit is a snapshot of current jumps. Backfills can remove old jumps,
-    # so stale audit rows must not survive a rebuild.
-    conn.execute("DELETE FROM price_jump_audit")
-    conn.executemany(
-        """INSERT INTO price_jump_audit
+    if persist:
+        # The audit is a snapshot of current jumps. Backfills can remove old jumps,
+        # so stale audit rows must not survive a rebuild.
+        conn.execute("DELETE FROM price_jump_audit")
+        conn.executemany(
+            """INSERT INTO price_jump_audit
            (stock_code,event_date,previous_date,previous_close,event_close,price_ratio,
             public_previous_close,public_event_close,public_price_ratio,classification,return_usable,
             matched_event_type,matched_report_name,evidence,audited_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
@@ -224,13 +227,22 @@ def run(conn: sqlite3.Connection, rebuild: bool = True) -> dict:
            public_price_ratio=excluded.public_price_ratio,classification=excluded.classification,
            return_usable=excluded.return_usable,matched_event_type=excluded.matched_event_type,
            matched_report_name=excluded.matched_report_name,evidence=excluded.evidence,audited_at=excluded.audited_at""",
-        records,
-    )
-    conn.commit()
-    from price_jump_rules import apply_market_move_rule
-    market_moves = apply_market_move_rule(conn)
+            records,
+        )
+        conn.commit()
+        from price_jump_rules import apply_market_move_rule
+        market_moves = apply_market_move_rule(conn)
+        # apply_market_move_rule() can promote raw-source-confirmed rows after the
+        # initial records list was built. Count the persisted post-rule state so
+        # the audit JSON cannot report a stale usable-row count.
+        usable_after_rules = conn.execute(
+            "SELECT COUNT(*) FROM price_jump_audit WHERE return_usable=1"
+        ).fetchone()[0]
+    else:
+        market_moves = {"persisted": False, "reason": "read_only_classify"}
+        usable_after_rules = sum(1 for record in records if record[9] == "raw_source_confirmed_jump_review" and record[10])
     result = {"audited_jumps": len(records), "classifications": dict(counts), "market_move_rule": market_moves,
-              "return_usable_jumps": sum(r[10] for r in records), "audited_at": now,
+              "return_usable_jumps": int(usable_after_rules), "audited_at": now,
               "database_backend": "postgresql" if IS_POSTGRES else "sqlite"}
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -241,8 +253,9 @@ def run(conn: sqlite3.Connection, rebuild: bool = True) -> dict:
 if __name__ == "__main__":
     if "--require-postgres" in sys.argv and not IS_POSTGRES:
         raise RuntimeError("price jump audit requires PostgreSQL, but SQLite routing is active")
-    conn = connect_stock_db(timeout=1800)
+    classify_only = "--classify-only" in sys.argv
+    conn = connect_stock_db(timeout=1800, readonly=classify_only)
     try:
-        print(json.dumps(run(conn, rebuild="--classify-only" not in sys.argv), ensure_ascii=False, indent=2))
+        print(json.dumps(run(conn, rebuild=not classify_only, persist=not classify_only), ensure_ascii=False, indent=2))
     finally:
         conn.close()

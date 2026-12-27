@@ -153,7 +153,7 @@ def fetch_ohlcv(code, start_yyyymmdd, end_yyyymmdd, token):
             "FID_INPUT_DATE_1":       cursor_start.strftime("%Y%m%d"),
             "FID_INPUT_DATE_2":       cursor_end.strftime("%Y%m%d"),
             "FID_PERIOD_DIV_CODE":    "D",
-            "FID_ORG_ADJ_PRC":        "0",   # itemchartprice: 0=수정주가, 1=원주가
+            "FID_ORG_ADJ_PRC":        "1",   # itemchartprice: 0=수정주가, 1=원주가 (price_history 정본=KRX 원주가)
         }
 
         data = {}
@@ -199,9 +199,12 @@ def fetch_ohlcv(code, start_yyyymmdd, end_yyyymmdd, token):
                 time.sleep(0.5 * (attempt + 1))
         else:
             log.warning(
-                "[KIS] %s 불완전 응답 3회: %s",
+                "[KIS] code=%s period=%s~%s 불완전 응답 3회 rt_cd=%s msg_cd=%s msg1=%s rows=%d",
                 code,
+                start_yyyymmdd, end_yyyymmdd,
+                data.get("rt_cd", ""), data.get("msg_cd", ""),
                 data.get("msg1", "거래량 양수/거래대금 0"),
+                len(rows),
             )
             return result
 
@@ -244,7 +247,7 @@ def save_batch(records, conn):
     for row in records:
         grouped[row[0]].append(row[1:7])
     accepted = {code for code, rows in grouped.items()
-                if gate_price_batch(conn, code, rows, 'kis_itemchart_adjusted_0', provisional_days=PROVISIONAL_DAYS)}
+                if gate_price_batch(conn, code, rows, 'kis_itemchart_unadjusted_1', provisional_days=PROVISIONAL_DAYS)}
     ins = upd = 0
     for (code, date_iso, o, h, l, c, v, trade_amount) in records:
         if code not in accepted:

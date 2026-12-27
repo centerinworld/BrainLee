@@ -19,6 +19,7 @@ import collections
 import gzip
 import importlib.util
 import json
+import math
 import subprocess
 import sys
 from datetime import datetime
@@ -30,6 +31,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts" / "review"))
 from db_compat import connect_primary_db  # noqa: E402
+from write_protection import safe_update  # noqa: E402
 import fin_norm as fn  # noqa: E402 — 정규화 정의 한 곳(2026-10-10)
 raw = fn._extract
 dkey = fn.dart_key
@@ -48,6 +50,21 @@ _c = {}
 
 
 _judge = None
+
+
+def _backup_rows(conn, source, backup, ids, run_id):
+    """Copy rows by the columns shared with an older backup table."""
+    source_cols = [d[0] for d in conn.execute(f"SELECT * FROM {source} WHERE false").description]
+    backup_cols = [d[0] for d in conn.execute(f"SELECT * FROM {backup} WHERE false").description]
+    data_cols = [c for c in source_cols if c in backup_cols and c != "run_id"]
+    if "run_id" not in backup_cols:
+        raise RuntimeError(f"backup table {backup} lacks run_id")
+    placeholders = ",".join("?" * len(ids))
+    conn.execute(
+        f"INSERT INTO {backup} ({','.join(data_cols)},run_id) "
+        f"SELECT {','.join(data_cols)}, ? FROM {source} WHERE id IN ({placeholders})",
+        [run_id] + list(ids),
+    )
 
 
 def seibro_proxy(code, y, q, fs, f, ver_all):
@@ -108,7 +125,8 @@ def main():
                     r3 = (cum - prev) if (cum is not None and prev is not None) else None
                     if not (rc or rp):
                         r3 = None  # 재작성 원문이 관여하지 않으면 이 스크립트 대상 아님
-                if r3 is None:
+                if r3 is None or not math.isfinite(r3) or not math.isfinite(fg) or (cum is not None and not math.isfinite(cum)):
+                    # NaN passes abs(...) > TOL checks silently; never plan a non-finite value (11-17 *_q NaN)
                     st[f"{tbl[:3]} 재작성 값 없음"] += 1
                     continue
                 for row in rows:
@@ -146,11 +164,13 @@ def main():
             ids = sorted({p[1] for p in ps})
             for i in range(0, len(ids), 1000):
                 part = ids[i:i + 1000]
-                conn.execute(f"INSERT INTO {bk} SELECT *, ? FROM {tbl} WHERE id IN ({','.join('?' * len(part))})", [run_id] + part)
-                conn.execute(f"UPDATE {tbl} SET data_source=COALESCE(data_source,'')||? WHERE id IN ({','.join('?' * len(part))}) AND COALESCE(data_source,'') NOT LIKE ?",
-                             [TAG] + part + [f"%{TAG}%"])
+                _backup_rows(conn, tbl, bk, part, run_id)
             for _, rid, code, y, q, fs, col, old, new, lab in ps:
-                conn.execute(f"UPDATE {tbl} SET {col}=?, updated_at=? WHERE id=?", (new, now, rid))
+                safe_update(conn, tbl, int(rid), {col: new}, writer=__name__)
+            for rid in ids:
+                current_source = conn.execute(f"SELECT data_source FROM {tbl} WHERE id=?", (rid,)).fetchone()[0]
+                if TAG not in str(current_source or ""):
+                    safe_update(conn, tbl, int(rid), {"data_source": f"{current_source or ''}{TAG}"}, writer=__name__)
             conn.execute(f"SELECT setval('{log}_id_seq', (SELECT COALESCE(MAX(id),1) FROM {log}))")
             conn.executemany(f"""INSERT INTO {log}(fixed_at,row_id,stock_code,year,quarter,is_annual,report_type,field_name,old_value,new_value,fix_rule,source,run_id)
                                  VALUES (?,?,?,?,?,0,?,?,?,?,?,?,?)""",

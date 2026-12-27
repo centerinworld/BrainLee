@@ -1176,8 +1176,8 @@ def get_macro_signal_backtests(limit: int = Query(50, ge=1, le=200), passed_only
         summary_row = conn.execute(
             """
             SELECT COUNT(*) AS total,
-                   SUM(pass_flag=1) AS passed,
-                   SUM(promotion_status='promoted') AS promoted,
+                   SUM(CASE WHEN pass_flag=1 THEN 1 ELSE 0 END) AS passed,
+                   SUM(CASE WHEN promotion_status='promoted' THEN 1 ELSE 0 END) AS promoted,
                    SUM(observation_count) AS observations
             FROM macro_signal_backtest_results
             WHERE run_id=?

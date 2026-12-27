@@ -108,7 +108,7 @@ def main() -> None:
                SUM(CASE WHEN put_option_date IS NOT NULL AND put_option_date != '' THEN 1 ELSE 0 END) AS put_rows,
                MIN(disclosed_at) AS min_date,
                MAX(disclosed_at) AS max_date
-        FROM dilution_events
+        FROM dilution_events_current
         GROUP BY event_type
         ORDER BY rows DESC
         """,
@@ -124,7 +124,7 @@ def main() -> None:
         SELECT COALESCE(data_source,'') AS data_source,
                COUNT(*) AS rows,
                SUM(CASE WHEN issue_amount IS NOT NULL AND issue_amount > 0 THEN 1 ELSE 0 END) AS amount_rows
-        FROM dilution_events
+        FROM dilution_events_current
         GROUP BY COALESCE(data_source,'')
         ORDER BY rows DESC
         """,
@@ -138,7 +138,7 @@ def main() -> None:
         SELECT COALESCE(risk_amount_status, 'unclassified') AS risk_amount_status,
                COUNT(*) AS rows,
                COUNT(DISTINCT stock_code) AS stocks
-        FROM dilution_events
+        FROM dilution_events_current
         GROUP BY COALESCE(risk_amount_status, 'unclassified')
         ORDER BY rows DESC
         """,
@@ -149,7 +149,7 @@ def main() -> None:
         SELECT COALESCE(risk_event_bucket, 'unclassified') AS risk_event_bucket,
                COUNT(*) AS rows,
                COUNT(DISTINCT stock_code) AS stocks
-        FROM dilution_events
+        FROM dilution_events_current
         GROUP BY COALESCE(risk_event_bucket, 'unclassified')
         ORDER BY rows DESC
         """,
@@ -159,7 +159,7 @@ def main() -> None:
         conn,
         """
         SELECT stock_code, stock_name, event_type, disclosed_at, report_nm, data_source, rcept_no
-        FROM dilution_events
+        FROM dilution_events_current
         WHERE event_type IN ('CB','BW','EB','RIGHTS','RIGHTS_BONUS')
           AND (issue_amount IS NULL OR issue_amount <= 0)
         ORDER BY disclosed_at DESC

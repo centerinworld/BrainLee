@@ -45,8 +45,10 @@ from run_registry import register_artifact, registry as selected_registry, deriv
 STRATEGY_TO_LIVE_KEY = {
     "contract_momentum": "v_contract_momentum",  # 2026-08-09~ 이미 운영 중
     "golden_cross": "v_gc",                       # 2026-07-09~ 이미 운영 중
-    # sector_focus/v5/v10: 아직 실제 실행 인프라 자체가 없음(routes/trend.py에
-    # 해당 없음) — 계좌가 생기기 전까지는 매핑하지 않는다(허위 PENDING 대신 미포함).
+    # 독립 슬리브 후보 구성요소도 실시간 peak_holding 계좌가 존재할 때만
+    # 평가한다. 계좌가 없으면 첫 진입일/거래수가 없어 fail-closed PENDING이 된다.
+    "v2": "sc_v2",
+    "sector_focus": "sc_sector_focus",
 }
 
 MIN_DAYS_LIVE = 60          # 최소 운용기간(일)

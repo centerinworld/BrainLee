@@ -24,7 +24,9 @@ import collections
 import csv
 import io
 import json
+import math
 import random
+import re
 import sys
 import time
 import zipfile
@@ -35,8 +37,11 @@ import requests
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-import config  # noqa: E402
-from db_compat import connect_primary_db  # noqa: E402
+from statement_account_labels import TAX_EXPENSE_LABELS  # noqa: E402
+try:  # Pure row extraction must not require production API secrets.
+    import config  # noqa: E402
+except EnvironmentError:  # pragma: no cover - exercised only outside collection runs
+    config = None
 
 OUT = ROOT / "research_outputs" / "financial_rereview_20261002"
 REPRT = {0: "11011", 1: "11013", 2: "11012", 3: "11014"}
@@ -46,7 +51,20 @@ QUARTERLY = ((2025, 1), (2025, 2), (2025, 3), (2026, 1), (2026, 2))
 IDS = {
     "revenue": ["ifrs-full_Revenue"],
     "operating_profit": ["dart_OperatingIncomeLoss"],
+    "gross_profit": ["ifrs-full_GrossProfit", "ifrs_GrossProfit"],
+    "cost_of_sales": ["ifrs-full_CostOfSales", "ifrs_CostOfSales"],
+    "pretax_income": ["ifrs-full_ProfitLossBeforeTax", "ifrs_ProfitLossBeforeTax", "dart_ProfitLossBeforeTax"],
+    "discontinued_ops_income": ["ifrs-full_ProfitLossFromDiscontinuedOperations",
+                                "ifrs_ProfitLossFromDiscontinuedOperations",
+                                "dart_ProfitLossFromDiscontinuedOperations"],
+    "tax_expense": ["ifrs-full_IncomeTaxExpenseContinuingOperations", "ifrs-full_IncomeTaxExpenseBenefit",
+                    "ifrs-full_IncomeTaxExpense", "dart_IncomeTaxExpense"],
+    # Interest coverage must use an IS/CIS expense line.  Cash-flow interest
+    # add-backs and the aggregate FinanceCosts line are intentionally excluded.
+    "interest_expense": ["ifrs-full_InterestExpense", "dart_InterestExpenseFinanceExpense",
+                          "dart_InterestExpense"],
     "ni_total": ["ifrs-full_ProfitLoss"],
+    "ni_continuing": ["ifrs-full_ProfitLossFromContinuingOperations"],
     "ni_parent": ["ifrs-full_ProfitLossAttributableToOwnersOfParent"],
     "total_assets": ["ifrs-full_Assets"],
     "total_liabilities": ["ifrs-full_Liabilities"],
@@ -70,7 +88,17 @@ IDS = {
 NAMES = {
     "revenue": {"매출액", "수익(매출액)", "영업수익", "매출", "영업수익(매출액)", "매출액(영업수익)"},  # 10-12: 085810 영업수익(매출액)
     "operating_profit": {"영업이익", "영업이익(손실)", "영업손실"},
+    "gross_profit": {"매출총이익", "매출총이익(손실)", "매출총손익"},
+    "cost_of_sales": {"매출원가", "매출원가(손실)"},
+    "pretax_income": {"법인세비용차감전계속사업이익", "법인세비용차감전계속사업이익(손실)",
+                      "법인세차감전순이익", "법인세차감전순이익(손실)",
+                      "법인세비용차감전순이익", "법인세비용차감전순이익(손실)",
+                      "법인세비용차감전이익", "법인세비용차감전이익(손실)", "세전이익", "세전손익"},
+    "discontinued_ops_income": {"중단영업이익", "중단영업이익(손실)", "중단영업손익", "중단영업손실"},
+    "tax_expense": TAX_EXPENSE_LABELS,
+    "interest_expense": {"이자비용", "이자비용(금융비용)", "금융비용중이자비용"},
     "ni_total": {"당기순이익", "당기순이익(손실)", "분기순이익", "분기순이익(손실)", "반기순이익", "반기순이익(손실)"},
+    "ni_continuing": {"계속영업이익", "계속영업이익(손실)", "계속영업손익", "계속영업손실"},
     "depreciation": {"감가상각비", "유형자산감가상각비"},
     # 2026-10-03: 2016~2018 공시는 재무상태표 총계에도 표준 ID가 없는 경우가 많다(정확 일치만 — '자본과부채총계' 등 배제).
     "total_assets": {"자산총계"},
@@ -89,23 +117,49 @@ NAMES = {
     "fcf": {"재무활동현금흐름", "재무활동으로인한현금흐름", "재무활동으로인한순현금흐름", "재무활동으로인한순현금흐름액", "재무활동순현금흐름",
             "재무활동순현금흐름합계", "재무활동으로인한순현금흐름합계", "재무활동순현금흐름유입(유출)", "재무활동으로부터의순현금유입(유출)"},
 }
-SJ = {"revenue": ("IS", "CIS"), "operating_profit": ("IS", "CIS"), "ni_total": ("IS", "CIS"), "ni_parent": ("IS", "CIS"),
+SJ = {"revenue": ("IS", "CIS"), "operating_profit": ("IS", "CIS"),
+      "gross_profit": ("IS", "CIS"), "cost_of_sales": ("IS", "CIS"),
+      "pretax_income": ("IS", "CIS"), "discontinued_ops_income": ("IS", "CIS"),
+      "tax_expense": ("IS", "CIS"),
+      "interest_expense": ("IS", "CIS"),
+      "ni_total": ("IS", "CIS"), "ni_continuing": ("IS", "CIS"), "ni_parent": ("IS", "CIS"),
       "total_assets": ("BS",), "total_liabilities": ("BS",), "equity_total": ("BS",), "equity_parent": ("BS",),
       "ocf": ("CF",), "icf": ("CF",), "fcf": ("CF",), "capex": ("CF",), "capex_intangible": ("CF",), "capex_cip": ("CF",), "inventory": ("BS",), "depreciation": ("CF",)}
 
 
 def num(s):
-    s = (s or "").replace(",", "").strip()
+    # DART JSON is normally text, but some cached/envelope responses contain
+    # numeric JSON values. Treat only scalar numbers/strings as amounts;
+    # malformed containers fail closed instead of aborting a recollect chain.
+    if isinstance(s, bool):
+        return None
+    # Raw files saved from pandas carry NaN for empty cells (2026 Q3 batch);
+    # NaN must read as "no value", or callers treat it as a real amount and
+    # NaN comparisons silently pass tolerance gates (cash_flow_data *_q NaN, 11-17).
+    if isinstance(s, (int, float)):
+        return float(s) if math.isfinite(s) else None
+    if not isinstance(s, str):
+        return None
+    s = s.replace(",", "").strip()
     if not s or s == "-":
         return None
     try:
-        return float(s)
+        v = float(s)
     except ValueError:
         return None
+    return v if math.isfinite(v) else None
+
+
+def is_loss_label(label: str) -> bool:
+    """True only for standalone loss labels, not composite profit/loss labels."""
+    lab = str(label or "")
+    return bool(re.search(r"손실$", lab)) and "이익" not in lab and "손익" not in lab
 
 
 class Dart:
     def __init__(self):
+        if config is None:
+            raise RuntimeError("DART configuration is required for network collection")
         self.keys = list(config.DART_API_KEYS)
         self.i = 0
         self.calls = 0
@@ -177,18 +231,119 @@ def _parent_by_name(rows, kind, total, col="thstrm_amount"):
     return None
 
 
+def _statement_candidates(rows, field, ids):
+    """Pick statement rows with total-pretax precedence independent of row order."""
+    def is_continuing(row):
+        aid = str(row.get("account_id") or "").lower()
+        label = (row.get("account_nm") or "").replace(" ", "")
+        return "continuing" in aid or "계속영업" in label or "계속사업" in label
+
+    exact = [r for r in rows if r.get("sj_div") in SJ[field] and r.get("account_id") in ids]
+    if field == "equity_parent":
+        # Some filings incorrectly tag a BS component (notably 납입자본) with
+        # the parent-equity XBRL id.  Prefer an explicitly named subtotal;
+        # otherwise the caller derives parent equity from BS total equity - NCI.
+        named = [r for r in exact if any(k in (r.get("account_nm") or "")
+                                         for k in ("지배", "소유주"))
+                 and not any(k in (r.get("account_nm") or "")
+                             for k in ("납입자본", "자본금"))]
+        total = next((num(r.get("thstrm_amount")) for r in rows
+                      if r.get("sj_div") == "BS" and
+                      (r.get("account_id") == "ifrs-full_Equity" or
+                       (r.get("account_nm") or "").replace(" ", "") == "자본총계")), None)
+        nci = next((num(r.get("thstrm_amount")) for r in rows
+                    if r.get("sj_div") == "BS" and r.get("account_id") == "ifrs-full_NoncontrollingInterests"), 0) or 0
+        limit = abs(total or 0) + abs(nci)
+        valid_named = sorted([r for r in named if not limit or abs(num(r.get("thstrm_amount")) or 0) <= limit],
+                             key=lambda r: abs(num(r.get("thstrm_amount")) or 0), reverse=True)
+        if valid_named:
+            return valid_named
+        # Preserve the legacy exact-ID value only when the BS identity cannot
+        # establish a safer subtotal; this keeps the repair limited to the
+        # mislabeled/component pattern.
+        return [] if total is not None and any(num(r.get("thstrm_amount")) is not None
+                                              for r in rows if r.get("sj_div") == "BS"
+                                              and r.get("account_id") == "ifrs-full_NoncontrollingInterests") else exact
+    if field == "pretax_income":
+        total = [r for r in exact if not is_continuing(r)]
+        if total:
+            return total
+        if exact:
+            return exact
+        named = [r for r in rows if r.get("sj_div") in SJ[field]
+                 and (r.get("account_nm") or "").replace(" ", "") in NAMES[field]]
+        total_named = [r for r in named if not is_continuing(r)]
+        return total_named or named
+    if exact:
+        # Respect the declared account-id priority, not the filing's row order.
+        return sorted(exact, key=lambda r: ids.index(r.get("account_id")))
+    return [r for r in rows if r.get("sj_div") in SJ[field]
+            and (r.get("account_nm") or "").replace(" ", "") in NAMES.get(field, set())]
+
+
+def _normalize_tax_expense(raw_tax, tax_row, pretax, ni_total, ni_continuing, discontinued):
+    """Return the canonical tax effect: expense positive, benefit negative.
+
+    DART filings use both signed amounts and parenthesized expense/benefit labels.
+    When the same-period continuing bridge is available, its sign is authoritative
+    while the filing amount supplies the magnitude.  Otherwise use the label and
+    retain the filing magnitude.
+    """
+    if raw_tax is None:
+        return None
+    raw_tax = float(raw_tax)
+    continuing_ni = ni_total if ni_total is not None else ni_continuing
+    continuing_ni = None if continuing_ni is None else float(continuing_ni)
+    if continuing_ni is not None and discontinued is not None:
+        continuing_ni -= float(discontinued)
+    expected = None if pretax is None or continuing_ni is None else float(pretax) - continuing_ni
+    if expected is not None and abs(abs(raw_tax) - abs(expected)) <= max(1_000_000.0, abs(expected) * 0.005):
+        return abs(raw_tax) if expected >= 0 else -abs(raw_tax)
+    label = (tax_row.get("account_nm") or "").replace(" ", "") if tax_row else ""
+    if "수익" in label and "비용" not in label:
+        return -abs(raw_tax)
+    if "비용" in label and "수익" not in label:
+        return abs(raw_tax)
+    return raw_tax
+
+
 
 def extract(rows, col="thstrm_amount"):
     # col="frmtrm_amount": 사업보고서 전기 칸 = 그 해 보고서 기준으로 재작성된 직전 연도 값(2026-10-03)
+    # Raw DART files are mixed between the legacy bare-list cache and the
+    # API envelope (status/message/list). Normalize once at the boundary.
+    if isinstance(rows, dict):
+        rows = rows.get("list") or []
+    if not isinstance(rows, list):
+        return {}
+    rows = [r for r in rows if isinstance(r, dict)]
     out = {}
+    tax_row = None
+    selected = {}
     for f, ids in IDS.items():
-        cand = [r for r in rows if r.get("sj_div") in SJ[f] and r.get("account_id") in ids]
-        if not cand and f in NAMES:
-            cand = [r for r in rows if r.get("sj_div") in SJ[f] and (r.get("account_nm") or "").replace(" ", "") in NAMES[f]]
-        if cand:
-            v = num(cand[0].get(col))
-            if v is not None:
-                out[f] = abs(v) if f in ("capex", "capex_intangible", "capex_cip", "depreciation") else v
+        cand = _statement_candidates(rows, f, ids)
+        for row in cand:
+            v = num(row.get(col))
+            if v is None:
+                continue
+            if f == "pretax_income" and v > 0 and is_loss_label(row.get("account_nm") or ""):
+                v = -v
+            if f == "discontinued_ops_income" and v > 0 and is_loss_label(row.get("account_nm") or ""):
+                v = -v
+            out[f] = abs(v) if f in ("capex", "capex_intangible", "capex_cip", "depreciation") else v
+            selected[f] = row
+            if f == "tax_expense":
+                tax_row = row
+            break
+    for f in ("ni_total", "ni_parent"):
+        row = selected.get(f)
+        if row is not None and out.get(f) is not None and out[f] > 0 and is_loss_label(row.get("account_nm") or ""):
+            out[f] = -out[f]
+    if "tax_expense" in out:
+        out["tax_expense"] = _normalize_tax_expense(
+            out["tax_expense"], tax_row, out.get("pretax_income"),
+            out.get("ni_total"), out.get("ni_continuing"), out.get("discontinued_ops_income"),
+        )
     if not out.get("total_assets"):  # 10-12: 자산총계 칸이 비거나 0인 원문(238090 2021 반기, 008040 2026 반기 등) → 같은 원문의 자본과부채총계(회계 항등식)
         eal = [r for r in rows if r.get("sj_div") == "BS" and (r.get("account_id") == "ifrs-full_EquityAndLiabilities"
                                                                or (r.get("account_nm") or "").replace(" ", "") in ("부채와자본총계", "자본과부채총계", "부채및자본총계"))]
@@ -197,6 +352,13 @@ def extract(rows, col="thstrm_amount"):
             out["total_assets"] = v
             if out.get("total_liabilities") == 0 and out.get("equity_total") is not None and v != out["equity_total"]:
                 out["total_liabilities"] = v - out["equity_total"]  # 부채총계도 0으로 적힌 원문(008040) → 자본과부채총계 − 자본총계
+    if "equity_total" not in out:
+        equity_rows = [r for r in rows if r.get("sj_div") == "BS"
+                       and (r.get("account_nm") or "").replace(" ", "") == "자본총계"]
+        if equity_rows:
+            v = num(equity_rows[0].get(col))
+            if v is not None:
+                out["equity_total"] = v
     if "ni_parent" not in out:
         v = _parent_by_name(rows, "ni", out.get("ni_total"), col)
         if v is not None:
@@ -205,7 +367,7 @@ def extract(rows, col="thstrm_amount"):
         v = _parent_by_name(rows, "eq", out.get("equity_total"), col)
         if v is not None:
             out["equity_parent"] = v
-    if "equity_parent" not in out and out.get("equity_total") is not None:  # 10-12: 지배 줄 없이 자본총계·비지배지분만 있는 원문(013000 2023) → 자본총계 − 비지배지분
+    if "equity_parent" not in out and out.get("equity_total") is not None:  # BS-only fallback: parent subtotal = total equity − NCI
         nci = [num(r.get(col)) for r in rows if r.get("sj_div") == "BS" and r.get("account_id") == "ifrs-full_NoncontrollingInterests"]
         if nci and nci[0] is not None:
             out["equity_parent"] = out["equity_total"] - nci[0]
@@ -217,6 +379,7 @@ def close(a, b):
 
 
 def main():
+    from db_compat import connect_primary_db
     ap = argparse.ArgumentParser()
     ap.add_argument("--n", type=int, default=120)
     ap.add_argument("--seed", type=int, default=20261002)

@@ -330,15 +330,26 @@ def fetch_periodic_reports(corp_code: str, year: int, key: str) -> dict:
             out.setdefault(period, item["rcept_no"])
     return out
 
-def download_and_extract(rcept_no: str, key: str, year: int | None = None) -> float | None:
-    """rcept_no로 문서 다운로드 후 원재료 매입액 추출 (원 단위 반환)"""
+def _report_type_from_source(source: str) -> str | None:
+    """Return the accounting basis only when the source identifies it."""
+    if "ConsolidatedMember" in source:
+        return "CFS"
+    if "SeparateMember" in source:
+        return "OFS"
+    return None
+
+
+def download_and_extract(
+    rcept_no: str, key: str, year: int | None = None
+) -> tuple[float | None, str | None]:
+    """Return ``(amount_krw, report_type)``; unknown basis is ``(value, None)``."""
     resp = requests.get(f"{DART_BASE}/document.xml", params={
         "crtfc_key": key, "rcept_no": rcept_no
     }, timeout=20)
     time.sleep(0.3)
 
     if resp.status_code != 200:
-        return None
+        return None, None
 
     if resp.content[:1] != b"P":  # ZIP은 'PK'로 시작 — 아니면 DART 오류 JSON일 가능성
         try:
@@ -347,12 +358,12 @@ def download_and_extract(rcept_no: str, key: str, year: int | None = None) -> fl
                 _mark_exhausted(key, data.get("message", "일일 한도 초과"))
         except Exception:
             pass
-        return None
+        return None, None
 
     try:
         zf = zipfile.ZipFile(io.BytesIO(resp.content))
     except Exception:
-        return None
+        return None, None
 
     # 모든 XML 파일에서 시도 (압축 전 크기 기준 정렬 — read() 호출 없이)
     files = sorted(zf.namelist(), key=lambda x: zf.getinfo(x).file_size, reverse=True)
@@ -374,7 +385,7 @@ def download_and_extract(rcept_no: str, key: str, year: int | None = None) -> fl
             val, src = extract_from_xbrl_tag(txt, year, codes=["ifrs-full_RawMaterialsAndConsumablesUsed"])
             if val is not None and val > 0:
                 log.debug("  추출 성공 [%s] → %.0f원 (%s)", fname, val, src)
-                return val
+                return val, _report_type_from_source(src)
 
     # 2차: 키워드 기반(사업내용 서술/비용의 성격별 분류) — "상품매입" 단독 XBRL보다 우선.
     # "상품의 매입" 태그만 있고 "원재료" 태그가 없는 경우, 유통 자회사 등 일부 사업만
@@ -385,7 +396,7 @@ def download_and_extract(rcept_no: str, key: str, year: int | None = None) -> fl
             val, src = extract_from_expense_note(txt)
         if val is not None and val > 0:
             log.debug("  추출 성공 [%s] → %.0f원 (%s)", fname, val, src)
-            return val
+            return val, _report_type_from_source(src)
 
     # 3차(최후): "상품의 매입" 등 XBRL 단독 태그 — 원재료 신호도 키워드 매치도 없을 때만.
     if year is not None:
@@ -393,9 +404,9 @@ def download_and_extract(rcept_no: str, key: str, year: int | None = None) -> fl
             val, src = extract_from_xbrl_tag(txt, year)
             if val is not None and val > 0:
                 log.debug("  추출 성공 [%s] → %.0f원 (%s)", fname, val, src)
-                return val
+                return val, _report_type_from_source(src)
 
-    return None
+    return None, None
 
 def ensure_table(conn):
     conn.execute("""
@@ -412,6 +423,38 @@ def ensure_table(conn):
         )
     """)
     conn.commit()
+
+
+def _save_material_purchase(
+    conn, stock_code: str, year: int, period_type: str,
+    report_type: str, value: float, rcept_no: str,
+) -> bool:
+    """Write one row without allowing a row-level DB error to abort the run."""
+    for retry in range(5):
+        try:
+            conn.execute("""
+                INSERT INTO dart_material_purchase
+                    (stock_code, year, period_type, report_type,
+                     material_purchase_krw, unit_label, rcept_no)
+                VALUES (?, ?, ?, ?, ?, '원', ?)
+                ON CONFLICT(stock_code, year, period_type, report_type) DO UPDATE SET
+                    material_purchase_krw=excluded.material_purchase_krw,
+                    rcept_no=excluded.rcept_no,
+                    collected_at=CURRENT_TIMESTAMP
+            """, (stock_code, year, period_type, report_type, value, rcept_no))
+            conn.commit()
+            return True
+        except Exception as exc:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            if "locked" in str(exc).lower() and retry < 4:
+                time.sleep(8 * (retry + 1))
+                continue
+            log.warning("저장 실패 %s/%s: %s", stock_code, year, exc)
+            return False
+    return False
 
 def load_corp_map() -> dict:
     xml_path = "/tmp/CORPCODE.xml"
@@ -460,7 +503,7 @@ def get_targets(conn) -> list:
         SELECT su.stock_code, su.stock_name, su.sector_large, su.market_cap
         FROM stock_universe su
         WHERE su.market IN ('유가증권', 'KOSPI', '코스닥', 'KOSDAQ')
-          AND su.stock_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'
+          AND LENGTH(su.stock_code)=6
           AND su.stock_name NOT LIKE '%스팩%'
           AND su.stock_name NOT LIKE '%SPAC%'
           AND su.stock_name NOT LIKE '%리츠%'
@@ -498,7 +541,7 @@ def main():
 
     log.info("대상 종목: %d개, 연도: %s", len(targets), args.years)
 
-    ok = skip = err = no_corp = 0
+    ok = skip = basis_skip = err = no_corp = 0
 
     for i, row in enumerate(targets):
         sc = row["stock_code"]
@@ -543,7 +586,7 @@ def main():
                 rcept_no = reports.get(period)
                 if not rcept_no:
                     continue
-                val = download_and_extract(rcept_no, key, year)
+                val, report_type = download_and_extract(rcept_no, key, year)
                 sane = val is not None and 1e9 <= val <= 5e13
                 if sane and mkt_cap_won and val > mkt_cap_won * 20:
                     sane = False
@@ -555,44 +598,34 @@ def main():
             if val is None:
                 err += 1
                 continue
+            if report_type is None:
+                basis_skip += 1
+                log.warning("회계기준 불명확 스킵 %s/%s (%s)", sc, year, used_rcept)
+                continue
 
-            for _retry in range(5):
-                try:
-                    conn.execute("""
-                        INSERT INTO dart_material_purchase
-                            (stock_code, year, period_type, material_purchase_krw, unit_label, rcept_no)
-                        VALUES (?, ?, ?, ?, '원', ?)
-                        ON CONFLICT(stock_code, year, period_type, report_type) DO UPDATE SET
-                            material_purchase_krw=excluded.material_purchase_krw,
-                            rcept_no=excluded.rcept_no,
-                            collected_at=CURRENT_TIMESTAMP
-                    """, (sc, year, used_period, val, used_rcept))
-                    conn.commit()
-                    ok += 1
-                    tag = "" if used_period == "annual" else f"[{used_period} 폴백]"
-                    log.info("[%d/%d] %s(%s) %d년 → %.0f억원 %s",
-                             i+1, len(targets), sname, sc, year, val/1e8, tag)
-                    break
-                except sqlite3.OperationalError as e:
-                    if "locked" in str(e) and _retry < 4:
-                        time.sleep(8 * (_retry + 1))
-                    else:
-                        log.warning("저장 실패 %s/%s: %s", sc, year, e)
-                        err += 1
-                        break
+            if _save_material_purchase(
+                conn, sc, year, used_period, report_type, val, used_rcept
+            ):
+                ok += 1
+                tag = "" if used_period == "annual" else f"[{used_period} 폴백]"
+                log.info("[%d/%d] %s(%s) %d년 → %.0f억원 %s",
+                         i+1, len(targets), sname, sc, year, val/1e8, tag)
+            else:
+                err += 1
 
         if i % 30 == 0:
             conn.commit()
         if (i + 1) % 100 == 0:
-            log.info("진행 [%d/%d] ok=%d skip=%d err=%d no_corp=%d 남은키=%d",
-                      i + 1, len(targets), ok, skip, err, no_corp, len(KEYS) - len(_exhausted))
+            log.info("진행 [%d/%d] ok=%d skip=%d basis_skip=%d err=%d no_corp=%d 남은키=%d",
+                      i + 1, len(targets), ok, skip, basis_skip, err, no_corp, len(KEYS) - len(_exhausted))
         if len(_exhausted) >= len(KEYS):
             log.error("API 키 전부 소진 — 중단 [%d/%d]", i + 1, len(targets))
             break
 
     conn.commit()
     conn.close()
-    log.info("완료 — ok=%d skip=%d err=%d no_corp=%d", ok, skip, err, no_corp)
+    log.info("완료 — ok=%d skip=%d basis_skip=%d err=%d no_corp=%d",
+             ok, skip, basis_skip, err, no_corp)
 
 if __name__ == "__main__":
     main()

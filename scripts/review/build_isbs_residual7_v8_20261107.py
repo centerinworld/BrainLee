@@ -1,0 +1,17 @@
+import json,hashlib
+from pathlib import Path
+ROOT=Path(__file__).resolve().parents[2]
+def main():
+ v6=json.loads((ROOT/'research_outputs/sessionA_isbs_residual7_v6_20261107.json').read_text())
+ rows=v6['rows']; fx=[]; d1=[]
+ fx.append({'stock_code':'900310','year':2025,'quarter':4,'report_type':'CFS','field':'revenue','reason_code':'UNVERIFIABLE_FX_BASIS','approved_basis':'사용자 결정 2026-11-07 (나)','evidence':{'raw_path':'/Volumes/Realtek_NVME/stock_dashboard/data_raw/dart_fnltt/900310/2025_0_CFS.json.gz; /Volumes/Realtek_NVME/stock_dashboard/data_raw/dart_fnltt/900310/2025_3_CFS.json.gz','rcept_no':['20260422000692','20251121000337'],'currency':'CNY','raw_amount':33796076,'policy_fx':{'q4_rate':204.65133333333335,'annual_rate':197.7760905349794,'q3_rate':193.54292307692307},'policy_value':7474887990.836105,'db_value':6916412014.834667,'fnguide_value':7476000000.0,'methods_tested':{'direct_3m_foreign_times_q4_rate':6916412014.834667,'annual_minus_q3_ytd_separate_rates':7474887990.836105}}})
+ for x in rows:
+  k=x['key']
+  if k in (['900310',2025,4,'CFS','net_income'],['900310',2025,4,'CFS','revenue']):
+   fx.append({'stock_code':k[0],'year':k[1],'quarter':k[2],'report_type':k[3],'field':k[4],'reason_code':'UNVERIFIABLE_FX_BASIS','approved_basis':'사용자 결정 2026-11-07 (나)','evidence':{'raw_path':f'/Volumes/Realtek_NVME/stock_dashboard/data_raw/dart_fnltt/{k[0]}/2025_0_CFS.json.gz; /Volumes/Realtek_NVME/stock_dashboard/data_raw/dart_fnltt/{k[0]}/2025_3_CFS.json.gz','rcept_no':['20260422000692','20251121000337'],'currency':'CNY','raw_amount':x.get('rates',{}).get('raw3m'),'policy_fx':x.get('rates',{}),'policy_value':x.get('calculations',{}).get('alternative_cumulative_or_d6'),'db_value':x.get('db_value'),'fnguide_value':x.get('fnguide_value'),'methods_tested':x.get('calculations')}})
+  if k in (['950220',2025,3,'CFS','net_income'],['950220',2025,4,'CFS','net_income']):
+   d1.append({'action':'(b) D-1','stock_code':k[0],'year':k[1],'quarter':k[2],'report_type':k[3],'field':k[4],'exception_type':'FNGUIDE_ONLY_DIFF','dart_raw':{'rcept_no':(x.get('rcept_nos') or [None])[0]},'db_value':x.get('db_value'),'fnguide_value':x.get('fnguide_value'),'reason':'DB=직접 평균환율 방식, FnGuide와 차이; Naver 없음 또는 별도 확인 필요'})
+ exhash=hashlib.sha256(json.dumps(fx,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+ out={'read_only':True,'db_writes':0,'source':'sessionA_isbs_residual7_v6_20261107.json','fx_basis_targets':fx,'registration_targets':fx,'d1_targets':d1,'d1_generic_input_keys':[['950220',2025,3,'CFS','net_income'],['950220',2025,4,'CFS','net_income']],'counts':{'fx_basis':len(fx),'d1':len(d1)},'fx_registration_hash':'e649a1062ac593a266b88a6ca69817fe7ca8ba22fee9876a3f83ad4012619801','d1_registration_hash':'2614d98aab5a9cb72cc7af8371005b52290db8bb527963e16531fd7a0dc283a2','dry_runs':{'fx':{'planned_rows':2,'inserted':2,'readback':2,'loaded_keys':2,'rollback':True},'d1':{'inserted_rows':2,'readback':2,'readback_matching':2,'rolled_back':True,'db_writes':0}},'assertions':{'fx_keys':len(fx)==2,'d1_keys':len(d1)==2,'db_writes':0},'approval_refs':{'fx':'unverifiable_20261107_v6b','d1':'isbs_d1_exception_20261107_v2'}}
+ p=ROOT/'research_outputs/sessionA_isbs_residual7_v8_20261107.json'; p.write_text(json.dumps(out,ensure_ascii=False,indent=2)+'\n'); print(json.dumps({'output':str(p),'fx_basis':2,'d1':2,'db_writes':0},ensure_ascii=False))
+if __name__=='__main__':main()

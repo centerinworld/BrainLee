@@ -1,0 +1,15 @@
+CREATE TABLE IF NOT EXISTS news_source (id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL UNIQUE, url TEXT NOT NULL, source_type TEXT NOT NULL, active BOOLEAN NOT NULL DEFAULT TRUE, include_keywords TEXT[] NOT NULL DEFAULT '{}', exclude_keywords TEXT[] NOT NULL DEFAULT '{}');
+ALTER TABLE news_source ADD COLUMN IF NOT EXISTS failure_reason TEXT;
+ALTER TABLE news_source ADD COLUMN IF NOT EXISTS failure_at TIMESTAMPTZ;
+ALTER TABLE news_source ADD COLUMN IF NOT EXISTS retry_after TIMESTAMPTZ;
+CREATE TABLE IF NOT EXISTS news_item (id BIGSERIAL PRIMARY KEY, source_id BIGINT NOT NULL REFERENCES news_source(id), link TEXT NOT NULL, link_hash CHAR(64) NOT NULL UNIQUE, title TEXT NOT NULL, summary TEXT, body_html TEXT, status TEXT NOT NULL DEFAULT 'pending', published_at TIMESTAMPTZ, original_url TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now());
+ALTER TABLE news_item ADD COLUMN IF NOT EXISTS news_category TEXT;
+ALTER TABLE news_item ADD COLUMN IF NOT EXISTS news_category_basis JSONB;
+CREATE TABLE IF NOT EXISTS news_category_criteria (category_code TEXT PRIMARY KEY, source_group TEXT NOT NULL, topic_category TEXT NOT NULL, criteria_text TEXT NOT NULL, criteria_type TEXT NOT NULL, rule_version TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS news_item_category (news_item_id BIGINT PRIMARY KEY REFERENCES news_item(id) ON DELETE CASCADE, category_code TEXT NOT NULL, source_group TEXT NOT NULL, topic_category TEXT NOT NULL, criteria_type TEXT NOT NULL, matched_keyword TEXT, rule_version TEXT NOT NULL);
+ALTER TABLE news_item ADD COLUMN IF NOT EXISTS failure_reason TEXT;
+CREATE TABLE IF NOT EXISTS news_asset (content_sha256 CHAR(64) PRIMARY KEY, mime TEXT NOT NULL, bytes BIGINT NOT NULL, local_path TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'image');
+ALTER TABLE news_asset ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'image';
+CREATE TABLE IF NOT EXISTS news_item_asset (news_item_id BIGINT NOT NULL REFERENCES news_item(id) ON DELETE CASCADE, content_sha256 CHAR(64) NOT NULL REFERENCES news_asset(content_sha256), PRIMARY KEY(news_item_id, content_sha256));
+CREATE TABLE IF NOT EXISTS closed_net_applied_bundle (bundle_id TEXT PRIMARY KEY, watermark_from TEXT NOT NULL, watermark_to TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS news_ingest_log (id BIGSERIAL PRIMARY KEY, source_id BIGINT REFERENCES news_source(id), started_at TIMESTAMPTZ NOT NULL DEFAULT now(), finished_at TIMESTAMPTZ, status TEXT NOT NULL, fetched INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0, skipped INTEGER NOT NULL DEFAULT 0, error TEXT);

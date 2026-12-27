@@ -21,6 +21,12 @@ import re
 import sqlite3
 import time
 from datetime import date
+from da_pipeline import dart_fallback_source, fnguide_source, record_dart_crosscheck
+from write_protection import safe_collector_update
+# Compatibility hook for existing tests/callers; this name still points to
+# the collector-specific, field-level guard.
+safe_update = safe_collector_update
+from data_write_gate import gate_cashflow_row
 
 import pandas as pd
 
@@ -29,6 +35,68 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
 logger = logging.getLogger(__name__)
+_FX_CODES: set[str] = set()
+
+def _safe_refill_capex(conn, code, year, quarter, is_annual, value):
+    """Update only the matching ledger row through the shared protection gate."""
+    rid = conn.execute(
+        "SELECT id FROM cash_flow_data WHERE stock_code=? AND year=? AND quarter=? AND is_annual=? ORDER BY id LIMIT 1",
+        (code, year, quarter, is_annual),
+    ).fetchone()
+    if not rid:
+        return 0
+    return int(safe_update(conn, "cash_flow_data", rid[0], {"capex": value})["updated"])
+
+def _safe_refill_cash_end(conn, code, year, quarter, is_annual, value):
+    """cash_end 보충도 공통 보호(safe_update)를 거친다. 보호표식·data_fix_log 행은 덮어쓰지 않는다."""
+    rid = conn.execute(
+        "SELECT id FROM cash_flow_data WHERE stock_code=? AND year=? AND quarter=? AND is_annual=? ORDER BY id LIMIT 1",
+        (code, year, quarter, is_annual),
+    ).fetchone()
+    if not rid:
+        return 0
+    return int(safe_update(conn, "cash_flow_data", rid[0], {"cash_end": value})["updated"])
+
+
+def _upsert_cashflow_row(conn, code, year, quarter, is_annual, values, source,
+                         report_type="CFS", insert_only=False):
+    """Write a cash-flow row through the production gate.
+
+    ``insert_only`` is used by the quarterly catch-up path.  It keeps the
+    long-standing refill/update behavior for the monthly collector while making
+    the new path fail closed if a concurrent writer creates the key after its
+    preflight check.
+    """
+    rid = conn.execute(
+        "SELECT id FROM cash_flow_data WHERE stock_code=? AND year=? AND quarter=? AND is_annual=? AND report_type=? ORDER BY id LIMIT 1",
+        (code, year, quarter, is_annual, report_type),
+    ).fetchone()
+    if rid and insert_only:
+        return 0
+    ok, fixed, reason = gate_cashflow_row(conn, {
+        "stock_code": code, "year": year, "quarter": quarter,
+        "is_annual": is_annual, "report_type": report_type,
+        "data_source": source, **values,
+    })
+    if not ok:
+        logger.warning("cash-flow write skipped for %s %sQ%s: %s", code, year, quarter, reason)
+        return 0
+    values = fixed
+    if rid:
+        updates={k:v for k,v in values.items() if v is not None}
+        updates['data_source']=source
+        return int(safe_update(conn, "cash_flow_data", rid[0], updates)["updated"])
+    conn.execute("""INSERT INTO cash_flow_data
+        (stock_code,year,quarter,is_annual,report_type,operating_cf,investing_cf,financing_cf,capex,cash_end,depreciation,data_source)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""", (code,year,quarter,is_annual,report_type,values.get('operating_cf'),values.get('investing_cf'),values.get('financing_cf'),values.get('capex'),values.get('cash_end'),values.get('depreciation'),source))
+    return 1
+
+def _load_fx_codes(conn):
+    try:
+        return {str(r[0]) for r in conn.execute("SELECT stock_code FROM stock_collection_config WHERE config_key='fs_quirk:reporting_currency'").fetchall()}
+    except Exception as exc:
+        logger.warning("FX code cache unavailable; skipping 9xxxxx/95xxxx candidates: %s", exc)
+        return set()
 
 DB_PATH  = "/Volumes/Realtek_NVME/stock_dashboard/runtime/stock.db"
 RATE_SEC = 0.8   # DART API rate limit
@@ -36,7 +104,7 @@ RATE_SEC = 0.8   # DART API rate limit
 
 def _get_dart():
     from dart_key_manager import RotatingOpenDartReader
-    return RotatingOpenDartReader()
+    return RotatingOpenDartReader(quota_keys=["KEY1"])
 
 
 def _latest_quarter() -> tuple[int, int]:
@@ -63,7 +131,70 @@ _DEPR_KEYWORDS = [
     "무형자산의상각비",
 ]
 
-_PPE_KEYWORDS = ["유형자산", "유형자산합계", "유형자산순액"]
+
+# 2026-11-26 (Q3GAP): CF 합계·capex는 표준 계정ID 우선, 라벨 fallback도 정확 일치만.
+# 부분문자열 매칭은 '기타채무(유형자산 취득)의 감소(증가)' 같은 조정행을 capex로
+# 오인하고(000080), '순현금흐름' 계열 합계를 놓쳤다(금융업 다수).
+CF_CORE_IDS = {
+    "operating_cf": ("ifrs-full_CashFlowsFromUsedInOperatingActivities",),
+    "investing_cf": ("ifrs-full_CashFlowsFromUsedInInvestingActivities",),
+    "financing_cf": ("ifrs-full_CashFlowsFromUsedInFinancingActivities",),
+}
+CF_CAPEX_IDS = (
+    "ifrs-full_PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities",
+    "ifrs-full_PurchaseOfPropertyPlantAndEquipment",
+)
+CF_CORE_LABELS = {
+    "operating_cf": {"영업활동현금흐름", "영업활동으로인한현금흐름", "영업활동순현금흐름",
+                     "영업활동으로인한순현금흐름", "영업활동으로인한순현금흐름액",
+                     "영업활동으로부터의현금흐름"},
+    "investing_cf": {"투자활동현금흐름", "투자활동으로인한현금흐름", "투자활동순현금흐름",
+                     "투자활동으로인한순현금흐름", "투자활동으로인한순현금흐름액",
+                     "투자활동으로부터의현금흐름"},
+    "financing_cf": {"재무활동현금흐름", "재무활동으로인한현금흐름", "재무활동순현금흐름",
+                     "재무활동으로인한순현금흐름", "재무활동으로인한순현금흐름액",
+                     "재무활동으로부터의현금흐름"},
+}
+CF_CAPEX_LABELS = {"유형자산의취득", "유형자산취득", "유형자산의증가", "유형자산증가",
+                   "유무형자산의취득", "유무형자산취득", "유무형자산의증가", "유무형자산증가"}
+_CF_ROMAN_PREFIX = re.compile(r"^(?:[ⅠⅡⅢⅣⅤ]|[IVX]{1,4})\.")
+_CF_ID_TO_FIELD = {aid: field for field, ids in CF_CORE_IDS.items() for aid in ids}
+_CF_ID_TO_FIELD.update({aid: "capex" for aid in CF_CAPEX_IDS})
+
+
+def _cf_label_key(value) -> str:
+    text = re.sub(r"\s+|[()（）]", "", str(value or ""))
+    return _CF_ROMAN_PREFIX.sub("", text)
+
+
+def extract_cf_values(rows) -> dict:
+    """CF 합계·capex를 표준ID → 정확 라벨 순으로 추출한다(부분문자열 금지)."""
+    out: dict[str, float] = {}
+    for row in rows:
+        if str(row.get("sj_div") or "").strip().upper() != "CF":
+            continue
+        field = _CF_ID_TO_FIELD.get(row.get("account_id"))
+        if field is None or field in out:
+            continue
+        value = _parse_val(row, "thstrm_amount")
+        if value is None:
+            continue
+        out[field] = abs(value) if field == "capex" else value
+    for row in rows:
+        if str(row.get("sj_div") or "").strip().upper() != "CF":
+            continue
+        key = _cf_label_key(row.get("account_nm"))
+        for field, labels in CF_CORE_LABELS.items():
+            if field in out or key not in labels:
+                continue
+            value = _parse_val(row, "thstrm_amount")
+            if value is not None:
+                out[field] = value
+        if "capex" not in out and key in CF_CAPEX_LABELS:
+            value = _parse_val(row, "thstrm_amount")
+            if value is not None:
+                out["capex"] = abs(value)
+    return out
 
 
 def _is_sparse_cashflow_row(row: sqlite3.Row | tuple | None) -> bool:
@@ -100,30 +231,45 @@ def collect_one(
     refill_depr: bool = False,
     refill_cash: bool = False,
     refill_capex: bool = False,
-) -> int:
-    """단일 종목 현금흐름표 수집. 반환: 저장 건수."""
+    target_periods: set[tuple[int, int]] | None = None,
+    capture: bool = False,
+    raw_rows: dict[tuple[int, int, str], pd.DataFrame] | None = None,
+) -> int | list[dict]:
+    """단일 종목 현금흐름표 수집.
+
+    With ``capture=True`` the same parser returns a list of candidate payloads
+    and performs no ledger write.  ``raw_rows`` lets the quarterly catch-up
+    parse the raw responses it already fetched instead of making a second API
+    call.  The default path remains backward-compatible and returns the number
+    of rows saved.
+    """
     latest_y, latest_q = _latest_quarter()
     qmap = {"11011": 4, "11013": 1, "11012": 2, "11014": 3}
     saved = 0
+    captured = []
 
     for year in range(latest_y, latest_y - years, -1):
         for rcode, qnum in qmap.items():
             if year > latest_y or (year == latest_y and qnum > latest_q):
                 continue
-            is_annual = 1 if rcode == "11011" else 0
+            # bool, not 1/0: cash_flow_data.is_annual is boolean in PostgreSQL (int params fail there).
+            is_annual = rcode == "11011"
+            if target_periods is not None and (year, qnum) not in target_periods:
+                continue
 
             # 스킵 조건
             exists = conn.execute(
                 """
-                SELECT operating_cf, investing_cf, financing_cf, capex, cash_end, depreciation
+                SELECT operating_cf, investing_cf, financing_cf, capex, cash_end, depreciation, data_source
                 FROM cash_flow_data
                 WHERE stock_code=? AND year=? AND quarter=? AND is_annual=?
+                  AND COALESCE(report_type, 'CFS')='CFS'
                 """,
                 (code, year, qnum, is_annual)
             ).fetchone()
 
             skip = False
-            if exists:
+            if exists and not capture:
                 if refill_depr and _has_null_depreciation(exists):
                     skip = False   # depreciation 재시도
                 elif refill_sparse and _is_sparse_cashflow_row(exists):
@@ -141,16 +287,21 @@ def collect_one(
                 continue
 
             fn_data = None
+            selected_fs = None
             for fs in ["CFS", "OFS"]:
-                try:
-                    with open(os.devnull, "w") as devnull, contextlib.redirect_stdout(devnull):
-                        df = dart.finstate_all(code, year, rcode, fs_div=fs)
-                    if df is not None and not df.empty:
-                        fn_data = df
-                        break
-                except Exception:
-                    pass
-                time.sleep(0.2)
+                if raw_rows is not None:
+                    df = raw_rows.get((year, qnum, fs))
+                else:
+                    try:
+                        with open(os.devnull, "w") as devnull, contextlib.redirect_stdout(devnull):
+                            df = dart.finstate_all(code, year, rcode, fs_div=fs)
+                    except Exception:
+                        df = None
+                    time.sleep(0.2)
+                if df is not None and not df.empty:
+                    fn_data = df
+                    selected_fs = fs
+                    break
 
             if fn_data is None or fn_data.empty:
                 continue
@@ -159,10 +310,6 @@ def collect_one(
                                     "capex", "cash_end", "depreciation"]}
             depr_sum = 0.0
             depr_found = False
-
-            # PP&E(유형자산) 당기/전기 — BS fallback용
-            ppe_curr: float | None = None
-            ppe_prev: float | None = None
 
             for _, row in fn_data.iterrows():
                 acc = str(row.get("account_nm", "")).replace(" ", "")
@@ -173,22 +320,7 @@ def collect_one(
                 # ── CF 항목 ────────────────────────────────────────────────
                 val = _parse_val(row, "thstrm_amount")
                 if val is not None:
-                    if acc in ("영업활동현금흐름", "영업활동으로인한현금흐름"):
-                        m["operating_cf"] = val
-                    elif acc in ("투자활동현금흐름", "투자활동으로인한현금흐름"):
-                        m["investing_cf"] = val
-                    elif acc in ("재무활동현금흐름", "재무활동으로인한현금흐름"):
-                        m["financing_cf"] = val
-                    elif any(k in acc for k in [
-                        "유형자산의취득", "유형자산취득", "유형자산의증가", "유형자산증가",
-                        "유무형자산의취득", "유무형자산취득", "유무형자산의증가", "유무형자산증가",
-                    ]):
-                        # 2026-07-21: "증가" 계열 라벨 추가 — scratch/claude_handoff_capex_depr_
-                        # material_20260516.md에서 이미 확인된 실사용 라벨 변형(취득 vs 증가)이
-                        # 이 DART 수집기엔 반영 안 돼 있었음(capex_q 잔여 커버리지 갭의 원인 중 하나).
-                        if m["capex"] is None:
-                            m["capex"] = abs(val)
-                    elif any(k in acc for k in [
+                    if any(k in acc for k in [
                         "현금및현금성자산의기말잔액", "기말의현금및현금성자산",
                         "현금및현금성자산기말잔액", "기말현금및현금성자산",
                         "현금및현금성자산의기말", "기말의현금",
@@ -205,37 +337,28 @@ def collect_one(
                             depr_sum = max(depr_sum, abs(val))
                             depr_found = True
 
-                # ── BS 항목 (PP&E fallback용) ──────────────────────────────
-                if sj == "BS" and any(kw in acc for kw in _PPE_KEYWORDS):
-                    # 정확히 "유형자산" 또는 "유형자산합계"인 행을 선호
-                    is_exact = acc in ("유형자산", "유형자산합계", "유형자산순액")
-                    curr_val = _parse_val(row, "thstrm_amount")
-                    prev_val = _parse_val(row, "frmtrm_amount")
-                    if curr_val is not None and (ppe_curr is None or is_exact):
-                        ppe_curr = curr_val
-                    if prev_val is not None and (ppe_prev is None or is_exact):
-                        ppe_prev = prev_val
+            # CF 합계·capex는 표준ID/정확라벨 추출기 결과로만 채운다.
+            cf_exact = extract_cf_values(fn_data.to_dict("records"))
+            for _field in CF_CORE_IDS:
+                if cf_exact.get(_field) is not None:
+                    m[_field] = cf_exact[_field]
+            if cf_exact.get("capex") is not None:
+                m["capex"] = cf_exact["capex"]
 
             if depr_found:
                 m["depreciation"] = depr_sum if depr_sum > 0 else None
-            elif ppe_prev is not None and ppe_curr is not None:
-                # PP&E 변화로 감가상각 추정: D ≈ PPE_prev + CAPEX - PPE_curr
-                capex_val = m["capex"] or 0.0
-                estimated = ppe_prev + capex_val - ppe_curr
-                if estimated > 0:
-                    m["depreciation"] = estimated
-                    logger.debug(f"[{code}] {year}Q{qnum} 감가상각 추정: {estimated:.0f} (PPE법)")
 
             # refill_depr 모드: depreciation만 업데이트
             if refill_depr and exists and not _is_sparse_cashflow_row(exists):
                 if m["depreciation"] is not None:
                     for _attempt in range(5):
                         try:
-                            conn.execute("""
-                                UPDATE cash_flow_data SET depreciation=?
-                                WHERE stock_code=? AND year=? AND quarter=? AND is_annual=?
-                            """, (m["depreciation"], code, year, qnum, is_annual))
-                            saved += 1
+                            source = exists[6] if len(exists) > 6 else None
+                            if fnguide_source(source):
+                                break
+                            rid = conn.execute("SELECT id FROM cash_flow_data WHERE stock_code=? AND year=? AND quarter=? AND is_annual=? AND depreciation IS NULL", (code, year, qnum, is_annual)).fetchone()
+                            if rid:
+                                saved += int(safe_update(conn, "cash_flow_data", rid[0], {"depreciation": m["depreciation"], "data_source": "dart_fallback"})["updated"])
                             break
                         except Exception as e:
                             if "locked" in str(e).lower() and _attempt < 4:
@@ -250,11 +373,7 @@ def collect_one(
                 if m["capex"] is not None:
                     for _attempt in range(5):
                         try:
-                            conn.execute("""
-                                UPDATE cash_flow_data SET capex=?
-                                WHERE stock_code=? AND year=? AND quarter=? AND is_annual=?
-                            """, (m["capex"], code, year, qnum, is_annual))
-                            saved += 1
+                            saved += _safe_refill_capex(conn, code, year, qnum, is_annual, m["capex"])
                             break
                         except Exception as e:
                             if "locked" in str(e).lower() and _attempt < 4:
@@ -269,11 +388,7 @@ def collect_one(
                 if m["cash_end"] is not None:
                     for _attempt in range(5):
                         try:
-                            conn.execute("""
-                                UPDATE cash_flow_data SET cash_end=?
-                                WHERE stock_code=? AND year=? AND quarter=? AND is_annual=?
-                            """, (m["cash_end"], code, year, qnum, is_annual))
-                            saved += 1
+                            saved += _safe_refill_cash_end(conn, code, year, qnum, is_annual, m["cash_end"])
                             break
                         except Exception as e:
                             if "locked" in str(e).lower() and _attempt < 4:
@@ -286,20 +401,17 @@ def collect_one(
             if all(v is None for v in m.values()):
                 continue
 
+            if capture:
+                captured.append({
+                    "stock_code": code, "year": year, "quarter": qnum,
+                    "is_annual": bool(is_annual), "report_type": selected_fs or "CFS",
+                    "values": dict(m), "raw_rows": fn_data.to_dict(orient="records"),
+                })
+                continue
+
             for _attempt in range(5):
                 try:
-                    conn.execute("""
-                        INSERT OR REPLACE INTO cash_flow_data
-                          (stock_code, year, quarter, is_annual,
-                           operating_cf, investing_cf, financing_cf,
-                           capex, cash_end, depreciation)
-                        VALUES (?,?,?,?,?,?,?,?,?,?)
-                    """, (
-                        code, year, qnum, is_annual,
-                        m["operating_cf"], m["investing_cf"], m["financing_cf"],
-                        m["capex"], m["cash_end"], m["depreciation"],
-                    ))
-                    saved += 1
+                    saved += _upsert_cashflow_row(conn, code, year, qnum, is_annual, m, 'dart_fallback' if m["depreciation"] is not None else 'dart', report_type=selected_fs or "CFS")
                     break
                 except Exception as e:
                     if "locked" in str(e).lower() and _attempt < 4:
@@ -308,6 +420,8 @@ def collect_one(
                     logger.warning(f"[{code}] {year}Q{qnum} 저장 실패: {e}")
                     break
 
+    if capture:
+        return captured
     if saved:
         conn.commit()
     return saved
@@ -401,7 +515,7 @@ def _codes_with_null_cash_end(conn: sqlite3.Connection, codes: list[str], years:
     result = []
     for code in codes:
         rows = conn.execute(
-            "SELECT year, quarter, is_annual, cash_end FROM cash_flow_data WHERE stock_code=? AND is_annual=1",
+            "SELECT year, quarter, is_annual, cash_end FROM cash_flow_data WHERE stock_code=? AND is_annual=TRUE",
             (code,)
         ).fetchall()
         existing_map = {(r[0], r[1], r[2]): r[3] for r in rows}
@@ -441,9 +555,14 @@ def run(
     conn = connect_primary_db(timeout=60)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
+    global _FX_CODES
+    _FX_CODES = _load_fx_codes(conn)
 
     # 대상 종목: financial_data가 있고 시장구분이 코스피/코스닥인 6자리 국내 보통주
     codes = _eligible_stock_codes(conn)
+    before_fx = len(codes)
+    codes = [c for c in codes if c not in _FX_CODES and not (not _FX_CODES and (str(c).startswith("9") or str(c).startswith("95")))]
+    logger.warning("Skipped %d FX/raw-currency candidates", before_fx - len(codes))
 
     if missing_only:
         have = set(r[0] for r in conn.execute(
@@ -499,6 +618,10 @@ def run(
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
+    ap.add_argument("--apply", action="store_true",
+                    help="실제 현금흐름 쓰기 (승인 참조 필수)")
+    ap.add_argument("--approval-ref", default="",
+                    help="외부 승인 참조 (필수: --apply와 함께)")
     ap.add_argument("--years",        type=int,  default=5,    help="수집 연수 (기본 5년)")
     ap.add_argument("--missing",      action="store_true",      help="cash_flow_data 없는 종목만")
     ap.add_argument("--fill-missing", action="store_true",      help="최근 N년 중 누락 기간이 있는 종목 보강")
@@ -507,6 +630,13 @@ if __name__ == "__main__":
     ap.add_argument("--refill-capex", action="store_true",      help="capex=NULL인 분기 행만 재수집 (2026-07-21 신규, '증가' 라벨 추가 후)")
     ap.add_argument("--limit",        type=int,  default=None,  help="최대 종목수")
     args = ap.parse_args()
+    if not args.apply:
+        print("READ-ONLY: cash-flow batch requires --apply --approval-ref; no DB/network access")
+        raise SystemExit(0)
+    ref = str(args.approval_ref or "").strip()
+    if not ref:
+        print("REFUSED: --apply requires --approval-ref")
+        raise SystemExit(2)
     run(
         years=args.years,
         missing_only=args.missing,

@@ -609,7 +609,7 @@ export default function TenbaggerProjectView({ megatrendView = null }) {
       ]);
       if (r1.ok) { const d = await r1.json(); setSignals(d.signals || []); }
       if (r2.ok) { const d = await r2.json(); setSigStats(d); }
-    } catch {}
+    } catch { /* 의도적으로 무시 */ }
     setSigLoading(false);
   };
 
@@ -618,7 +618,7 @@ export default function TenbaggerProjectView({ megatrendView = null }) {
     try {
       await fetch(API('/api/earnings-signals/scan?days_back=7'), { method: 'POST' });
       await loadSignals();
-    } catch {}
+    } catch { /* 의도적으로 무시 */ }
     setScanRunning(false);
   };
 
@@ -629,7 +629,7 @@ export default function TenbaggerProjectView({ megatrendView = null }) {
       const d = await r.json();
       setCandidates(d.results || []);
       setCandidateMeta({ run_time: d.run_time, count: d.count });
-    } catch {}
+    } catch { /* 의도적으로 무시 */ }
     setLoading(false);
   };
 
@@ -639,7 +639,7 @@ export default function TenbaggerProjectView({ megatrendView = null }) {
       await fetch(API('/api/tenbagger/run'), { method: 'POST' });
       await new Promise(r => setTimeout(r, 3000));
       await loadCandidates();
-    } catch {}
+    } catch { /* 의도적으로 무시 */ }
     setRunTriggered(false);
   };
 
@@ -651,7 +651,7 @@ export default function TenbaggerProjectView({ megatrendView = null }) {
       const d = await r.json();
       setRecov(d.results || []);
       setRecovMeta(d.meta || null);
-    } catch {}
+    } catch { /* 의도적으로 무시 */ }
     setRecovLoading(false);
   };
 

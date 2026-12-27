@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import subprocess
 import sqlite3
@@ -27,6 +28,8 @@ import sys
 sys.path.insert(0, str(ROOT))
 from config import IS_POSTGRES  # noqa: E402
 from db_compat import connect_primary_db  # noqa: E402
+
+log = logging.getLogger(__name__)
 
 
 def open_primary_db(*, timeout: float = 30):
@@ -2682,6 +2685,16 @@ def _first_number_after(text: str, anchor_pattern: str, *, require_thousands: bo
     return safe_float(n.group(1)) if n else None
 
 
+# Daily mode is a freshness pass, not a DART history backfill.  Before this
+# bound, the query returned every matching disclosure from the last 180 days
+# and fetched each document serially.  That became an N+1 network scan (the
+# 2026-11-12~27 logs show 595~856 seconds and the scheduler's 600-second
+# timeout).  Keep enough recent filings to cover late monthly disclosures and
+# corrections, but make the maximum network work deterministic.
+DART_CASINO_LOOKBACK_DAYS = 90
+DART_CASINO_MAX_DISCLOSURES_PER_COMPANY = 30
+
+
 def collect_dart_casino_monthly(conn: sqlite3.Connection) -> dict[str, list[dict]]:
     """Collect casino monthly sales/drop/hold from DART fair-disclosure texts.
 
@@ -2711,15 +2724,37 @@ def collect_dart_casino_monthly(conn: sqlite3.Connection) -> dict[str, list[dict
     }
     out: dict[str, list[dict]] = {cfg[k]: [] for cfg in companies.values() for k in ("sales_key", "drop_key", "hold_key")}
     seen: set[tuple[str, str]] = set()
-    rows = conn.execute(
-        """
-        SELECT stock_code, corp_name, rcept_no, rcept_dt, report_nm
-          FROM dart_disclosures
-         WHERE stock_code IN ('034230','114090','032350')
-           AND report_nm LIKE '%영업%실적%공정공시%'
-         ORDER BY rcept_dt ASC, rcept_no ASC
-        """
-    ).fetchall()
+    cutoff = (date.today() - timedelta(days=DART_CASINO_LOOKBACK_DAYS)).strftime('%Y%m%d')
+    # Use one bounded query per company so a noisy issuer cannot consume the
+    # whole daily budget.  The parser still sees the newest documents first;
+    # no formula or persisted value is changed by this scheduling bound.
+    rows = []
+    for stock_code in companies:
+        rows.extend(conn.execute(
+            """
+            SELECT stock_code, corp_name, rcept_no, rcept_dt, report_nm
+              FROM dart_disclosures
+             WHERE stock_code = ?
+               AND report_nm LIKE '%영업%실적%공정공시%'
+               -- Normalize both legacy YYYYMMDD and current YYYY-MM-DD
+               -- values before applying the recent-filing bound.
+               AND REPLACE(rcept_dt, '-', '') >= ?
+             ORDER BY REPLACE(rcept_dt, '-', '') DESC, rcept_no DESC
+             LIMIT ?
+            """,
+            (stock_code, cutoff, DART_CASINO_MAX_DISCLOSURES_PER_COMPANY),
+        ).fetchall())
+    rows.sort(key=lambda row: (str(row["rcept_dt"]).replace("-", ""), str(row["rcept_no"])), reverse=True)
+    log.info(
+        "DART 카지노 후보 제한: %d건 (최근 %d일, 종목당 최대 %d건)",
+        len(rows), DART_CASINO_LOOKBACK_DAYS, DART_CASINO_MAX_DISCLOSURES_PER_COMPANY,
+    )
+    # 조회가 끝나면 트랜잭션을 끝낸다: 아래 공시 원문 내려받기(네트워크, 수 분)가 도는 동안 연결이
+    # idle-in-transaction 으로 남아 서버 타임아웃(5분)에 끊기지 않도록(2026-11-21 퀀트주요지표일일 실패 원인 계열).
+    try:
+        conn.rollback()
+    except Exception:  # noqa: BLE001
+        pass
     for row in rows:
         code = str(row["stock_code"])
         cfg = companies.get(code)

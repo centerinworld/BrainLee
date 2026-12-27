@@ -78,34 +78,71 @@ def run_verify_sweep(limit: int = 9999, conn=None) -> dict:
     stats = {"verified": 0, "mismatch": 0, "unverified": 0, "no_data": 0, "errors": 0}
     mismatches: list[dict] = []
 
+    def _is_conn_error(exc: Exception) -> bool:
+        return "connection" in str(exc).lower() or "server closed" in str(exc).lower()
+
+    def _reopen() -> bool:
+        """own_conn 일 때만 새 연결로 교체. 주입된 연결은 호출자 소유라 교체할 수 없다."""
+        nonlocal conn
+        if not own_conn:
+            return False
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+        conn = _conn()
+        log.warning("DB 연결이 끊겨 새로 열었습니다")
+        return True
+
+    aborted = False
     for i, code in enumerate(codes, 1):
         try:
+            # 네트워크(FnGuide) 호출 전에 열린 트랜잭션을 끝낸다. 서버는 idle-in-transaction 5분이면 연결을 끊고
+            # (2026-11-17~22 이 잡이 매일 ~580초에 'the connection is lost' 로 실패), 한 종목 호출이 오래 걸려도 안전하다.
+            conn.commit()
             data = fetch_fnguide_all(code, "CFS", annual_only=True)
             if not data or not data.get("annual"):
                 stats["no_data"] += 1
-                continue
-            for yr, ydata in sorted(data["annual"].items()):
-                if yr < 2023:
-                    continue  # 최근 3개년만 (쿼터 절약, 오래된 연도는 이미 검증됨)
-                snap_id = save_snapshot(conn, code, yr, 0, 1, "CFS", data["source_url"], ydata, now_iso)
-                status = cross_validate_annual(conn, code, "CFS", yr, ydata, snap_id)
-                stats[status] = stats.get(status, 0) + 1
-                if status == "mismatch":
-                    note = conn.execute(
-                        "SELECT verification_note FROM financial_source_snapshot WHERE id=?", (snap_id,)
-                    ).fetchone()[0]
-                    mismatches.append({"code": code, "year": yr, "note": note})
+            else:
+                for yr, ydata in sorted(data["annual"].items()):
+                    if yr < 2023:
+                        continue  # 최근 3개년만 (쿼터 절약, 오래된 연도는 이미 검증됨)
+                    snap_id = save_snapshot(conn, code, yr, 0, 1, "CFS", data["source_url"], ydata, now_iso)
+                    status = cross_validate_annual(conn, code, "CFS", yr, ydata, snap_id)
+                    # cross_validate_annual() 이 연도 단위로 커밋하므로(다른 호출처와 공유, 변경하지 않음) 처리 단위는
+                    # (종목, 연도) 이고, 연도가 끝나는 즉시 집계한다. 한 연도 도중 실패하면 그 연도의 미커밋 기록만 롤백된다.
+                    stats[status] = stats.get(status, 0) + 1
+                    if status == "mismatch":
+                        note = conn.execute(
+                            "SELECT verification_note FROM financial_source_snapshot WHERE id=?", (snap_id,)
+                        ).fetchone()[0]
+                        mismatches.append({"code": code, "year": yr, "note": note})
+            conn.commit()
         except Exception as e:
             stats["errors"] += 1
             log.warning(f"{code}: {e}")
-
+            try:
+                conn.rollback()            # 진행 중이던 연도의 미커밋 기록만 버린다(커밋된 연도는 유지, 다음 실행은 오늘 처리된 종목을 건너뜀)
+            except Exception:  # noqa: BLE001 - 연결이 끊긴 경우
+                pass
+            if _is_conn_error(e) and not _reopen():
+                log.error("주입된 DB 연결이 끊겨 검증을 중단합니다(%s)", code)
+                aborted = True
+                break
         if i % 50 == 0:
-            conn.commit()
             log.info(f"[{i}/{len(codes)}] {stats}")
 
-    conn.commit()
+    if not aborted:
+        try:
+            conn.commit()
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"최종 commit 실패: {e}")
+            stats["errors"] += 1
     if own_conn:
-        conn.close()
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
 
     log.info(f"완료: {stats}")
     log.info(f"불일치 {len(mismatches)}건:")

@@ -92,6 +92,7 @@ def classify_yoy_spike(
     """Rule table for I1_yoy_spike.
 
     * unit_scale_inflated_1eN  — dividing by 10**N puts the year back onto the neighbour (N >= 3)
+    * internally_consistent_growth — annual equals all four quarters; do not rewrite a coherent year
     * ambiguous_needs_human    — only 10x/100x fits: genuine growth looks identical
     * unexplained_needs_human  — no power of ten explains it
     """
@@ -101,7 +102,10 @@ def classify_yoy_spike(
         internal = "annual_equals_quarters" if abs(annual_억 - quarterly_sum_억) <= abs(annual_억) * 5e-3 \
             else "annual_differs_from_quarters"
 
-    if not cands:
+    if internal == "annual_equals_quarters":
+        verdict = "internally_consistent_growth"
+        detail = {"reason": "annual value equals the sum of all four quarters; a single-row unit repair is unsafe"}
+    elif not cands:
         verdict, detail = "unexplained_needs_human", {}
     else:
         best = cands[0]
@@ -395,7 +399,14 @@ def build_i1_manifest(conn, classified: list[dict]) -> dict:
             candidates.append(entry)
         else:
             entry["quarantine"] = True
-            entry["quarantine_reason"] = "only a 10x fits — indistinguishable from genuine 10x growth"
+            entry["quarantine_reason"] = {
+                "internally_consistent_growth":
+                    "annual equals all four quarters; treat as growth or consolidation-scope change, not a unit repair",
+                "ambiguous_needs_human":
+                    "only a small power-of-ten fit exists; indistinguishable from genuine growth",
+                "unexplained_needs_human":
+                    "no supported power-of-ten conversion explains the year-over-year change",
+            }.get(verdict, "classification is not eligible for automatic repair")
             quarantine.append(entry)
     return {
         "apply_allowed": False,
@@ -543,18 +554,31 @@ def financial_case_evidence(rows: list[dict], year: int) -> dict:
                 and r["revenue"] is not None]
         return vals[0] if vals else None
 
-    quarters = [r["revenue"] for r in rows if r["year"] == year and not r["is_annual"]
-                and r["report_type"] == "CFS" and r["revenue"] is not None]
+    quarter_values: dict[int, float] = {}
+    duplicate_conflict = False
+    for row in rows:
+        if row["year"] != year or row["is_annual"] or row["report_type"] != "CFS" \
+                or row["revenue"] is None:
+            continue
+        quarter = row.get("quarter")
+        if quarter not in (1, 2, 3, 4):
+            continue
+        value = row["revenue"]
+        if quarter in quarter_values and quarter_values[quarter] != value:
+            duplicate_conflict = True
+        quarter_values[quarter] = value
+    quarters = [quarter_values[q] for q in sorted(quarter_values)]
+    complete_quarter_sum = sum(quarters) if set(quarter_values) == {1, 2, 3, 4} and not duplicate_conflict else None
     annual_cfs = annual(year, "CFS")
     annual_ofs = annual(year, "OFS")
     return {
         "annual_cfs": annual_cfs,
         "annual_ofs": annual_ofs,
         "quarterly_cfs": quarters,
-        "quarterly_sum_cfs": sum(quarters) if quarters else None,
+        "quarterly_sum_cfs": complete_quarter_sum,
         "prev_annual_cfs": annual(year - 1, "CFS"),
         "annual_cfs_억": (annual_cfs / 1e8) if annual_cfs else None,
-        "quarterly_sum_억": (sum(quarters) / 1e8) if quarters else None,
+        "quarterly_sum_억": (complete_quarter_sum / 1e8) if complete_quarter_sum is not None else None,
         "prev_annual_억": (annual(year - 1, "CFS") / 1e8) if annual(year - 1, "CFS") else None,
     }
 

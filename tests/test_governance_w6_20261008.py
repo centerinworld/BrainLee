@@ -35,6 +35,36 @@ class TestW6Decisions(unittest.TestCase):
         self.assertEqual(g["tier"], "offensive_satellite")
         self.assertIn("생존 편향", g["decision_note"])
 
+    def test_readiness_blocks_approximation_and_missing_adapter(self):
+        periods = _periods([30] * 6, "point_in_time_approx")
+        g = sg.apply_governance_decision("composite", sg.classify_strategy(periods))
+        ready = sg.attach_readiness("composite", g, periods)
+        self.assertEqual(ready["readiness_state"], "research")
+        self.assertIn("pit_verification_incomplete", ready["promotion_blockers"])
+        self.assertIn("paper_execution_adapter_missing", ready["promotion_blockers"])
+        self.assertFalse(ready["auto_trading_allowed"])
+
+    def test_readiness_allows_paper_only_after_gates(self):
+        periods = _periods([30] * 6, "point_in_time_verified")
+        g = sg.apply_governance_decision("v8", sg.classify_strategy(periods))
+        g["reproducibility_status"] = "passed"
+        ready = sg.attach_readiness("v8", g, periods)
+        self.assertEqual(ready["readiness_state"], "paper")
+        self.assertEqual(ready["execution_adapter"], "strategy_center_paper")
+        self.assertEqual(ready["promotion_blockers"], [])
+
+    def test_reproducibility_comparison_detects_metric_drift(self):
+        self.assertTrue(sg.compare_reproducibility(
+            {"total_return_pct": 10, "max_drawdown_pct": -5, "win_rate": 50, "total_trades": 10},
+            {"total_return_pct": 10, "max_drawdown_pct": -5, "win_rate": 50, "total_trades": 10},
+        )["passed"])
+        result = sg.compare_reproducibility(
+            {"total_return_pct": 10, "max_drawdown_pct": -5, "win_rate": 50, "total_trades": 10},
+            {"total_return_pct": 10.1, "max_drawdown_pct": -5, "win_rate": 50, "total_trades": 11},
+        )
+        self.assertFalse(result["passed"])
+        self.assertEqual(set(result["differences"]), {"total_return_pct", "total_trades"})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -58,6 +58,10 @@ backtest.py — AI 적극검토 전략 백테스트 엔진 v5
 
 import sqlite3 as _sqlite3
 import json
+import os
+from btfix_runsets import is_allowed
+from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from price_integrity import assert_research_prices, research_price_issues
 import uuid
 import math
@@ -73,6 +77,7 @@ from typing import Optional, Dict, List, Tuple
 
 from config import IS_POSTGRES
 from db_compat import connect_primary_db
+from signal_data_gate import preferred_period_source
 
 logger = logging.getLogger(__name__)
 
@@ -88,8 +93,29 @@ class _DatabaseRouter:
 
     @staticmethod
     def connect(database, *args, **kwargs):
-        if IS_POSTGRES and str(database) == DB_PATH:
-            return connect_primary_db(timeout=float(kwargs.get("timeout", 30)))
+        if _bt_read_only_mode() and _is_primary_database(database):
+            # A sinked/run-set replay may still read the primary store, but
+            # every primary connection must be read-only.  Route both the
+            # PostgreSQL cutover and the legacy SQLite fallback through the
+            # canonical factory so a direct strategy loader cannot reopen a
+            # writable stock.db connection.
+            return connect_primary_db(
+                timeout=float(kwargs.get("timeout", 30)),
+                readonly=True,
+            )
+        if IS_POSTGRES and _is_primary_database(database):
+            # Preserve the historical PostgreSQL router for non-BT-FIX calls.
+            return connect_primary_db(
+                timeout=float(kwargs.get("timeout", 30)),
+                readonly=False,
+            )
+        if _bt_read_only_mode():
+            # Backtest strategies historically imported this router and then
+            # opened side stores (notably v8's EMP_DB_PATH and the HS store).
+            # Those stores are inputs, never sinks.  Convert every file-backed
+            # SQLite open to mode=ro so a missed path cannot silently write.
+            target, readonly_kwargs = _readonly_sqlite_target(database, kwargs)
+            return _sqlite3.connect(target, *args, **readonly_kwargs)
         return _sqlite3.connect(database, *args, **kwargs)
 
 
@@ -102,6 +128,69 @@ sqlite3 = _DatabaseRouter()
 
 
 _BT_PG_TRIGGERS_INSTALLED = False
+
+
+def _bt_file_sink_dir():
+    """Return the isolated replay sink, if enabled."""
+    import os
+    value = os.environ.get("BT_FILE_SINK_DIR")
+    return value or None
+
+
+def _bt_read_only_mode() -> bool:
+    """Return whether all backtest-owned connections must be read-only."""
+    return bool(_bt_file_sink_dir()) or _bt_run_set_readonly()
+
+
+def _is_primary_database(database) -> bool:
+    try:
+        return Path(os.fspath(database)).resolve() == Path(DB_PATH).resolve()
+    except (TypeError, ValueError, OSError):
+        return str(database) == DB_PATH
+
+
+def _readonly_sqlite_target(database, kwargs: dict):
+    """Return ``(target, kwargs)`` for an existing SQLite file in mode=ro."""
+    if database == ":memory:":
+        return database, kwargs
+    uri = bool(kwargs.get("uri"))
+    value = os.fspath(database)
+    if uri and value.startswith("file:"):
+        parts = urlsplit(value)
+        query = dict(parse_qsl(parts.query, keep_blank_values=True))
+        query["mode"] = "ro"
+        target = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+        return target, kwargs
+    target = Path(value).expanduser().resolve().as_uri() + "?mode=ro"
+    readonly_kwargs = dict(kwargs)
+    readonly_kwargs["uri"] = True
+    return target, readonly_kwargs
+
+
+def _bt_run_set_readonly() -> bool:
+    """Return true for every BT-FIX run-set, including runs without a sink."""
+    from btfix_runsets import is_allowed
+    return is_allowed(os.environ.get("BT_RUN_SET_ID"))
+
+
+def _bt_sink_write(name: str, payload) -> None:
+    from pathlib import Path
+    target = Path(_bt_file_sink_dir())
+    target.mkdir(parents=True, exist_ok=True)
+    (target / name).write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2, default=str) + "\n"
+    )
+
+
+def _bt_sink_run_hash(run_id: str) -> str | None:
+    from pathlib import Path
+    sink = _bt_file_sink_dir()
+    if not sink:
+        return None
+    try:
+        return json.loads((Path(sink) / f"run_spec_{run_id}.json").read_text()).get("run_hash")
+    except (OSError, ValueError, TypeError):
+        return None
 
 
 def _ensure_backtest_pg_triggers() -> None:
@@ -158,6 +247,8 @@ CREATE OR REPLACE TRIGGER trg_backtest_insert_done_requires_spec
 
 
 def init_backtest_db():
+    if _bt_file_sink_dir():
+        return
     if IS_POSTGRES:
         _ensure_backtest_pg_triggers()
         return
@@ -243,6 +334,47 @@ def _data_revision_extras(conn) -> dict:
             return [None if v is None else str(v) for v in row] if row else None
         except Exception:
             return None
+    def table_content(table: str):
+        """Return a deterministic row count plus content hash for a source table."""
+        try:
+            columns = [str(row[0]) for row in conn.execute(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema = current_schema() AND table_name = %s "
+                "ORDER BY ordinal_position", (table,)
+            ).fetchall()]
+        except Exception:
+            columns = []
+        if not columns:
+            try:
+                columns = [str(row[1]) for row in conn.execute(
+                    f"PRAGMA table_info({table})"
+                ).fetchall()]
+            except Exception:
+                columns = []
+        if not columns:
+            return None
+        import hashlib as _hashlib, json as _json
+        quoted = ", ".join('"' + col.replace('"', '""') + '"' for col in columns)
+        order = ", ".join('"' + col.replace('"', '""') + '"' for col in columns)
+        digest = _hashlib.sha256()
+        count = 0
+        try:
+            cursor = conn.execute(
+                f'SELECT {quoted} FROM "{table.replace(chr(34), chr(34) * 2)}" '
+                f'ORDER BY {order}'
+            )
+            while True:
+                rows = cursor.fetchmany(10000)
+                if not rows:
+                    break
+                for row in rows:
+                    digest.update(_json.dumps(list(row), ensure_ascii=False,
+                                              separators=(",", ":"), default=str).encode("utf-8"))
+                    digest.update(b"\n")
+                    count += 1
+        except Exception:
+            return None
+        return [count, digest.hexdigest()]
     return {
         "fin_disclosure_dates": one("SELECT COUNT(*), MAX(avail_date) FROM fin_disclosure_dates"),
         # 2026-10-06: 백테스트 입력과 무관한 정정(macro_window_* 지수·환율 창 보정이 하루 수십 건,
@@ -252,7 +384,10 @@ def _data_revision_extras(conn) -> dict:
             "SELECT COUNT(*), MAX(id) FROM data_fix_log WHERE COALESCE(run_id,'') NOT LIKE 'macro_window_%' AND ("
             "table_name LIKE '%price_history%' OR table_name LIKE '%financial_data%' OR table_name LIKE '%cash_flow_data%' "
             "OR table_name LIKE '%corporate_action%' OR table_name LIKE '%security_%' OR table_name LIKE '%stock_universe%')"),
-        "financial_facts_pit": one("SELECT COUNT(*) FROM financial_facts_pit"),  # run_id는 매일 바뀌어 해시가 흔들리므로 행수만
+        # A row count alone misses in-place corrections.  Hash every canonical
+        # row in stable column order; ingest/run metadata is therefore included
+        # only when it is actually part of the table content.
+        "financial_facts_pit": table_content("financial_facts_pit"),
         # 조정 가격 로더 입력(Stock_Strategy §6-2 #5): 확정 계수 표와 단절 감사 표 — 매일 바뀐다
         "corporate_action_factors": one(
             "SELECT COUNT(*), MD5(STRING_AGG(stock_code || event_date || CAST(backward_price_factor AS TEXT), ',' "
@@ -272,15 +407,29 @@ def _data_revision_extras(conn) -> dict:
 
 def _record_run_spec(run_id: str, strategy: str, engine_version: str,
                      params: dict, signal_timing: str = "close_D",
-                     execution_timing: str = "same_close",
+                     execution_timing: str = "next_open",
                      market_cap_mode: str = "current",
                      allocation_rule: str = "fixed_slot",
                      universe_version: str = "stock_universe_current",
                      fee_model: str = "fee0.015%+tax0.18%+slip_tier") -> None:
     """백테스트 런의 방법론 메타데이터 기록 (Codex P0-2). 실패해도 런은 계속."""
     global _GIT_COMMIT_CACHE
+    import os as _os
+    _run_set_id = params.get("run_set_id")
+    _file_sink_pre = _os.environ.get("BT_FILE_SINK_DIR")
+    if is_allowed(_run_set_id):
+        from btfix_p1_8 import enforce_engine_boundary
+        enforce_engine_boundary(
+            root=__import__("pathlib").Path(__file__).resolve().parent,
+            run_set_id=_run_set_id,
+            file_sink=_file_sink_pre,
+            allow_dirty=_os.environ.get("BT_ALLOW_DIRTY_WORKTREE") == "1",
+        )
     try:
         import hashlib as _hl, inspect as _inspect, json as _js, subprocess as _sp
+        import os as _os
+        from pathlib import Path as _Path
+        _file_sink = _os.environ.get("BT_FILE_SINK_DIR")
         if _GIT_COMMIT_CACHE is None:
             try:
                 _GIT_COMMIT_CACHE = _sp.check_output(
@@ -289,7 +438,9 @@ def _record_run_spec(run_id: str, strategy: str, engine_version: str,
                 ).decode().strip()
             except Exception:
                 _GIT_COMMIT_CACHE = "unknown"
-        c = connect_primary_db(timeout=120)
+        # File-sink verification is read-only: retain the snapshot evidence
+        # without creating/updating a production run-spec row.
+        c = connect_primary_db(readonly=bool(_file_sink), timeout=120)
         from run_registry import source_snapshot as _source_snapshot
         canonical_params = dict(params)
         canonical_params["_source_snapshot"] = _source_snapshot(
@@ -298,7 +449,6 @@ def _record_run_spec(run_id: str, strategy: str, engine_version: str,
             end_date=str(params.get("end") or "")[:10] or None,
         )
         canonical_params["_data_revision_extras"] = _data_revision_extras(c)
-        from pathlib import Path as _Path
         root = _Path(__file__).resolve().parent
         # backtest.py만 기록하면 공통 엔진이나 실제 전략 파일을 수정해도 같은 run hash가
         # 남는다. 호출 스택의 전략 모듈까지 포함해 비교 단위를 실제 실행 코드와 일치시킨다.
@@ -317,12 +467,45 @@ def _record_run_spec(run_id: str, strategy: str, engine_version: str,
             for path in sorted(fingerprint_paths)
             if path.is_file() and root in path.parents
         }
+        if is_allowed(_run_set_id):
+            from btfix_p1_8 import build_run_manifest, write_manifest
+            config_path = _os.environ.get("BT_RUN_SET_CONFIG_PATH")
+            manifest = build_run_manifest(
+                root=root, run_id=run_id, strategy=strategy, params=canonical_params,
+                source_snapshot=canonical_params["_source_snapshot"],
+                data_revision_extras=canonical_params["_data_revision_extras"],
+                config_path=config_path,
+                rule_files=json.loads(_os.environ.get("BT_RULE_FILES_JSON", "[]")) or None,
+            )
+            write_manifest(_file_sink, manifest, run_id)
         pj = _js.dumps(canonical_params, ensure_ascii=False, sort_keys=True, default=str)
+        # The canonical parameters already contain a content hash for every
+        # executable source file.  Do not include the repository commit ID in
+        # the identity: a documentation-only commit must not make an otherwise
+        # identical research run look irreproducible.  Keep git_commit in the
+        # stored metadata for auditability, while run_hash represents the
+        # actual execution inputs and code content.
         run_hash = _hl.sha1(
             f"{strategy}|{engine_version}|{signal_timing}|{execution_timing}|"
             f"{market_cap_mode}|{universe_version}|{allocation_rule}|{fee_model}|"
-            f"{pj}|{_GIT_COMMIT_CACHE}".encode()
+            f"{pj}".encode()
         ).hexdigest()[:12]
+        if _file_sink:
+            target = _Path(_file_sink)
+            target.mkdir(parents=True, exist_ok=True)
+            (target / f"run_spec_{run_id}.json").write_text(
+                _js.dumps({
+                    "run_id": run_id,
+                    "strategy": strategy,
+                    "engine_version": engine_version,
+                    "git_commit": _GIT_COMMIT_CACHE,
+                    "run_hash": run_hash,
+                    "parameter_json": canonical_params,
+                    "file_sink_only": True,
+                }, ensure_ascii=False, indent=2, default=str) + "\n"
+            )
+            c.close()
+            return
         c.execute("""
             INSERT INTO backtest_run_specs
             (run_id, strategy, engine_version, git_commit, signal_timing,
@@ -346,7 +529,55 @@ def _record_run_spec(run_id: str, strategy: str, engine_version: str,
               allocation_rule, fee_model, pj, run_hash))
         c.commit(); c.close()
     except Exception as _e:
+        if is_allowed(_run_set_id):
+            raise RuntimeError(f"BT-FIX P1-8 manifest/run-spec failed for {run_id}: {_e}") from _e
         logger.warning(f"[run_spec] 기록 실패 {run_id}: {_e}")
+
+
+def execution_date_after_signal(signal_date: str, trading_dates: list[str]) -> str | None:
+    """EOD 신호를 다음 실제 거래일로 넘긴다.
+
+    이 순수 함수는 체결 엔진과 canary가 공유하는 날짜 경계 계약이다. 입력 날짜가
+    휴장일이어도 그 뒤 첫 거래일을 반환하며, 미래 데이터로 당일 종가에 체결하는
+    우회는 허용하지 않는다.
+    """
+    for date in sorted(str(d)[:10] for d in trading_dates):
+        if date > str(signal_date)[:10]:
+            return date
+    return None
+
+
+def disclosure_trade_date(disclosed_at: str, trading_dates: list[str], close_time: str = "15:30") -> str | None:
+    """공시 접수 시각을 실제 반영 가능 거래일로 변환한다.
+
+    장 마감 후 공시는 다음 거래일부터, 장중 공시는 해당 날짜 이후의 체결로
+    제한한다. 날짜만 있는 레거시 값은 시각을 알 수 없으므로 fail-closed로 다음
+    거래일을 사용한다.
+    """
+    raw = str(disclosed_at).replace("T", " ").strip()
+    day = raw[:10]
+    tm = raw[11:16] if len(raw) >= 16 and raw[10:11] == " " else None
+    dates = sorted(str(d)[:10] for d in trading_dates)
+    if not dates:
+        return None
+    if tm is None or tm >= close_time:
+        return execution_date_after_signal(day, dates)
+    # 장중 공시는 그 시각 이후 체결을 허용하되, 날짜 단위 데이터에서는
+    # 장중 시각을 표현할 수 없으므로 당일 종가 체결로 축약하지 않고 다음 날로 보수화한다.
+    return execution_date_after_signal(day, dates)
+
+
+def execution_price_for_day(sd: dict, index: int, execution_timing: str = "next_open") -> float | None:
+    """실제 체결 루프가 사용할 가격을 선택한다."""
+    if execution_timing == "next_open":
+        opens = sd.get("opens", [])
+        value = opens[index] if index < len(opens) else None
+        return float(value) if value is not None and value > 0 else None
+    if execution_timing == "same_close":
+        prices = sd.get("prices", [])
+        value = prices[index] if index < len(prices) else None
+        return float(value) if value is not None and value > 0 else None
+    raise ValueError(f"unsupported execution_timing={execution_timing!r}")
 
 
 
@@ -363,14 +594,14 @@ def _register_execution_artifacts(run_id: str, initial_cash: float, final_cash: 
     """
     try:
         from run_registry import register_artifact
-        conn = connect_primary_db(timeout=120)
+        conn = connect_primary_db(readonly=bool(_bt_file_sink_dir()), timeout=120)
         spec_row = conn.execute(
             "SELECT run_hash FROM backtest_run_specs WHERE run_id=?", (run_id,)
         ).fetchone()
-        if not spec_row or not spec_row[0]:
+        run_hash = (spec_row[0] if spec_row and spec_row[0] else _bt_sink_run_hash(run_id))
+        if not run_hash:
             conn.close()
             return
-        run_hash = spec_row[0]
         register_artifact(run_hash, "execution_contract", True, {
             "signal_timing": "close_D", "execution_timing": "next_open",
             "integer_shares": True, "cash_never_negative": True,
@@ -453,18 +684,19 @@ def _register_universe_integrity_artifact(
     try:
         from run_registry import register_artifact
 
-        conn = connect_primary_db(timeout=60)
+        conn = connect_primary_db(readonly=bool(_bt_file_sink_dir()), timeout=60)
         row = conn.execute(
             "SELECT run_hash FROM backtest_run_specs WHERE run_id=?", (run_id,)
         ).fetchone()
         conn.close()
-        if not row or not row[0]:
+        run_hash = (row[0] if row and row[0] else _bt_sink_run_hash(run_id))
+        if not run_hash:
             return
         affected = sorted({str(code) for code in (excluded_codes or [])})
         excluded = [] if temporal_masking else affected
         denominator = max(int(candidate_count or 0), 1)
         ratio = len(excluded) / denominator
-        register_artifact(row[0], "universe_integrity", ratio <= threshold, {
+        register_artifact(run_hash, "universe_integrity", ratio <= threshold, {
             "candidate_count": int(candidate_count or 0),
             "excluded_count": len(excluded),
             "excluded_ratio": ratio,
@@ -495,6 +727,22 @@ def _register_financial_provenance_artifact(
 ) -> None:
     """Persist the exact financial row available to every executed entry."""
     try:
+        import os as _os, json as _json
+        sink = _os.environ.get("BT_FILE_SINK_DIR")
+        if sink:
+            from pathlib import Path as _Path
+            target = _Path(sink)
+            target.mkdir(parents=True, exist_ok=True)
+            (target / f"financial_provenance_{run_id}.json").write_text(
+                _json.dumps({
+                    "run_id": run_id,
+                    "strategy": strategy,
+                    "executed_entries": int(trade_count or 0),
+                    "provenance_records": records,
+                    "file_sink_only": True,
+                }, ensure_ascii=False, indent=2, default=str) + "\n"
+            )
+            return
         from run_registry import register_artifact
         conn = connect_primary_db(timeout=120)
         conn.execute("""CREATE TABLE IF NOT EXISTS backtest_signal_data_provenance (
@@ -801,6 +1049,11 @@ class SignalEvidenceLedger:
             from run_registry import register_artifact
             entries, rows = self.rows_for(trades)
             verdict = evaluate_signal_evidence(self.strategy, entries, rows)
+            if _bt_file_sink_dir():
+                verdict["signal_params"] = self.signal_params
+                verdict["file_sink_only"] = True
+                _bt_sink_write(f"signal_evidence_{run_id}.json", verdict)
+                return verdict
             conn = connect_primary_db(timeout=120)
             conn.execute(SIGNAL_EVIDENCE_TABLE_DDL)
             spec = conn.execute(
@@ -849,7 +1102,12 @@ class SignalEvidenceLedger:
 
 
 FEE_PER_LEG = 0.00015   # 수수료 편도 0.015% (HTS 기준)
-SELL_TAX    = 0.00180   # 거래세 0.18% (매도, 2024~ 코스피/코스닥 공통)
+# 한국예탁결제원/국세청 증권거래세 법정세율의 연도별 유가증권시장·코스닥
+# 합산 유효세율. 시장별 농어촌특별세 차이는 다음 비용모델 단계에서 분리한다.
+SELL_TAX_BY_YEAR = {2020: 0.00250, 2021: 0.00230, 2022: 0.00230,
+                    2023: 0.00200, 2024: 0.00180, 2025: 0.00150,
+                    2026: 0.00150}
+SELL_TAX = SELL_TAX_BY_YEAR[2026]
 # 슬리피지: 시총(억원) 기준 차등 (호가 스프레드 + 시장충격)
 _SLIP_TIERS = [
     (10_000, 0.001),   # 1조+  → 0.1%
@@ -859,10 +1117,164 @@ _SLIP_TIERS = [
 ]
 
 
-def _tx_cost(mkt_cap_억: float) -> tuple:
-    """(매수비용율, 매도비용율) 반환. 수수료 + 거래세 + 슬리피지."""
+PARTICIPATION_SLIPPAGE_K = 0.0005  # 참여율 100%p당 5bp; 시장충격의 보수적 최소항
+
+
+def _tx_cost(mkt_cap_억: float, trade_date: str | None = None,
+             participation_ratio: float = 0.0) -> tuple:
+    """(매수비용율, 매도비용율) 반환.
+
+    기본 슬리피지는 시총 구간별로 두고, 주문금액/당일 거래대금 비율에
+    비례하는 시장충격 최소항을 추가한다. 이 비율은 realism_off에서 0으로
+    전달되어 비용 모델 전체가 비활성화된다.
+    """
     slip = next(r for thr, r in _SLIP_TIERS if mkt_cap_억 >= thr)
-    return FEE_PER_LEG + slip, FEE_PER_LEG + SELL_TAX + slip
+    slip += max(float(participation_ratio or 0.0), 0.0) * PARTICIPATION_SLIPPAGE_K
+    year = int(str(trade_date)[:4]) if trade_date else 2026
+    tax = SELL_TAX_BY_YEAR.get(year, SELL_TAX)
+    return FEE_PER_LEG + slip, FEE_PER_LEG + tax + slip
+
+
+PRICE_LIMIT_UP = 0.295
+PRICE_LIMIT_DOWN = -0.295
+MAX_PARTICIPATION = 0.10
+
+
+def execution_constraints(sd: dict, index: int, side: str, previous_close: float | None = None) -> dict:
+    """가격제한·정지·정리매매·참여율 계약을 계산한다(무쓰기)."""
+    def _at(*keys, default=None):
+        for key in keys:
+            values = sd.get(key)
+            if values is not None and index < len(values):
+                return values[index]
+        return default
+    volume = float(_at("volumes", "v", default=0) or 0)
+    op = _at("opens", "o")
+    high = _at("highs", "h")
+    low = _at("lows", "lo")
+    close = _at("prices", "c")
+    if sd.get("buy_allowed") is False or sd.get("status") == "LIQUIDATION_TRADING":
+        return {"allowed": False, "reason": "LIQUIDATION_TRADING"}
+    if volume <= 0 and all(v in (None, 0, 0.0) for v in (op, high, low)):
+        return {"allowed": False, "reason": "HALT_OR_NO_TRADE"}
+    if previous_close and op and op > 0:
+        change = op / previous_close - 1.0
+        if side == "buy" and change >= PRICE_LIMIT_UP - 1e-9:
+            return {"allowed": False, "reason": "LIMIT_UP_BUY"}
+        if side == "sell" and change <= PRICE_LIMIT_DOWN + 1e-9:
+            return {"allowed": False, "reason": "LIMIT_DOWN_SELL"}
+    notional = max(float(op or close or 0), 0.0) * volume * MAX_PARTICIPATION
+    return {"allowed": True, "max_notional": notional, "reason": None}
+
+
+def common_execute_order(sd: dict, index: int, side: str,
+                         previous_close: float | None = None,
+                         realism_off: bool = False, *, price_limit: bool = True,
+                         halt: bool = True, participation: bool = True,
+                         costs: bool = True, execution_stats: dict | None = None,
+                         execution_contract: bool = False, requested_qty: int | None = None,
+                         trade_date: str | None = None, mkt_cap_억: float = 500,
+                         raw_bar: dict | None = None,
+                         price_scale: float = 1.0) -> dict:
+    """공통 pending 주문 executor. realism_off는 기준선 재현 전용이다."""
+    # All BT-FIX wrappers share this boundary, including legacy strategies that
+    # do not expose execution_contract in their Python signature.
+    try:
+        from btfix_engine_boundary import current as _btfix_current
+        if _btfix_current():
+            execution_contract = True
+            price_limit = True
+            halt = True
+            participation = True
+            costs = True
+    except ImportError:
+        pass
+    stats = execution_stats
+    if stats is not None:
+        stats.setdefault("blocked", {"LIMIT_UP_BUY": 0, "LIMIT_DOWN_SELL": 0,
+                                      "HALT_OR_NO_TRADE": 0, "LIQUIDATION_TRADING": 0,
+                                      "PARTICIPATION": 0})
+        stats.setdefault("deferred", 0)
+    if realism_off:
+        prices = sd.get("c", sd.get("prices", []))
+        opens = sd.get("o", sd.get("opens", []))
+        price = opens[index] if index < len(opens) else None
+        return {"filled": price is not None and price > 0, "price": price,
+                "max_notional": None, "reason": None}
+    if execution_contract:
+        from btfix_p1_5 import DEFAULT_CONTRACT, fill_order
+        values = raw_bar or {
+            "open": (sd.get("o", sd.get("opens", []))[index]
+                     if index < len(sd.get("o", sd.get("opens", []))) else None),
+            "close": (sd.get("c", sd.get("prices", []))[index]
+                      if index < len(sd.get("c", sd.get("prices", []))) else None),
+            "volume": (sd.get("v", sd.get("volumes", []))[index]
+                       if index < len(sd.get("v", sd.get("volumes", []))) else 0),
+            "status": sd.get("status"),
+        }
+        result = fill_order(values, day=trade_date or "2026-01-01", side=side,
+                            previous_close=previous_close, requested_qty=requested_qty,
+                            mkt_cap_억=mkt_cap_억, contract=DEFAULT_CONTRACT)
+        result["raw_price"] = result.get("price")
+        result["price"] = (result["price"] * price_scale
+                            if result.get("price") is not None else None)
+        result["max_notional"] = (result.get("max_quantity", 0) * result.get("raw_price", 0)
+                                  if result.get("raw_price") else None)
+        if not result.get("filled") and stats is not None:
+            reason = result.get("reason") or "PARTICIPATION"
+            stats["blocked"][reason] = stats["blocked"].get(reason, 0) + 1
+            stats["deferred"] += 1
+        return result
+    constraints = execution_constraints(sd, index, side, previous_close) if (price_limit or halt or participation) else {
+        "allowed": True, "max_notional": None, "reason": None}
+    if constraints["allowed"] and not price_limit:
+        constraints = {**constraints, "reason": None}
+    if halt and not constraints["allowed"] and constraints["reason"] in ("HALT_OR_NO_TRADE", "LIQUIDATION_TRADING"):
+        if stats is not None:
+            stats["blocked"][constraints["reason"]] = stats["blocked"].get(constraints["reason"], 0) + 1
+            stats["deferred"] += 1
+        return {"filled": False, "price": None, **constraints}
+    if price_limit and not constraints["allowed"] and constraints["reason"] in ("LIMIT_UP_BUY", "LIMIT_DOWN_SELL"):
+        if stats is not None:
+            stats["blocked"][constraints["reason"]] = stats["blocked"].get(constraints["reason"], 0) + 1
+            stats["deferred"] += 1
+        return {"filled": False, "price": None, **constraints}
+    if not price_limit and constraints["reason"] in ("LIMIT_UP_BUY", "LIMIT_DOWN_SELL"):
+        constraints["allowed"] = True
+    if not halt and constraints["reason"] in ("HALT_OR_NO_TRADE", "LIQUIDATION_TRADING"):
+        constraints["allowed"] = True
+    if not participation:
+        constraints["max_notional"] = None
+    if not constraints["allowed"]:
+        if stats is not None:
+            stats["blocked"]["PARTICIPATION"] += 1
+            stats["deferred"] += 1
+        return {"filled": False, "price": None, **constraints}
+    opens = sd.get("o", sd.get("opens", []))
+    price = opens[index] if index < len(opens) else None
+    if price is None or price <= 0:
+        return {"filled": False, "price": None,
+                "max_notional": constraints.get("max_notional"), "reason": "OPEN_MISSING"}
+    return {"filled": True, "price": float(price),
+            "max_notional": constraints.get("max_notional"), "reason": None}
+
+
+def universe_allows_day(code: str | None = None, trade_date: str | None = None,
+                        *, listed_date: str | None = None,
+                        security_interval: tuple[str, str | None] | None = None) -> bool:
+    """PIT 유니버스의 최소 공통 게이트."""
+    if trade_date is None:
+        return False
+    day = str(trade_date)[:10]
+    if listed_date and day < str(listed_date)[:10]:
+        return False
+    if security_interval:
+        start, end = security_interval
+        if start and day < str(start)[:10]:
+            return False
+        if end and day >= str(end)[:10]:
+            return False
+    return True
 
 
 
@@ -939,8 +1351,9 @@ def _load_corp_action_factors(conn, stock_codes: list, data_asof_ts: str = None)
     params = list(stock_codes) + ([data_asof_ts] if data_asof_ts else [])
     # 2026-09-24: 권리락이 없는 유상증자(제3자배정·일반공모)는 가격 조정 대상이 아니다 — corporate_action_no_price_effect
     # 등재 이벤트는 제외(이벤트 ±1일 가격단절 9.4% ≈ 무작위 7.4%로 실증, 계수 평균 0.839라 진입가 보정 왜곡이 컸음).
-    conn.execute("CREATE TABLE IF NOT EXISTS corporate_action_no_price_effect (event_id BIGINT PRIMARY KEY, stock_code TEXT, "
-                 "event_date TEXT, method TEXT, reason TEXT, evidence_rcept_no TEXT, classified_at TEXT)")
+    if not _bt_file_sink_dir():
+        conn.execute("CREATE TABLE IF NOT EXISTS corporate_action_no_price_effect (event_id BIGINT PRIMARY KEY, stock_code TEXT, "
+                     "event_date TEXT, method TEXT, reason TEXT, evidence_rcept_no TEXT, classified_at TEXT)")
     rows = conn.execute(
         f"""SELECT stock_code, event_date, backward_price_factor, source, confidence, id
             FROM corporate_action_events
@@ -962,6 +1375,9 @@ def _load_corp_action_factors(conn, stock_codes: list, data_asof_ts: str = None)
         f = float(factor)
         if f > 0:
             evs.append((code, str(edate)[:10], f, source, conf, rid or 0))
+    # 2026-12-27: KRX 기준가 배율과 맞지 않는 계수(원자료 공백 잔존·소각·제3자배정·신주상장일)는 적용하지 않는다.
+    from price_factor_check import verified
+    evs = verified(conn, evs)
     by_code: dict = {}
     for ev in evs:
         by_code.setdefault(ev[0], []).append(ev)
@@ -1221,6 +1637,13 @@ def record_requested_end(run_id, requested_end, actual_end=None):
     global _REQ_END_COL_OK
     if not run_id or not requested_end or not IS_POSTGRES:
         return
+    if _bt_file_sink_dir():
+        _bt_sink_write(f"requested_end_{run_id}.json", {
+            "run_id": run_id, "requested_end": str(requested_end),
+            "actual_end": str(actual_end) if actual_end is not None else None,
+            "file_sink_only": True,
+        })
+        return
     try:
         conn = connect_primary_db(timeout=30)
         try:
@@ -1284,7 +1707,8 @@ def provisional_rows(conn, start, end) -> set:
 
 def load_adjusted_prices(conn, stock_codes: list, start: str, end: str,
                          excluded_classes: tuple = UNRESOLVED_BREAK_CLASSES,
-                         window: int = INDICATOR_MAX_WINDOW) -> dict:
+                         window: int = INDICATOR_MAX_WINDOW,
+                         pit_universe_intervals: Dict[str, list] | None = None) -> dict:
     """원주가를 확정 기업행위 계수로 후진 조정한 일봉 + 계수 미확정 단절 구간 — 신호와 손익이 같은 시계열을 쓰게 한다.
 
     반환 {code: {dates, open, high, low, close, volume, raw_close, adj_factor, breaks, excluded_ranges}}
@@ -1363,13 +1787,18 @@ def load_adjusted_prices(conn, stock_codes: list, start: str, end: str,
             f"WHERE stock_code IN ({ph}) AND date>=? AND date<=? AND close>0 ORDER BY stock_code, date",
             tuple(chunk) + (start, end)).fetchall()
         for code, d, o_, h_, l_, c_, v_ in rows:
+            if pit_universe_intervals is not None:
+                from btfix_p0_2 import pit_universe_eligible as _pit_universe_eligible
+                if not _pit_universe_eligible(pit_universe_intervals.get(str(code), ()), d):
+                    continue
             if prov and (str(code), str(d)[:10]) in prov:
                 continue
             e = out.setdefault(str(code), {"dates": [], "open": [], "high": [], "low": [], "close": [],
-                                           "volume": [], "raw_close": [], "raw_open": [], "adj_factor": []})
+                                           "volume": [], "raw_volume": [], "raw_close": [], "raw_open": [], "adj_factor": []})
             e["dates"].append(str(d)[:10]); e["raw_close"].append(float(c_))
             c_f = float(c_); e["raw_open"].append(float(o_ or c_f)); e["open"].append(float(o_ or c_f)); e["high"].append(float(h_ or c_f))
-            e["low"].append(float(l_ or c_f)); e["close"].append(c_f); e["volume"].append(float(v_ or 0))
+            e["low"].append(float(l_ or c_f)); e["close"].append(c_f)
+            e["volume"].append(float(v_ or 0)); e["raw_volume"].append(float(v_ or 0))
             e["adj_factor"].append(1.0)
     for code, e in out.items():
         ds = e["dates"]
@@ -1380,6 +1809,9 @@ def load_adjusted_prices(conn, stock_codes: list, start: str, end: str,
                 e["adj_factor"][k] *= f
                 for key in ("open", "high", "low", "close"):
                     e[key][k] *= f
+                # Adjusted volume is useful for adjusted indicators, but it is
+                # never a KRX execution input.  Keep the raw exchange volume
+                # immutable for participation/ADV decisions.
                 e["volume"][k] /= f
         # 계수로 설명되지 않는 제한폭 초과 단절(분류 무관) — 조정 후 시계열에서 직접 찾는다
         _iv = share_iv.get(code, [])
@@ -1525,6 +1957,51 @@ def _net_profit(entry_p: float, exit_p: float, qty: int,
     return round(net), round((net / base) * 100, 2) if base else 0.0
 
 
+def common_net_profit(entry_p: float, exit_p: float, qty: int,
+                      mkt_cap_억: float, trade_date: str | None = None,
+                      costs: bool = True, execution_stats: dict | None = None,
+                      participation_ratio: float = 0.0,
+                      slippage_multiplier: float = 1.0,
+                      entry_participation_ratio: float | None = None,
+                      exit_participation_ratio: float | None = None) -> tuple:
+    if costs:
+        entry_ratio = (participation_ratio if entry_participation_ratio is None
+                       else entry_participation_ratio)
+        exit_ratio = (participation_ratio if exit_participation_ratio is None
+                      else exit_participation_ratio)
+        buy_r, _ = _tx_cost(mkt_cap_억, trade_date,
+                            entry_ratio * slippage_multiplier)
+        _, sell_r = _tx_cost(mkt_cap_억, trade_date,
+                             exit_ratio * slippage_multiplier)
+        gross = (exit_p - entry_p) * qty
+        buy_cost = entry_p * qty * buy_r
+        sell_cost = exit_p * qty * sell_r
+        net = gross - buy_cost - sell_cost
+        if execution_stats is not None:
+            execution_stats["costs"] = execution_stats.get("costs", 0.0) + buy_cost + sell_cost
+            fee_cost = (entry_p * qty + exit_p * qty) * FEE_PER_LEG
+            execution_stats["fees"] = execution_stats.get("fees", 0.0) + fee_cost
+            tax_rate = SELL_TAX_BY_YEAR.get(int(str(trade_date)[:4]), SELL_TAX) if trade_date else SELL_TAX
+            tax_cost = exit_p * qty * tax_rate
+            execution_stats["tax"] = execution_stats.get("tax", 0.0) + tax_cost
+            execution_stats["slippage"] = execution_stats.get("slippage", 0.0) + buy_cost + sell_cost - fee_cost - tax_cost
+    else:
+        net = (exit_p - entry_p) * qty
+    base = entry_p * qty
+    return round(net), round((net / base) * 100, 2) if base else 0.0
+
+
+def max_drawdown_from_curve(curve) -> float:
+    values = [float(x["equity"] if isinstance(x, dict) else x[1]) for x in curve if x is not None]
+    peak = None
+    worst = 0.0
+    for value in values:
+        peak = value if peak is None else max(peak, value)
+        if peak:
+            worst = min(worst, (value / peak - 1.0) * 100.0)
+    return round(worst, 2)
+
+
 # ══════════════════════════════════════════════════════════════
 #  재무 공시일 — 실제 DART 공시일 우선, 없으면 법정기한 fallback
 # ══════════════════════════════════════════════════════════════
@@ -1586,25 +2063,69 @@ def _get_financial_as_of(fin_rows: list, target_date: str,
     fin_rows: (year, quarter, rev, op, eps, bps, equity, net_inc, roe, is_annual[, avail_date])
     row[10] = avail_date가 있으면 사용, 없으면 _release_date() 공식 fallback.
     """
+    target_day = str(target_date).replace("T", " ").strip()[:10]
+
+    def _parts(row):
+        if row is None or row[0] is None or row[1] is None:
+            return None
+        is_pit = len(row) > 16
+        is_ann = row[9] if len(row) > 9 else row[-1]
+        release = row[10] if len(row) > 10 and row[10] else _release_date(
+            row[0], row[1], bool(is_ann), stock_code
+        )
+        release = str(release).replace("T", " ").strip()[:10]
+        receipt = str(row[11]).replace("T", " ").strip()[:10] if is_pit and row[11] else ""
+        valid_until = str(row[15]).replace("T", " ").strip()[:10] if is_pit and row[15] else ""
+        visible = (release <= target_day
+                   and (not is_pit or not receipt or receipt <= target_day)
+                   and (not is_pit or not valid_until or valid_until > target_day))
+        return row[0], row[1], is_pit, release, receipt, visible
+
+    parsed = [(row, _parts(row)) for row in fin_rows if row is not None]
+    visible = [(row, parts) for row, parts in parsed if parts and parts[5]]
+    # Choose CFS/OFS independently for each fiscal period at the signal date.
+    # A CFS filing for a newer period must not displace an OFS-only period that
+    # was the only basis visible when an earlier signal was evaluated.
+    def _basis_of(row):
+        """CFS/OFS label from the selected row; legacy NULL means CFS."""
+        raw = row[12] if len(row) > 12 else None
+        text = str(raw).upper() if raw is not None else ""
+        return text if text in ("CFS", "OFS") else "CFS"
+
+    pit_basis_by_period = {}
+    for row, parts in visible:
+        if parts[2]:
+            pit_basis_by_period.setdefault((row[0], row[1]), set()).add(_basis_of(row))
     best = None
-    best_key = (-1, -1)
-    for row in fin_rows:
-        if row is None:
-            continue
-        y, q = row[0], row[1]
-        if y is None or q is None:
-            continue
-        is_ann = row[-1] if len(row) == 10 else row[9]
-        # avail_date embedded in row[10]
-        if len(row) > 10 and row[10]:
-            release = row[10]
+    best_key = (-1, -1, "", "", "", "")
+    for row, parts in visible:
+        y, q, is_pit, release, receipt, _ = parts
+        if is_pit:
+            bases = pit_basis_by_period.get((y, q), set())
+            pit_basis = "CFS" if "CFS" in bases else ("OFS" if "OFS" in bases else None)
+            if pit_basis and _basis_of(row) != pit_basis:
+                continue
+        if is_pit:
+            revision = str(row[16]) if row[16] is not None else ""
+            key = (y, q, release, receipt, revision, "")
         else:
-            release = _release_date(y, q, bool(is_ann), stock_code)
-        if release <= target_date:
-            key = (y, q)
-            if key > best_key:
-                best_key = key
-                best = row
+            # Preserve the legacy selector's period-only ordering, with a CFS
+            # tie-break so both bases present at one period never flip-flop.
+            # Older non-PIT row shapes stop at avail_date; read the basis from
+            # whichever trailing column actually carries it.
+            basis = ""
+            for idx in (12, 11):
+                if len(row) > idx and str(row[idx]).upper() in ("CFS", "OFS"):
+                    basis = str(row[idx]).upper()
+                    break
+            # ``key > best_key`` keeps the maximum, so CFS needs the HIGHEST
+            # rank to win a same-period tie; unknown basis must never win.
+            # Unknown/legacy shapes are CFS-like (the legacy raw path was CFS-only).
+            basis_rank = "1" if basis == "OFS" else "2"
+            key = (y, q, "", "", "", basis_rank)
+        if key > best_key:
+            best_key = key
+            best = row
     return best
 
 
@@ -2175,6 +2696,13 @@ def _run_portfolio(
     delisting_recovery: dict = None,  # 2026-09-22 신규(opt-in) — _load_delisting_outcomes() 참조
     entry_blocked_dates: dict = None,
     financial_provenance: list = None,
+    realism_off: bool = False,
+    price_limit: bool = True,
+    halt: bool = True,
+    participation: bool = True,
+    costs: bool = True,
+    slippage_multiplier: float = 1.0,
+    legacy_mode: bool = False,
 ) -> Tuple[list, list]:
     """
     매일(sim_dates 하루씩) 전 종목을 스캔:
@@ -2196,6 +2724,8 @@ def _run_portfolio(
     positions: Dict[str, dict] = {}    # code → position dict
     trades:    List[dict]       = []
     equity_curve: List[dict]    = []
+    execution_stats = {"blocked": {}, "deferred": 0, "costs": 0.0,
+                       "fees": 0.0, "tax": 0.0, "slippage": 0.0}
     # P0: next-bar execution (Codex timing fix)
     _pb: Dict[str, dict] = {}   # pending buys  {sc → meta}
     _ps: Dict[str, dict] = {}   # pending sells {sc → meta}
@@ -2246,15 +2776,31 @@ def _run_portfolio(
             i = idx_map[day]
             opens_arr = sd.get('opens', [])
             op = opens_arr[i] if i < len(opens_arr) else 0.0
-            exec_price = op if op > 0 else sd['prices'][i]
+            order = common_execute_order(
+                {"o": opens_arr, "c": sd.get("prices", []), "v": sd.get("volumes", []),
+                 "h": sd.get("highs", []), "lo": sd.get("lows", [])}, i, "sell",
+                sd['prices'][i - 1] if i > 0 else None, realism_off,
+                price_limit=price_limit, halt=halt, participation=participation,
+                costs=costs, execution_stats=execution_stats)
+            if legacy_mode:
+                order = {"filled": True, "price": op if op > 0 else sd['prices'][i]}
+            if not order["filled"]:
+                execution_stats["deferred"] += 1
+                continue
+            exec_price = order["price"]
             _entry_for_calc = (
                 _corp_action_adjusted_entry(corp_action_factors, sc, pos['entry_date'], day, pos['entry_price'])
                 if corp_action_factors else pos['entry_price']
             )
-            net_amt, net_pct = _net_profit(
+            net_amt, net_pct = (_net_profit(
                 _entry_for_calc, exec_price, pos['qty'],
                 pos.get('mkt_cap_억', sd.get('mkt_cap_억', 500))
-            )
+            ) if legacy_mode else common_net_profit(
+                _entry_for_calc, exec_price, pos['qty'],
+                pos.get('mkt_cap_억', sd.get('mkt_cap_억', 500)), day,
+                costs and not realism_off, execution_stats,
+                slippage_multiplier=slippage_multiplier,
+            ))
             trades.append({
                 'stock_code':  sc,
                 'entry_date':  pos['entry_date'],
@@ -2265,6 +2811,10 @@ def _run_portfolio(
                 'profit_pct':  net_pct,
                 'profit_amt':  net_amt,
                 'exit_reason': _ps[sc].get('reason', '매도'),
+                'trade_notional': exec_price * pos['qty'],
+                'market_cap_억': pos.get('mkt_cap_억', sd.get('mkt_cap_억', 500)),
+                'daily_trade_value': (sd.get('volumes', [0])[i] or 0) * exec_price,
+                'execution_costs': dict(execution_stats),
             })
             cash += pos.get('cost', pos['entry_price'] * pos['qty']) + net_amt
             del positions[sc]
@@ -2286,7 +2836,18 @@ def _run_portfolio(
             i  = idx_map[day]
             opens_arr = sd.get('opens', [])
             op = opens_arr[i] if i < len(opens_arr) else 0.0
-            exec_price = op if op > 0 else sd['prices'][i]
+            order = common_execute_order(
+                {"o": opens_arr, "c": sd.get("prices", []), "v": sd.get("volumes", []),
+                 "h": sd.get("highs", []), "lo": sd.get("lows", [])}, i, "buy",
+                sd['prices'][i - 1] if i > 0 else None, realism_off,
+                price_limit=price_limit, halt=halt, participation=participation,
+                costs=costs, execution_stats=execution_stats)
+            if legacy_mode:
+                order = {"filled": True, "price": op if op > 0 else sd['prices'][i]}
+            if not order["filled"]:
+                execution_stats["deferred"] += 1
+                continue
+            exec_price = order["price"]
             budget = min(per_stock, cash)
             if budget < exec_price:
                 continue
@@ -2429,10 +2990,15 @@ def _run_portfolio(
                                          last_day or pos['entry_date'], pos['entry_price'])
             if corp_action_factors else pos['entry_price']
         )
-        net_amt, net_pct = _net_profit(
+        net_amt, net_pct = (_net_profit(
             _entry_for_calc, curr, pos['qty'],
             pos.get('mkt_cap_억', sd.get('mkt_cap_억', 500))
-        )
+        ) if legacy_mode else common_net_profit(
+            _entry_for_calc, curr, pos['qty'],
+            pos.get('mkt_cap_억', sd.get('mkt_cap_억', 500)), last_day,
+            costs and not realism_off, execution_stats,
+            slippage_multiplier=slippage_multiplier,
+        ))
         trades.append({
             'stock_code':  sc,
             'entry_date':  pos['entry_date'],
@@ -2443,6 +3009,9 @@ def _run_portfolio(
             'profit_pct':  net_pct,
             'profit_amt':  net_amt,
             'exit_reason': final_reason,
+            'trade_notional': curr * pos['qty'],
+            'market_cap_억': pos.get('mkt_cap_억', sd.get('mkt_cap_억', 500)),
+            'execution_costs': dict(execution_stats),
         })
         cash += pos.get('cost', pos['entry_price'] * pos['qty']) + net_amt
         del positions[sc]
@@ -2545,15 +3114,18 @@ def _calc_metrics(trades: list, equity_curve: list,
             'summary': '해당 기간 동안 신호가 발생한 종목이 없습니다.'
         }
 
-    profit_t = [t for t in trades if t['profit_amt'] > 0]
-    loss_t   = [t for t in trades if t['profit_amt'] <= 0]
+    # A trade row that carries no realised/marked P&L (legacy rows, or a
+    # mark-to-market path that predates its profit fields) must not abort the
+    # metric block: treat it as zero rather than raising KeyError.
+    profit_t = [t for t in trades if float(t.get('profit_amt') or 0.0) > 0]
+    loss_t   = [t for t in trades if float(t.get('profit_amt') or 0.0) <= 0]
 
-    total_profit = sum(t['profit_amt'] for t in trades)
+    total_profit = sum(float(t.get('profit_amt') or 0.0) for t in trades)
     win_rate     = round(len(profit_t) / len(trades) * 100, 1) if trades else 0
 
     # 손익비 (평균 수익 / 평균 손실)
-    avg_win  = sum(t['profit_amt'] for t in profit_t) / len(profit_t) if profit_t else 0
-    avg_loss = abs(sum(t['profit_amt'] for t in loss_t)) / len(loss_t) if loss_t else 1
+    avg_win  = sum(float(t.get('profit_amt') or 0.0) for t in profit_t) / len(profit_t) if profit_t else 0
+    avg_loss = abs(sum(float(t.get('profit_amt') or 0.0) for t in loss_t)) / len(loss_t) if loss_t else 1
     pl_ratio = round(avg_win / avg_loss, 2) if avg_loss > 0 else 0
 
     days  = max((datetime.strptime(end_date, '%Y-%m-%d') -
@@ -2620,6 +3192,32 @@ def _max_drawdown_pct(equity_values: list[float]) -> float:
     return round(max_drawdown, 2)
 
 
+def _settlement_pending_total(pending) -> float:
+    """Return the sum of sale proceeds still waiting for T+2 settlement.
+
+    A sale is an executed economic event; the settlement lag only delays the
+    cash movement.  Equity and period-end cash must therefore include these
+    receivables, otherwise the last two sessions' sale proceeds vanish from
+    ``final_cash`` and ``cash_reconciliation`` fails without any trade missing.
+    """
+    return float(sum(float(amount) for _due, amount in pending))
+
+
+def _marked_position_result(curr: float, qty: float, commitment: float) -> tuple[float, float, float]:
+    """Mark an unfilled period-end position at the last close.
+
+    ``commitment`` is the cash actually reserved at entry (including the buy
+    fee).  The marked value is ``curr * qty``; the P&L and percentage are net
+    of that commitment.  Releasing the marked value (rather than commitment +
+    P&L) keeps the entry fee deducted and preserves
+    ``final_cash == initial_cash + sum(profit_amt)``.
+    """
+    mark_value = float(curr) * float(qty)
+    profit_amt = mark_value - float(commitment)
+    profit_pct = (profit_amt / float(commitment) * 100.0) if float(commitment) else 0.0
+    return mark_value, profit_amt, profit_pct
+
+
 # ══════════════════════════════════════════════════════════════
 #  메인 백테스트
 # ══════════════════════════════════════════════════════════════
@@ -2628,6 +3226,16 @@ def _max_drawdown_pct(equity_values: list[float]) -> float:
 def _save_result(run_id: str, result: dict):
     # The stored/returned result keeps the historical 252-point tail; the FULL daily curve goes only to backtest_equity_curve.
     full_curve = result.pop('_equity_full', None)
+    if _bt_file_sink_dir():
+        _bt_sink_write(f"result_{run_id}.json", {
+            "run_id": run_id, "result": result,
+            "equity_curve_full": full_curve, "file_sink_only": True,
+        })
+        import os as _os
+        if is_allowed(_os.environ.get("BT_RUN_SET_ID")):
+            from btfix_p1_8 import capture_result_payload
+            _bt_sink_write(f"result_canonical_{run_id}.json", capture_result_payload({"result": result}))
+        return
     conn = connect_primary_db(timeout=120)
     conn.execute("""
         UPDATE backtest_runs SET
@@ -3001,7 +3609,8 @@ def _run_generic_backtest_with_sc(version: str, signal_fn,
                                    run_name: str, run_id: str,
                                    stop_loss: float, take_profit: float,
                                    mktcap_min: int = 1000,
-                                   selection_order: str = None) -> str:    # 기본값 1000억 (억원 단위)
+                                   selection_order: str = None,
+                                   data_asof_ts: str = None) -> str:    # 기본값 1000억 (억원 단위)
     """
     _run_generic_backtest와 동일하나 signal_fn에 _sc(stock_code) 키워드 인자를 전달.
     V10+HS, V11+HS처럼 시그널 함수가 종목 코드 접근이 필요한 경우 사용.
@@ -3009,17 +3618,14 @@ def _run_generic_backtest_with_sc(version: str, signal_fn,
     _requested_end = end_date
     end_date = confirmed_end_date(end_date)  # 잠정(KRX 확정 전) 가격 제외 — REVIEW_PLAN §23-2 ②
     init_backtest_db()
-    if run_id is None:
-        run_id = str(uuid.uuid4())[:8]
-        conn = connect_primary_db(timeout=120)
+    run_id = run_id or str(uuid.uuid4())[:8]
+    conn = connect_primary_db(readonly=bool(_bt_file_sink_dir()), timeout=120)
+    if not _bt_file_sink_dir():
         conn.execute("""
             INSERT INTO backtest_runs (run_id,name,start_date,end_date,per_stock,max_pos,status)
             VALUES (?,?,?,?,?,?,'running')
+            ON CONFLICT (run_id) DO UPDATE SET status='running'
         """, (run_id, run_name, start_date, end_date, per_stock, max_positions))
-        conn.commit()
-    else:
-        conn = connect_primary_db(timeout=120)
-        conn.execute("UPDATE backtest_runs SET status='running' WHERE run_id=?", (run_id,))
         conn.commit()
     record_requested_end(run_id, _requested_end, end_date)   # 요청·실제 end 둘 다 남김(§25-2 ②)
     _sel_order = _resolve_selection_order(selection_order, default="score")
@@ -3034,7 +3640,8 @@ def _run_generic_backtest_with_sc(version: str, signal_fn,
         """, (start_date, end_date)).fetchall()]
 
         fin_all: Dict[str, list] = {}
-        for r in conn.execute("""
+        fin_asof_clause = " AND f.updated_at <= ?" if data_asof_ts else ""
+        fin_query = f"""
             SELECT f.stock_code, f.year, f.quarter,
                    f.revenue, f.operating_profit, f.eps, f.bps,
                    f.total_equity, f.net_income, f.roe,
@@ -3046,14 +3653,15 @@ def _run_generic_backtest_with_sc(version: str, signal_fn,
                           WHEN f.quarter=3 THEN printf('%d-11-15', f.year)
                           ELSE COALESCE((SELECT a.avail_date FROM fin_disclosure_dates a WHERE a.stock_code=f.stock_code AND a.year=f.year AND a.quarter=4 AND a.is_annual=1), printf('%d-03-31', f.year+1)) END) as avail_date,
                    f.id, f.report_type
-            FROM financial_data f
+            FROM {preferred_period_source('financial_data', 'f')} f
             LEFT JOIN fin_disclosure_dates d ON
                 d.stock_code = f.stock_code AND d.year = f.year
                 AND d.quarter = CASE WHEN f.is_annual=1 THEN 4 ELSE f.quarter END
                 AND d.is_annual = CASE WHEN f.is_annual=1 THEN 1 ELSE 0 END
-            WHERE NOT EXISTS (SELECT 1 FROM stock_collection_config q WHERE q.stock_code=f.stock_code AND q.config_key='fs_quirk:dart_unit_error' AND q.config_value LIKE '%' || (CASE WHEN f.is_annual=1 THEN CAST(f.year AS TEXT) || 'Y' ELSE CAST(f.year AS TEXT) || 'Q' || CAST(f.quarter AS TEXT) END) || f.report_type || '%') AND ((f.is_annual=0 AND f.quarter BETWEEN 1 AND 4) OR (f.is_annual=1))
-            ORDER BY f.stock_code, f.year, f.quarter
-        """).fetchall():
+            WHERE NOT EXISTS (SELECT 1 FROM stock_collection_config q WHERE q.stock_code=f.stock_code AND q.config_key='fs_quirk:dart_unit_error' AND q.config_value LIKE '%' || (CASE WHEN f.is_annual=1 THEN CAST(f.year AS TEXT) || 'Y' ELSE CAST(f.year AS TEXT) || 'Q' || CAST(f.quarter AS TEXT) END) || f.report_type || '%') AND ((f.is_annual=0 AND f.quarter BETWEEN 1 AND 4) OR (f.is_annual=1)){fin_asof_clause}
+            ORDER BY f.stock_code, f.year, f.quarter, f.updated_at DESC, f.id DESC
+        """
+        for r in conn.execute(fin_query, ([data_asof_ts] if data_asof_ts else [])).fetchall():
             fin_all.setdefault(r[0], []).append(r[1:])
 
         stock_codes = [r[0] for r in conn.execute("""
@@ -3289,9 +3897,12 @@ def _run_generic_backtest_with_sc(version: str, signal_fn,
         _save_result(run_id, result)
     except Exception as e:
         try:
-            conn.execute("UPDATE backtest_runs SET status='error',summary_text=? WHERE run_id=?",
-                         (str(e), run_id))
-            conn.commit()
+            if _bt_file_sink_dir():
+                _bt_sink_write(f"error_{run_id}.json", {"run_id": run_id, "error": str(e), "file_sink_only": True})
+            else:
+                conn.execute("UPDATE backtest_runs SET status='error',summary_text=? WHERE run_id=?",
+                             (str(e), run_id))
+                conn.commit()
         except Exception:
             pass
         finally:
@@ -3387,7 +3998,14 @@ def _run_generic_backtest(version: str, signal_fn,
                            value_trap_extreme_concentration: float = 75.0,
                            adjusted_prices: bool = None,     # W2: None이면 ADJUSTED_PRICES_DEFAULT
                            adjusted_window: int = INDICATOR_MAX_WINDOW,
-                           selection_order: str = None) -> str:     # §26-2 ①: None이면 조정가격 모드 'score', 아니면 'code'(옛 동작)
+                           selection_order: str = None,
+                           legacy_mode: bool = False,
+                           pit_financials: bool = False,
+                           run_set_id: str = None,
+                           run_set_member: dict = None,
+                           pit_universe: bool = False,
+                           execution_contract: bool = None,
+                           survivorship_contract: bool = None) -> str:     # §26-2 ①: None이면 조정가격 모드 'score', 아니면 'code'(옛 동작)
     """V10/V11 공통 백테스트 실행기 (V4 run_backtest 구조 재활용).
     use_market_filter=False: V11 흑자전환처럼 하락장에서도 매수해야 하는 전략에 사용.
     strategy_key: DB에 저장할 전략 키 (v10, v11, v_trend 등). None이면 'combo' 기본값.
@@ -3439,28 +4057,73 @@ def _run_generic_backtest(version: str, signal_fn,
     재실행해도 항상 동일한 결과를 보장한다. None이면 실행 시작 시각으로 자동 고정하고
     그 값을 run spec에 저장한다.
     """
+    def _generic_profit(entry_p, exit_p, qty, mkt_cap, trade_date=None,
+                        participation_ratio=0.0,
+                        entry_participation_ratio=None,
+                        exit_participation_ratio=None):
+        """legacy_mode는 이관 전 자체 비용 규칙을 보존한다."""
+        if legacy_mode:
+            return _net_profit(entry_p, exit_p, qty, mkt_cap)
+        return common_net_profit(entry_p, exit_p, qty, mkt_cap, trade_date, True,
+                                 participation_ratio=participation_ratio,
+                                 entry_participation_ratio=entry_participation_ratio,
+                                 exit_participation_ratio=exit_participation_ratio)
+
+    try:
+        from btfix_engine_boundary import merge_engine_kwargs as _merge_btfix
+        _engine_flags = _merge_btfix({
+            "pit_financials": pit_financials,
+            "adjusted_prices": adjusted_prices,
+            "asof_mktcap": asof_mktcap,
+            "pit_universe": pit_universe,
+            "execution_contract": execution_contract,
+            "survivorship_contract": survivorship_contract,
+            "run_set_id": run_set_id,
+            "run_set_member": run_set_member,
+        })
+        pit_financials = _engine_flags["pit_financials"]
+        adjusted_prices = _engine_flags["adjusted_prices"]
+        asof_mktcap = _engine_flags["asof_mktcap"]
+        pit_universe = _engine_flags["pit_universe"]
+        execution_contract = _engine_flags["execution_contract"]
+        survivorship_contract = _engine_flags["survivorship_contract"]
+        run_set_id = _engine_flags["run_set_id"]
+        run_set_member = _engine_flags["run_set_member"]
+    except ImportError:
+        pass
     _requested_end = end_date
     end_date = confirmed_end_date(end_date)  # 잠정(KRX 확정 전) 가격 제외 — REVIEW_PLAN §23-2 ②
+    from btfix_p0_2 import enforce as _enforce_p0_2
+    _use_adjusted, asof_mktcap, pit_universe = _enforce_p0_2(
+        run_set_id, adjusted_prices, asof_mktcap, pit_universe,
+        pit_financials=pit_financials,
+    )
+    from btfix_p1_5 import DEFAULT_CONTRACT as _p15_contract, enforce as _enforce_p1_5
+    _use_execution_contract = _enforce_p1_5(run_set_id, execution_contract)
+    from btfix_p1_6 import CONTRACT_VERSION as _p16_contract_version
+    from btfix_p1_6 import (
+        enforce as _enforce_p1_6,
+        load_events as _load_p1_6_events,
+        load_restriction_events as _load_p1_6_restrictions,
+    )
+    _use_survivorship_contract = _enforce_p1_6(run_set_id, survivorship_contract)
     init_backtest_db()
-    _use_adjusted = ADJUSTED_PRICES_DEFAULT if adjusted_prices is None else bool(adjusted_prices)
+    if adjusted_prices is None and not _use_adjusted:
+        _use_adjusted = ADJUSTED_PRICES_DEFAULT
     _min_rows = MIN_HISTORY_ROWS.get(getattr(signal_fn, '__name__', ''), MIN_HISTORY_ROWS_DEFAULT)
     _sel_order = selection_order or SELECTION_ORDER_OVERRIDE.get() or ('score' if _use_adjusted else 'code')
     # 백테스트는 라이브 화면과 달리 실행 시작 시점의 데이터로 고정해야 한다.
     # 이 값을 사양에도 남겨 동일 run hash가 살아있는 데이터 갱신을 다시 읽지 않게 한다.
     effective_data_asof_ts = data_asof_ts or datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     _strat_key = strategy_key or version.lower().replace('+', '_').replace(' ', '_')
-    if run_id is None:
-        run_id = str(uuid.uuid4())[:8]
-        conn = connect_primary_db(timeout=120)
+    run_id = run_id or str(uuid.uuid4())[:8]
+    conn = connect_primary_db(readonly=bool(_bt_file_sink_dir()), timeout=120)
+    if not _bt_file_sink_dir():
         conn.execute("""
             INSERT INTO backtest_runs (run_id,name,start_date,end_date,per_stock,max_pos,status,strategy)
             VALUES (?,?,?,?,?,?,'running',?)
+            ON CONFLICT (run_id) DO UPDATE SET status='running', strategy=EXCLUDED.strategy
         """, (run_id, run_name, start_date, end_date, per_stock, max_positions, _strat_key))
-        conn.commit()
-    else:
-        conn = connect_primary_db(timeout=120)
-        conn.execute("UPDATE backtest_runs SET status='running', strategy=? WHERE run_id=?",
-                     (_strat_key, run_id))
         conn.commit()
     record_requested_end(run_id, _requested_end, end_date)   # 요청·실제 end 둘 다 남김(§25-2 ②)
 
@@ -3476,7 +4139,8 @@ def _run_generic_backtest(version: str, signal_fn,
     _record_run_spec(
         run_id,
         _strat_key,
-        "generic_cashledger_v2_20260714",
+        ("generic_cashledger_v3_btfix_p1_5" if _use_execution_contract
+         else "generic_cashledger_v2_20260714"),
         {
             "version": version,
             "signal_fn": getattr(signal_fn, "__name__", str(signal_fn)),
@@ -3512,6 +4176,18 @@ def _run_generic_backtest(version: str, signal_fn,
             "value_trap_extreme_concentration": value_trap_extreme_concentration if value_trap_gate else None,
             "adjusted_prices": bool(_use_adjusted) if _use_adjusted else None,
             "adjusted_window": adjusted_window if _use_adjusted else None,
+            "pit_financials": bool(pit_financials),
+            "pit_universe": bool(pit_universe),
+            "execution_contract": (_p15_contract.payload() if _use_execution_contract else None),
+            "execution_contract_fingerprint": (_p15_contract.fingerprint() if _use_execution_contract else None),
+            "survivorship_contract": (_p16_contract_version if _use_survivorship_contract else None),
+            **({"run_set_id": run_set_id, "run_set_member": run_set_member}
+               if run_set_id else {}),
+            **({key: run_set_member.get(key) for key in (
+                "hypothesis_id", "parameter_hash", "exit_policy_hash",
+                "universe_hash", "benchmark_hash", "seed_group", "family_key",
+                "family_id") if run_set_member and run_set_member.get(key) is not None}
+               if run_set_id else {}),
         },
         signal_timing="close_D",
         execution_timing="next_open",
@@ -3536,7 +4212,8 @@ def _run_generic_backtest(version: str, signal_fn,
                 ORDER BY date ASC
             """, (start_date, end_date)).fetchall()]
 
-        # 재무 데이터 로드
+        # 재무 데이터 로드. New BT-FIX run sets opt in to the fail-closed PIT
+        # adapter; legacy runs retain their historical input contract.
         # data_asof_ts 지정 시 그 시각 이후 UPDATE된 행은 제외(재현성 고정용, 2026-09-04).
         fin_all: Dict[str, list] = {}
         _financial_asof_clause = (
@@ -3545,7 +4222,8 @@ def _run_generic_backtest(version: str, signal_fn,
         _financial_asof_params = (
             (effective_data_asof_ts,) if _financial_updated_at_supported else ()
         )
-        for r in conn.execute(f"""
+        if not pit_financials:
+            for r in conn.execute(f"""
             SELECT f.stock_code, f.year, f.quarter,
                    f.revenue, f.operating_profit, f.eps, f.bps,
                    f.total_equity, f.net_income, f.roe,
@@ -3556,22 +4234,23 @@ def _run_generic_backtest(version: str, signal_fn,
                           WHEN f.quarter=2 THEN printf('%d-08-15', f.year)
                           WHEN f.quarter=3 THEN printf('%d-11-15', f.year)
                           ELSE COALESCE((SELECT a.avail_date FROM fin_disclosure_dates a WHERE a.stock_code=f.stock_code AND a.year=f.year AND a.quarter=4 AND a.is_annual=1), printf('%d-03-31', f.year+1)) END) as avail_date
-            FROM financial_data f
+                   , f.report_type
+            FROM {preferred_period_source('financial_data', 'f')} f
             LEFT JOIN fin_disclosure_dates d ON
                 d.stock_code = f.stock_code AND d.year = f.year
                 AND d.quarter = CASE WHEN f.is_annual=1 THEN 4 ELSE f.quarter END
                 AND d.is_annual = CASE WHEN f.is_annual=1 THEN 1 ELSE 0 END
             WHERE NOT EXISTS (SELECT 1 FROM stock_collection_config q WHERE q.stock_code=f.stock_code AND q.config_key='fs_quirk:dart_unit_error' AND q.config_value LIKE '%' || (CASE WHEN f.is_annual=1 THEN CAST(f.year AS TEXT) || 'Y' ELSE CAST(f.year AS TEXT) || 'Q' || CAST(f.quarter AS TEXT) END) || f.report_type || '%') AND ((f.is_annual=0 AND f.quarter BETWEEN 1 AND 4)
                OR (f.is_annual=1))
-              AND f.report_type IN ('CFS','')
+              AND (f.report_type IN ('CFS','OFS','') OR f.report_type IS NULL)
               {_financial_asof_clause}
-            ORDER BY f.stock_code, f.year, f.quarter, f.report_type DESC, f.id
-        """, _financial_asof_params).fetchall():
-            sc = r[0]
-            fin_all.setdefault(sc, []).append(r[1:])
+            ORDER BY f.stock_code, f.year, f.quarter
+            """, _financial_asof_params).fetchall():
+                sc = r[0]
+                fin_all.setdefault(sc, []).append(r[1:])
 
         # as-of 모드는 현재 유니버스를 읽지 않고 신호일에 유효한 security master를 사용한다.
-        if asof_mktcap and _use_adjusted:
+        if pit_universe:
             # N1(Stock_Strategy §24-4): 종목 목록 = **시뮬레이션 기간 중 하루라도** 마스터상 상장(거래 가능)이던 종목 전부 — 상장폐지 종목 포함.
             # 이력 길이(≥200행) 조건을 기간 전체 행 수로 걸면 시작 직후 폐지된 종목이 '미래에 행이 적다'는 이유로 빠진다(미래 참조).
             # 이력 조건은 신호일마다 과거 행 수(i ≥ 60)로 판정한다(아래 후보 단계).
@@ -3584,6 +4263,10 @@ def _run_generic_backtest(version: str, signal_fn,
                   AND sm.is_tradable=1 AND sm.is_etf_etn=0
                   AND sm.market IN ('KOSPI','KOSDAQ')
                   AND (sm.security_type IS NULL OR sm.security_type != 'preferred')
+                  AND COALESCE(sm.interval_quality,'') NOT LIKE '%approx%'
+                  AND COALESCE(sm.interval_quality,'') NOT LIKE '%fallback%'
+                  AND COALESCE(sm.interval_quality,'') NOT LIKE '%current%'
+                  AND COALESCE(sm.interval_quality,'') NOT LIKE '%ineligible%'
                 WHERE ph.date>=? AND ph.date<=? AND ph.close>0
                 ORDER BY ph.stock_code
             """, (start_date, end_date)).fetchall()]
@@ -3612,6 +4295,38 @@ def _run_generic_backtest(version: str, signal_fn,
                 GROUP BY ph.stock_code HAVING COUNT(*) >= 200
                 ORDER BY ph.stock_code
             """, (mktcap_min, warmup_start, end_date)).fetchall()]
+        pit_universe_intervals: Dict[str, list] = {}
+        if pit_universe and stock_codes:
+            _ph = ",".join("?" * len(stock_codes))
+            for _row in conn.execute(
+                f"""SELECT stock_code,effective_from,effective_to,is_tradable,is_etf_etn,
+                              market,security_type,interval_quality
+                       FROM security_master_history
+                       WHERE stock_code IN ({_ph})
+                       ORDER BY stock_code,effective_from""",
+                stock_codes,
+            ).fetchall():
+                pit_universe_intervals.setdefault(_row[0], []).append(tuple(_row[1:]))
+        if pit_financials:
+            from pit_financial_loader import financial_rows as _pit_financial_rows
+            # Rows are filtered by each signal date later in _get_financial_as_of;
+            # loading through end_date keeps the adapter single-query and
+            # preserves all historical revisions in the in-memory input.
+            pit_asof = min(end_date, effective_data_asof_ts[:10])
+            fin_all = _pit_financial_rows(conn, stock_codes, asof=pit_asof)
+            _ofs_pref = {
+                r[0] for r in conn.execute(
+                    "SELECT stock_code FROM stock_collection_config "
+                    "WHERE config_key='preferred_report_type' "
+                    "AND UPPER(config_value)='OFS'"
+                ).fetchall()
+            }
+            for _code in list(fin_all):
+                if _code in _ofs_pref:
+                    fin_all[_code] = [
+                        r for r in fin_all[_code]
+                        if len(r) > 12 and str(r[12]).upper() == "OFS"
+                    ]
         # 2026-09-20 정책 변경: 문제 있는 종목만 제외하고 계속한다(price_integrity.
         # assert_research_prices 문서화 참고).
         universe_candidate_count = len(stock_codes)
@@ -3636,11 +4351,37 @@ def _run_generic_backtest(version: str, signal_fn,
         # 2026-09-22: conn이 이 함수 뒷부분(강제청산 루프보다 먼저)에서 close()되므로
         # 미리 로드해 둔다 - _load_delisting_outcomes() 문서 참고.
         delisting_recovery = _load_delisting_outcomes(conn, stock_codes)
+        survivorship_events = (
+            _load_p1_6_events(
+                conn, stock_codes, start_date, end_date,
+                as_of_date=(effective_data_asof_ts or end_date)[:10],
+            )
+            if _use_survivorship_contract else {}
+        )
+        survivorship_restrictions = (
+            _load_p1_6_restrictions(
+                conn, stock_codes, start_date, end_date,
+                as_of_date=(effective_data_asof_ts or end_date)[:10],
+            )
+            if _use_survivorship_contract else []
+        )
+        survivorship_identities = (
+            __import__('btfix_p1_6').link_successor_identity(survivorship_events)
+            if _use_survivorship_contract else {}
+        )
         share_intervals: Dict[str, list] = {}
-        if asof_mktcap:
+        # Rebase execution costs require PIT market cap on both entry and exit
+        # fills, even when the separate universe filter is disabled.
+        _needs_pit_execution_cap = bool(asof_mktcap or is_allowed(run_set_id))
+        if _needs_pit_execution_cap:
             for code, effective_from, effective_to, shares, quality in conn.execute(
                 """SELECT stock_code,effective_from,effective_to,shares_issued,quality
-                   FROM security_share_history ORDER BY stock_code,effective_from"""
+                   FROM security_share_history
+                   WHERE COALESCE(quality,'') NOT LIKE '%approx%'
+                     AND COALESCE(quality,'') NOT LIKE '%fallback%'
+                     AND COALESCE(quality,'') NOT LIKE '%current%'
+                     AND COALESCE(quality,'') NOT LIKE '%ineligible%'
+                   ORDER BY stock_code,effective_from"""
             ):
                 share_intervals.setdefault(code, []).append(
                     (effective_from, effective_to, float(shares or 0), quality)
@@ -3676,6 +4417,9 @@ def _run_generic_backtest(version: str, signal_fn,
                     WHERE stock_code=? AND date>=? AND date<=? AND close>0
                     ORDER BY date ASC
                 """, (sc, warmup_start, end_date)).fetchall()
+                if pit_universe:
+                    from btfix_p0_2 import filter_price_rows_pit as _filter_price_rows_pit
+                    rows = _filter_price_rows_pit(rows, pit_universe_intervals.get(sc, ()))
                 if prov:
                     rows = [r for r in rows if (sc, str(r[0])[:10]) not in prov]
                 if len(rows) < (61 if _use_adjusted else 200):
@@ -3713,7 +4457,8 @@ def _run_generic_backtest(version: str, signal_fn,
                      'break_day_liquidations': 0, 'zero_volume_deferred_sells': 0, 'zero_volume_skipped_buys': 0,
                      'share_unknown_breaks': 0, 'candidate_skips_quality_day': 0, 'price_issue_events': len(price_issues),
                      'delisted_exits': 0, 'unevaluable_delistings': 0, 'delisted_entries': 0, 'delisted_stocks_in_universe': 0, 'pit_mktcap_missing': 0,
-                     'quality_day_blocks': sum(len(v) for v in issue_dates.values()), 'break_excluded_stock_days': 0}
+                     'quality_day_blocks': sum(len(v) for v in issue_dates.values()), 'break_excluded_stock_days': 0,
+                     'candidate_skips_pit_universe': 0}
         if _use_adjusted:
             adj_stats['delisted_stocks_in_universe'] = sum(1 for _s in stock_data.values() if _s.get('ends_before_period_end'))
         if _use_adjusted and issue_dates:
@@ -3721,15 +4466,21 @@ def _run_generic_backtest(version: str, signal_fn,
                 if sc in issue_dates:
                     sd['entry_blocked'] = set(issue_dates[sc])   # 품질 표시가 붙은 그날만
         if _use_adjusted and stock_data:
-            _ap = load_adjusted_prices(conn, list(stock_data.keys()), warmup_start, end_date, window=adjusted_window)
+            _ap = load_adjusted_prices(
+                conn, list(stock_data.keys()), warmup_start, end_date,
+                window=adjusted_window,
+                pit_universe_intervals=pit_universe_intervals if pit_universe else None,
+            )
             for sc, sd in stock_data.items():
                 e = _ap.get(sc)
                 if not e or e['dates'] != sd['dates']:
                     adj_stats['misaligned_skipped'] += 1
-                    sd['raw_prices'] = sd['prices']; sd['raw_opens'] = sd['opens']; sd['adj_factor'] = [1.0] * len(sd['dates'])
+                    sd['raw_prices'] = sd['prices']; sd['raw_opens'] = sd['opens']
+                    sd['raw_volume'] = list(sd['volumes']); sd['adj_factor'] = [1.0] * len(sd['dates'])
                     sd['breaks'] = []; sd['excluded_ranges'] = []
                     continue
                 sd['raw_prices'] = list(sd['prices']); sd['raw_opens'] = list(sd['opens'])
+                sd['raw_volume'] = list(e.get('raw_volume', sd['volumes']))
                 f = e['adj_factor']
                 sd['prices'] = e['close']; sd['highs'] = e['high']; sd['lows'] = e['low']; sd['volumes'] = e['volume']
                 sd['opens'] = [0.0 if ro == 0 else eo for ro, eo in zip(sd['raw_opens'], e['open'])]
@@ -3767,6 +4518,44 @@ def _run_generic_backtest(version: str, signal_fn,
                 adj_stats['stocks_with_breaks'] += 1 if e['breaks'] else 0
                 if chart_confluence:
                     sd['chart'] = _chart_prep(sd['dates'], sd['lows'], sd['prices'])
+
+        if _use_survivorship_contract:
+            from btfix_p1_6 import UnknownTerminalState as _UnknownTerminalState
+            # A delisting effective date can fall on the first day the tape has
+            # no bar (KRX keeps one reference day after the last trade).  Those
+            # events sit *outside* the period-end cutoff, so ``load_events``
+            # cannot see them and a name whose prices stop a couple of days
+            # before period end used to raise "unknown terminal state" even
+            # though the KRX/FDR evidence exists.  Accept such an event only
+            # when its date is within P1-6's confirm window of that stock's
+            # last observed bar; anything further is a real tape gap.
+            _late_candidates = {
+                sc: sd['dates'][-1] for sc, sd in stock_data.items()
+                if sd.get('ends_before_period_end') and sc not in survivorship_events
+            }
+            if _late_candidates:
+                from btfix_p1_6 import load_late_terminal_events as _late_events
+                _late = _late_events(conn, _late_candidates,
+                                     grace_days=DELISTING_CONFIRM_DAYS)
+                if _late:
+                    survivorship_events.update(_late)
+                    survivorship_identities = (
+                        __import__('btfix_p1_6').link_successor_identity(survivorship_events)
+                    )
+                    adj_stats['delisted_events_from_master_end'] = len(_late)
+            unknown = [
+                sc for sc, sd in stock_data.items()
+                if ((sc in survivorship_events and not survivorship_events[sc].event_date)
+                    or (sd.get('ends_before_period_end') and sc not in survivorship_events))
+            ]
+            unknown_restrictions = sorted({
+                e.stock_code for e in survivorship_restrictions if not e.event_date
+            })
+            unknown.extend(code for code in unknown_restrictions if code not in unknown)
+            if unknown:
+                raise _UnknownTerminalState(
+                    "BT-FIX P1-6 unknown terminal state/date: " + ",".join(sorted(unknown))
+                )
 
         # ── 밸류트랩 가드레일 사전계산 (2026-09-06, value_trap_gate=True일 때만) ──
         # 저유동성+대주주 지분집중 조합 종목을 신규매수 후보에서 제외 (docstring 참조).
@@ -3908,6 +4697,8 @@ def _run_generic_backtest(version: str, signal_fn,
         positions: Dict[str, dict] = {}
         trades:    list = []
         equity_curve: list = []
+        settlement_pending: list[tuple[int, float]] = []
+        sim_day_index = {d: n for n, d in enumerate(sim_dates)}
         financial_provenance: list = []
         monthly_buys: Dict[str, int] = {}  # 'YYYY-MM' → 월별 신규 매수 건수
         _pb_g: Dict[str, dict] = {}   # pending buys  (D+1 집행)
@@ -3922,18 +4713,39 @@ def _run_generic_backtest(version: str, signal_fn,
                 }
             return {
                 'decision_date': decision_date,
-                'source_row_id': fin[11] if len(fin) > 11 else 'LEGACY_ROW_WITHOUT_ID',
+                'source_row_id': (fin[16] if len(fin) > 16 else
+                                  (fin[11] if len(fin) > 11 else 'LEGACY_ROW_WITHOUT_ID')),
                 'available_at': fin[10] if len(fin) > 10 else None,
-                'source_key': f"{fin[0]}Q{fin[1]}:{fin[12] if len(fin) > 12 else ''}",
+                'source_key': f"{fin[0]}Q{fin[1]}:{fin[12] if len(fin) > 12 else ''}:"
+                              f"{fin[16] if len(fin) > 16 else ''}",
             }
 
         def _marked_equity(day: str) -> float:
-            value = cash
+            value = cash + _settlement_pending_total(settlement_pending)
             for sc, pos in positions.items():
                 i = date_idx.get(sc, {}).get(day)
                 price = stock_data[sc]['prices'][i] if i is not None else pos['entry_price']
                 value += price * pos['qty']
             return value
+
+        def _release_settled(day: str) -> None:
+            """Release sale proceeds only after the declared trading-day lag."""
+            nonlocal cash
+            current = sim_day_index.get(day, 0)
+            ready = [amount for due, amount in settlement_pending if due <= current]
+            if ready:
+                cash += sum(ready)
+                settlement_pending[:] = [(due, amount) for due, amount in settlement_pending
+                                         if due > current]
+
+        def _credit_sale(day: str, amount: float) -> None:
+            nonlocal cash
+            if not _use_execution_contract:
+                cash += amount
+                return
+            from btfix_p1_5 import DEFAULT_CONTRACT
+            due = sim_day_index.get(day, 0) + DEFAULT_CONTRACT.settlement_days
+            settlement_pending.append((due, float(amount)))
 
         def _dynamic_limit(day: str) -> int:
             # 1억원/1천만원 단위로 시작하고, 평가자산 1.1억원부터 11번째 슬롯을 허용한다.
@@ -3941,27 +4753,92 @@ def _run_generic_backtest(version: str, signal_fn,
 
         def _pit_mc(sc, day_, raw_px):
             """신호일 PIT 시총(억원) = 상장주식 수(security_share_history) × 원주가. 주식 수를 모르면 가장 보수적(최소 시총 = 최대 슬리피지)."""
-            sh = _shares_asof(sc, day_) if asof_mktcap else 0
+            sh = _shares_asof(sc, day_) if _needs_pit_execution_cap else 0
             if sh and sh > 0:
                 return sh * raw_px / 1e8
             adj_stats['pit_mktcap_missing'] += 1
             return 1.0
 
-        def _close_at(sc, pos, sd, i, price, reason, day_):
-            """보유 종목을 조정 단위 `price`로 즉시 청산(단절 처리용). 현금·거래 기록 갱신."""
+        def _strict_bar(sd, i):
+            """Build raw KRX inputs; adjusted prices never reach tick/limit logic."""
+            factors = sd.get('adj_factor') or []
+            factor = float(factors[i] or 1.0) if i < len(factors) else 1.0
+            def at(names, default=0.0):
+                for name in names:
+                    values = sd.get(name)
+                    if values is not None and i < len(values):
+                        return values[i]
+                return default
+            vwap = at(('vwap', 'VWAP'), None)
+            raw_volumes = sd.get('raw_volume') or sd.get('raw_volumes')
+            raw_volume = (raw_volumes[i] if raw_volumes is not None and i < len(raw_volumes)
+                          else at(('volumes', 'v')))
+            return {
+                'open': float(at(('opens', 'o')) or 0.0) / factor,
+                'close': float(at(('prices', 'c')) or 0.0) / factor,
+                'vwap': float(vwap) / factor if vwap else None,
+                'volume': float(raw_volume or 0.0),
+                'status': sd.get('status'),
+            }, factor
+
+        def _strict_previous_close(sd, i):
+            if i <= 0:
+                return None
+            factors = sd.get('adj_factor') or []
+            factor = float(factors[i - 1] or 1.0) if i - 1 < len(factors) else 1.0
+            return float(sd['prices'][i - 1]) / factor
+
+        def _close_at(sc, pos, sd, i, price, reason, day_, *, force_terminal=False,
+                      terminal_price_basis=None):
+            """Liquidate through the execution contract, except terminal exits.
+
+            A dated delisting is an explicit terminal event: it fills at the
+            computed terminal price on the event/last-traded bar, bypassing the
+            ordinary next-open order path.  This is the survivorship contract's
+            documented execution exception, not a general execution shortcut.
+            """
             nonlocal cash
-            net_amt, net_pct = _net_profit(pos['entry_price'], price, pos['qty'], pos.get('mkt_cap_억', sd.get('mkt_cap_억', 500)))
+            qty = pos['qty']
+            exit_participation = 0.0
+            if _use_execution_contract and not force_terminal:
+                raw_bar, factor = _strict_bar(sd, i)
+                raw_qty = int(pos.get('qty_raw', round(pos['qty'] * factor)))
+                _exit_mc = _pit_mc(sc, day_, raw_bar['open'])
+                order = common_execute_order(
+                    sd, i, 'sell', _strict_previous_close(sd, i),
+                    False, price_limit=True, halt=True, participation=True,
+                    execution_contract=True, requested_qty=raw_qty,
+                    trade_date=day_, mkt_cap_억=_exit_mc,
+                    raw_bar=raw_bar, price_scale=factor)
+                if not order.get('filled'):
+                    return False
+                price = order['price']
+                qty = order['quantity'] / factor
+                exit_participation = order.get('participation_ratio', 0.0)
+            net_amt, net_pct = _generic_profit(
+                pos['entry_price'], price, qty,
+                (_exit_mc if _use_execution_contract else pos.get('mkt_cap_억', sd.get('mkt_cap_억', 500))), day_,
+                exit_participation,
+                entry_participation_ratio=pos.get('entry_participation_ratio', 0.0),
+                exit_participation_ratio=exit_participation)
             _f = sd['adj_factor'][i]
             trades.append({'stock_code': sc, 'entry_date': pos['entry_date'], 'exit_date': day_,
-                           'entry_price': pos['entry_price'], 'exit_price': price, 'qty': pos['qty'],
+                           'entry_price': pos['entry_price'], 'exit_price': price, 'qty': qty,
                            'profit_pct': net_pct, 'profit_amt': net_amt, 'exit_reason': reason,
                            'exit_price_raw': round(price / _f, 4) if _f else price,
                            'entry_price_raw': pos.get('entry_price_raw'), 'qty_raw': pos.get('qty_raw')})
-            cash += pos.get('cost', pos['entry_price'] * pos['qty']) + net_amt
+            if _use_survivorship_contract:
+                trades[-1]['stable_identity'] = pos.get(
+                    'stable_identity', survivorship_identities.get(sc, sc))
+                if terminal_price_basis:
+                    trades[-1]['terminal_price_basis'] = terminal_price_basis
+            _credit_sale(day_, pos.get('cost', pos['entry_price'] * pos['qty']) + net_amt)
             del positions[sc]
             _ps_g.pop(sc, None)
+            return True
 
         for day in sim_dates:
+            _release_settled(day)
 
             # ── 단절 당일: 공시 근거 없이 보유 중이던 종목은 직전 거래일 종가로 청산 처리(가짜 손익 방지, D12 ②) ──
             if _use_adjusted:
@@ -3971,7 +4848,8 @@ def _run_generic_backtest(version: str, signal_fn,
                     if i is not None and i > 0 and day in sd.get('breaks', ()):
                         _k = last_tradable_index_before(sd, i)
                         _k = i - 1 if _k is None else _k
-                        _close_at(sc, pos, sd, i, sd['prices'][_k], '단절 당일 청산(공시 근거 없음·평가 불가)', day)
+                        if not _close_at(sc, pos, sd, i, sd['prices'][_k], '단절 당일 청산(공시 근거 없음·평가 불가)', day):
+                            continue
                         trades[-1]['evaluation'] = 'unevaluable_break'     # 별도 집계: 손익은 정지 직전 거래 가능일 종가 기준
                         trades[-1]['basis_date'] = sd['dates'][_k]
                         adj_stats['break_day_liquidations'] += 1
@@ -3988,14 +4866,44 @@ def _run_generic_backtest(version: str, signal_fn,
                 if day not in im:
                     continue
                 i   = im[day]
+                if legacy_mode:
+                    constraint = execution_constraints(sd, i, "sell", sd['prices'][i - 1] if i > 0 else None)
+                    if not constraint["allowed"]:
+                        continue
+                    curr = execution_price_for_day(sd, i, "next_open")
+                else:
+                    _raw_bar, _factor = _strict_bar(sd, i) if _use_execution_contract else (None, 1.0)
+                    _exit_mc = (_pit_mc(sc, day, _raw_bar['open'])
+                                if _use_execution_contract else pos.get('mkt_cap_억', sd.get('mkt_cap_억', 500)))
+                    order = common_execute_order(sd, i, "sell", (_strict_previous_close(sd, i)
+                                                                 if _use_execution_contract
+                                                                 else (sd['prices'][i - 1] if i > 0 else None)),
+                                                 False, price_limit=True, halt=True, participation=True,
+                                                 execution_contract=_use_execution_contract,
+                                                 requested_qty=(int(pos.get('qty_raw', round(pos.get('qty', 0) * _factor)))
+                                                                if _use_execution_contract else int(pos.get('qty', 0))),
+                                                 trade_date=day,
+                                                 mkt_cap_억=_exit_mc,
+                                                 raw_bar=_raw_bar,
+                                                 price_scale=_factor)
+                    if not order["filled"]:
+                        continue
+                    constraint, curr = order, order["price"]
                 if _use_adjusted and (sd['volumes'][i] or 0) <= 0:
                     adj_stats['zero_volume_deferred_sells'] += 1   # 거래 불가능한 날 — 매도 주문은 다음 거래일로 이월
                     continue
-                op  = sd['opens'][i] if i < len(sd.get('opens', [])) else 0.0
-                curr = op if op > 0 else sd['prices'][i]
-                net_amt, net_pct = _net_profit(
-                    pos['entry_price'], curr, pos['qty'],
-                    pos.get('mkt_cap_억', sd.get('mkt_cap_억', 500))
+                if curr is None:
+                    continue
+                _sell_qty = (min(float(pos.get('qty', 0)), float(constraint.get('quantity', pos.get('qty', 0))) / (_factor if _use_execution_contract and _use_adjusted else 1.0))
+                             if _use_execution_contract else float(pos.get('qty', 0)))
+                if _sell_qty <= 0:
+                    continue
+                net_amt, net_pct = _generic_profit(
+                    pos['entry_price'], curr, _sell_qty,
+                    (_exit_mc if _use_execution_contract else pos.get('mkt_cap_억', sd.get('mkt_cap_억', 500))), day,
+                    constraint.get('participation_ratio', 0.0),
+                    entry_participation_ratio=pos.get('entry_participation_ratio', 0.0),
+                    exit_participation_ratio=constraint.get('participation_ratio', 0.0)
                 )
                 _t = {
                     'stock_code':  sc,
@@ -4003,19 +4911,30 @@ def _run_generic_backtest(version: str, signal_fn,
                     'exit_date':   day,
                     'entry_price': pos['entry_price'],
                     'exit_price':  curr,
-                    'qty':         pos['qty'],
+                    'qty':         _sell_qty,
                     'profit_pct':  net_pct,
                     'profit_amt':  net_amt,
                     'exit_reason': _ps_g[sc].get('reason', '매도'),
                 }
+                if _use_survivorship_contract:
+                    _t['stable_identity'] = pos.get(
+                        'stable_identity', survivorship_identities.get(sc, sc))
                 if _use_adjusted:
                     _f = sd['adj_factor'][i]
                     _t.update({'exit_price_raw': round(curr / _f, 4) if _f else curr, 'entry_price_raw': pos.get('entry_price_raw'),
                                'qty_raw': pos.get('qty_raw')})
                 trades.append(_t)
-                cash += pos.get('cost', pos['entry_price'] * pos['qty']) + net_amt
-                del positions[sc]
-                to_remove.append(sc)
+                _cost_part = pos.get('cost', pos['entry_price'] * pos['qty']) * (_sell_qty / pos['qty'])
+                _credit_sale(day, _cost_part + net_amt)
+                if _sell_qty >= pos['qty']:
+                    del positions[sc]
+                    to_remove.append(sc)
+                else:
+                    pos['qty'] -= _sell_qty
+                    pos['cost'] -= _cost_part
+                    if _use_execution_contract and _use_adjusted:
+                        pos['qty_raw'] = max(0, int(pos.get('qty_raw', 0)) - int(constraint.get('quantity', 0)))
+                    # Keep the pending sell so an unfilled remainder is retried.
             for sc in to_remove:
                 _ps_g.pop(sc, None)
 
@@ -4040,29 +4959,87 @@ def _run_generic_backtest(version: str, signal_fn,
                 if _use_adjusted and (sd['volumes'][i] or 0) <= 0:
                     adj_stats['zero_volume_skipped_buys'] += 1
                     continue
-                op = sd['opens'][i] if i < len(sd.get('opens', [])) else 0.0
-                curr = op if op > 0 else sd['prices'][i]
+                if legacy_mode:
+                    constraint = execution_constraints(sd, i, "buy", sd['prices'][i - 1] if i > 0 else None)
+                    if not constraint["allowed"]:
+                        continue
+                    curr = execution_price_for_day(sd, i, "next_open")
+                else:
+                    _raw_bar, _factor = _strict_bar(sd, i) if _use_execution_contract else (None, 1.0)
+                    _raw_open_for_mc = (
+                        _raw_bar['open'] if _use_adjusted and _use_execution_contract
+                        else (sd.get('opens', sd.get('o', []))[i] if i < len(sd.get('opens', sd.get('o', []))) else 0.0)
+                    )
+                    _buy_mc = (_pit_mc(sc, day, _raw_open_for_mc)
+                               if _use_execution_contract else sd.get('mkt_cap_억', mktcap_min))
+                    order = common_execute_order(sd, i, "buy", (_strict_previous_close(sd, i)
+                                                                if _use_execution_contract and _use_adjusted
+                                                                else (sd['prices'][i - 1] if i > 0 else None)),
+                                                 False, price_limit=True, halt=True, participation=True,
+                                                 execution_contract=_use_execution_contract,
+                                                 trade_date=day, mkt_cap_억=_buy_mc,
+                                                 raw_bar=_raw_bar, price_scale=_factor)
+                    if not order["filled"]:
+                        continue
+                    constraint, curr = order, order["price"]
+                if curr is None:
+                    continue
                 _eff_per_stock = per_stock * vol_scale.get(day, 1.0) if vol_scale_gate else per_stock
-                budget = min(_eff_per_stock, cash)
+                budget = min(_eff_per_stock, cash, constraint.get("max_notional", _eff_per_stock))
+                _p15_max_qty = constraint.get("max_quantity") if _use_execution_contract else None
+                _commitment = None
                 if _use_adjusted:
                     # 실제로 살 수 있는 원주가 기준 정수 주식 → 조정 단위로 환산(원가 = 원주가×주식수 유지)
                     _f = sd['adj_factor'][i] or 1.0
                     _raw_px = curr / _f
-                    qty_raw = int(budget // _raw_px)
+                    if _use_execution_contract:
+                        from btfix_p1_5 import reserved_buy_quantity as _p15_reserved_buy_quantity
+                        qty_raw = _p15_reserved_buy_quantity(
+                            budget, _raw_px, _buy_mc, day, _p15_max_qty)
+                    else:
+                        qty_raw = int(budget // _raw_px)
                     if qty_raw < 1:
                         continue
                     qty = qty_raw / _f   # 사건 뒤 늘어난 주식 수(조정 단위) = 원주가 주식수 ÷ 계수
                     cost = qty_raw * _raw_px
+                    _fill_volume = (float(_raw_bar.get('volume', 0.0))
+                                    if _use_execution_contract else float(sd['volumes'][i] or 0.0))
+                    _fill_ratio = qty_raw / _fill_volume if _fill_volume > 0 else 0.0
+                    constraint['quantity'] = qty_raw
+                    constraint['participation_ratio'] = _fill_ratio
+                    from btfix_p1_5 import reserved_buy_amount as _p15_reserved_buy_amount
+                    _commitment = _p15_reserved_buy_amount(qty_raw, _raw_px, _buy_mc, day, _fill_ratio)
+                    if not _use_execution_contract:
+                        _commitment = cost
                 else:
-                    qty = int(budget // curr)
+                    _commitment = cost = 0.0
+                    if _use_execution_contract:
+                        from btfix_p1_5 import reserved_buy_quantity as _p15_reserved_buy_quantity
+                        qty = _p15_reserved_buy_quantity(
+                            budget, curr, _buy_mc, day, _p15_max_qty)
+                    else:
+                        qty = int(budget // curr)
                     if qty < 1:
                         continue
                     cost = qty * curr
-                cash -= cost
+                    if _use_execution_contract:
+                        _fill_volume = float(sd['volumes'][i] or 0.0)
+                        _fill_ratio = qty / _fill_volume if _fill_volume > 0 else 0.0
+                        constraint['quantity'] = qty
+                        constraint['participation_ratio'] = _fill_ratio
+                        from btfix_p1_5 import reserved_buy_amount as _p15_reserved_buy_amount
+                        _commitment = _p15_reserved_buy_amount(qty, curr, _buy_mc, day, _fill_ratio)
+                    else:
+                        _commitment = cost
+                cash -= _commitment
                 positions[sc] = {'entry_date': day, 'entry_price': curr,
-                                 'qty': qty, 'cost': cost,
+                                 'qty': qty, 'cost': _commitment,
                                  'peak_price': curr, 'hold_days': 0,
-                                 'mkt_cap_억': (_pit_mc(sc, day, _raw_px) if _use_adjusted else sd.get('mkt_cap_억', mktcap_min))}
+                                 'mkt_cap_억': _buy_mc,
+                                 **({'stable_identity': survivorship_identities.get(sc, sc)}
+                                    if _use_survivorship_contract else {})}
+                if _use_execution_contract:
+                    positions[sc]['entry_participation_ratio'] = constraint.get('participation_ratio', 0.0)
                 if _use_adjusted:
                     positions[sc].update({'entry_price_raw': round(_raw_px, 4), 'qty_raw': qty_raw})
                     if sd.get('ends_before_period_end'):
@@ -4077,21 +5054,89 @@ def _run_generic_backtest(version: str, signal_fn,
             # 하락장에도 항상 실행 — 손절/추적손절은 시장방향과 무관하게 적용
             for sc, pos in list(positions.items()):
                 im = date_idx.get(sc, {})
-                if day not in im:
-                    continue
-                i  = im[day]
                 sd = stock_data[sc]
                 # 상장폐지·거래종료(N1 ②): 이 종목 자료가 기간 끝 전에 끝나고 오늘이 마지막 거래 가능일(거래량>0)이면 그 종가로 청산.
                 # 확정된 합병·현금 회수가 있으면(`delisting_outcomes`) 그 값을 우선. 정리매매 구간이 자료에 있으면 그 마지막 날까지 보유한 것으로 본다.
-                if _use_adjusted and sd.get('ends_before_period_end') and sd.get('last_tradable_i') == i:
+                _p16_event = survivorship_events.get(sc) if _use_survivorship_contract else None
+                if (_use_survivorship_contract and _p16_event is not None
+                        and __import__('btfix_p1_6').event_is_due(_p16_event, day)):
+                    from btfix_p1_6 import terminal_index as _p16_terminal_index
+                    _terminal_i = _p16_terminal_index(_p16_event, sd['dates'], sd['volumes'])
+                    if day in im and im[day] < _terminal_i:
+                        continue
+                    from btfix_p1_6 import terminal_exit as _p16_terminal_exit
+                    _last_price = sd['prices'][_terminal_i] if (sd['volumes'][_terminal_i] or 0) > 0 else None
+                    _reference_price = sd['prices'][_terminal_i]
+                    _terminal_px, _terminal_method = _p16_terminal_exit(
+                        _p16_event,
+                        last_traded_price=_last_price,
+                        declared_haircut=_p16_event.declared_haircut,
+                        reference_price=_reference_price,
+                    )
+                    if _use_adjusted:
+                        _terminal_px *= sd['adj_factor'][_terminal_i]
+                    if not _close_at(sc, pos, sd, _terminal_i, _terminal_px,
+                                     '상장폐지 청산(delisted):' + _terminal_method, sd['dates'][_terminal_i],
+                                     force_terminal=True,
+                                     terminal_price_basis=('last_traded_close' if _last_price is not None
+                                                           else 'last_known_close_declared_cause_haircut')):
+                        raise _UnknownTerminalState(f"BT-FIX P1-6 terminal exit was not executable: {sc}")
+                    trades[-1].update({
+                        'delisted': True,
+                        'terminal_event_date': _p16_event.event_date,
+                        'terminal_source': _p16_event.source,
+                        'terminal_source_record': _p16_event.source_record,
+                        'terminal_method': _terminal_method,
+                        'stable_identity': survivorship_identities.get(sc, sc),
+                    })
+                    adj_stats['delisted_exits'] += 1
+                    continue
+                if day not in im:
+                    continue
+                i  = im[day]
+                if (_use_adjusted and sd.get('ends_before_period_end')
+                        and sd.get('last_tradable_i') == i):
+                    if _use_survivorship_contract:
+                        from btfix_p1_6 import terminal_exit as _p16_terminal_exit
+                        _event = survivorship_events.get(sc)
+                        if _event is None or not _event.event_date:
+                            raise _UnknownTerminalState(
+                                f"BT-FIX P1-6 unknown terminal state/date: {sc}"
+                            )
+                        _last_price = sd['prices'][i] if (sd['volumes'][i] or 0) > 0 else None
+                        _reference_price = sd['prices'][i]
+                        _terminal_px, _terminal_method = _p16_terminal_exit(
+                            _event,
+                            last_traded_price=_last_price,
+                            declared_haircut=_event.declared_haircut,
+                            reference_price=_reference_price,
+                        )
+                        _terminal_px *= sd['adj_factor'][i]
+                        if not _close_at(sc, pos, sd, i, _terminal_px,
+                                         '상장폐지 청산(delisted):' + _terminal_method, day,
+                                         force_terminal=True,
+                                         terminal_price_basis=('last_traded_close' if _last_price is not None
+                                                               else 'last_known_close_declared_cause_haircut')):
+                            continue
+                        trades[-1].update({
+                            'delisted': True,
+                            'terminal_event_date': _event.event_date,
+                            'terminal_source': _event.source,
+                            'terminal_source_record': _event.source_record,
+                            'terminal_method': _terminal_method,
+                            'stable_identity': survivorship_identities.get(sc, sc),
+                        })
+                        adj_stats['delisted_exits'] += 1
+                        continue
                     _rec = delisting_recovery.get(sc)
                     _px = (_rec[0] * sd['adj_factor'][i]) if _rec else sd['prices'][i]
-                    _close_at(sc, pos, sd, i, _px, '상장폐지 청산(delisted)' + (f":{_rec[1]}" if _rec else ''), day)
+                    if not _close_at(sc, pos, sd, i, _px, '상장폐지 청산(delisted)' + (f":{_rec[1]}" if _rec else ''), day):
+                        continue
                     trades[-1]['delisted'] = True
                     if sd.get('delisting_confirmed'):
                         adj_stats['delisted_exits'] += 1
                     else:
-                        trades[-1]['evaluation'] = 'unevaluable_delisting'   # 마스터상 폐지가 아닌데 자료만 끊김 — 손익은 마지막 거래일 종가, 별도 집계
+                        trades[-1]['evaluation'] = 'unevaluable_delisting'
                         adj_stats['unevaluable_delistings'] += 1
                     continue
                 # 단절이 다가오고 그 사건이 공시돼 있으며 오늘이 단절 전 '거래 가능한 마지막 날'이면 오늘 종가로 사전 청산(D12 ②, §18-2).
@@ -4101,7 +5146,8 @@ def _run_generic_backtest(version: str, signal_fn,
                     if _bi < len(sd['breaks']):
                         _nb = sd['breaks'][_bi]
                         if last_tradable_day_before_break(sd, (sd.get('break_disclosed') or {}).get(_nb), _nb) == day:
-                            _close_at(sc, pos, sd, i, sd['prices'][i], '단절 전 청산(D12, 공시 후)', day)
+                            if not _close_at(sc, pos, sd, i, sd['prices'][i], '단절 전 청산(D12, 공시 후)', day):
+                                continue
                             adj_stats['break_liquidations'] += 1
                             continue
                 if sc in _ps_g:
@@ -4133,6 +5179,11 @@ def _run_generic_backtest(version: str, signal_fn,
                     if day not in im:
                         continue
                     i = im[day]
+                    if pit_universe:
+                        from btfix_p0_2 import pit_universe_eligible as _pit_universe_eligible
+                        if not _pit_universe_eligible(pit_universe_intervals.get(sc, ()), day):
+                            adj_stats['candidate_skips_pit_universe'] += 1
+                            continue
                     if asof_mktcap:
                         sh = _shares_asof(sc, day)
                         if sh <= 0 or sh * sd.get('raw_prices', sd['prices'])[i] / 1e8 < mktcap_min:
@@ -4180,30 +5231,138 @@ def _run_generic_backtest(version: str, signal_fn,
         for sc, pos in list(positions.items()):
             sd = stock_data[sc]
             im = date_idx.get(sc, {})
+            _p16_event = survivorship_events.get(sc) if _use_survivorship_contract else None
+            if (_p16_event is not None and _p16_event.event_date
+                    and last_day and _p16_event.event_date <= last_day):
+                from btfix_p1_6 import UnknownTerminalState as _UnknownTerminalState
+                from btfix_p1_6 import terminal_exit as _p16_terminal_exit
+                _event = _p16_event
+                if not _event.event_date:
+                    raise _UnknownTerminalState(
+                        f"BT-FIX P1-6 unknown terminal state/date: {sc}"
+                    )
+                _last_i = sd.get('last_tradable_i')
+                if _last_i is None:
+                    raise _UnknownTerminalState(
+                        f"BT-FIX P1-6 no executable terminal price: {sc}"
+                    )
+                _last_price = sd['prices'][_last_i] if (sd['volumes'][_last_i] or 0) > 0 else None
+                _reference_price = sd['prices'][_last_i]
+                _terminal_px, _terminal_method = _p16_terminal_exit(
+                    _event,
+                    last_traded_price=_last_price,
+                    declared_haircut=_event.declared_haircut,
+                    reference_price=_reference_price,
+                )
+                _terminal_px *= sd['adj_factor'][_last_i] if _use_adjusted else 1.0
+                _terminal_day = sd['dates'][_last_i]
+                if not _close_at(sc, pos, sd, _last_i, _terminal_px,
+                                 '상장폐지 청산(delisted):' + _terminal_method, _terminal_day,
+                                 force_terminal=True,
+                                 terminal_price_basis=('last_traded_close' if _last_price is not None
+                                                       else 'last_known_close_declared_cause_haircut')):
+                    raise _UnknownTerminalState(
+                        f"BT-FIX P1-6 terminal exit was not executable: {sc}"
+                    )
+                trades[-1].update({
+                    'delisted': True,
+                    'terminal_event_date': _event.event_date,
+                    'terminal_source': _event.source,
+                    'terminal_source_record': _event.source_record,
+                    'terminal_method': _terminal_method,
+                    'stable_identity': survivorship_identities.get(sc, sc),
+                })
+                adj_stats['delisted_exits'] += 1
+                continue
             curr, final_reason = _final_liquidation_quote(
                 last_day, im, sd['prices'],
                 delisting_recovery=delisting_recovery.get(sc),
             )
-            net_amt, net_pct = _net_profit(
-                pos['entry_price'], curr, pos['qty'], pos.get('mkt_cap_억', 500)
-            )
-            _t = {
-                'stock_code': sc, 'entry_date': pos['entry_date'],
-                'exit_date': last_day or pos['entry_date'],
-                'entry_price': pos['entry_price'], 'exit_price': curr,
-                'qty': pos['qty'],
-                'profit_pct': net_pct,
-                'profit_amt': net_amt,
-                'exit_reason': final_reason,
-            }
-            if _use_adjusted:
-                _t.update({'entry_price_raw': pos.get('entry_price_raw'), 'qty_raw': pos.get('qty_raw')})
-            trades.append(_t)
-            cash += pos.get('cost', pos['entry_price'] * pos['qty']) + net_amt
-            del positions[sc]
+            if _use_execution_contract and last_day and last_day in im:
+                i = im[last_day]
+                raw_bar, factor = _strict_bar(sd, i)
+                raw_qty = int(pos.get('qty_raw', round(pos['qty'] * factor)))
+                _exit_mc = _pit_mc(sc, last_day, raw_bar['open'])
+                order = common_execute_order(
+                    sd, i, 'sell', _strict_previous_close(sd, i),
+                    False, price_limit=True, halt=True, participation=True,
+                    execution_contract=True, requested_qty=raw_qty,
+                    trade_date=last_day, mkt_cap_억=_exit_mc,
+                    raw_bar=raw_bar, price_scale=factor)
+                if order.get('filled'):
+                    curr = order['price']; qty = order['quantity'] / factor
+                    exit_ratio = order.get('participation_ratio', 0.0)
+                    net_amt, net_pct = _generic_profit(
+                        pos['entry_price'], curr, qty, _exit_mc, last_day,
+                        exit_ratio, entry_participation_ratio=pos.get('entry_participation_ratio', 0.0),
+                        exit_participation_ratio=exit_ratio)
+                    trades.append({'stock_code': sc, 'entry_date': pos['entry_date'],
+                                   'exit_date': last_day, 'entry_price': pos['entry_price'],
+                                   'exit_price': curr, 'qty': qty, 'profit_pct': net_pct,
+                                   'profit_amt': net_amt, 'exit_reason': '기간종료(실행가능 청산)',
+                                   'execution_status': 'executed', 'executable_fill': True,
+                                   'entry_price_raw': pos.get('entry_price_raw'),
+                                   'qty_raw': pos.get('qty_raw')})
+                    _credit_sale(last_day, pos.get('cost', pos['entry_price'] * pos['qty']) + net_amt)
+                else:
+                    # The period-end bar exists but the order did not fill, so
+                    # the position is marked rather than sold.  The trade ledger
+                    # still needs profit fields: without them ``_calc_metrics``
+                    # raised KeyError('profit_amt') and the whole cell was lost.
+                    # The mark is a pure price revaluation (no exit costs are
+                    # charged because nothing was executed) and the entry
+                    # commitment is released back to cash, so
+                    # ``cash_reconciliation`` stays exact.
+                    _mark_value, _mark_amt, _mark_pct = _marked_position_result(
+                        curr, pos['qty'], float(pos.get('cost', pos['entry_price'] * pos['qty'])))
+                    trades.append({'stock_code': sc, 'entry_date': pos['entry_date'],
+                                   'exit_date': last_day, 'entry_price': pos['entry_price'],
+                                   'exit_price': curr, 'qty': pos['qty'],
+                                   'profit_pct': round(_mark_pct, 4),
+                                   'profit_amt': round(_mark_amt, 4),
+                                   'exit_reason': final_reason, 'execution_status': 'mark_to_market',
+                                   'executable_fill': False, 'evaluation': 'unfilled_period_end',
+                                   'entry_price_raw': pos.get('entry_price_raw'),
+                                   'qty_raw': pos.get('qty_raw')})
+                    # Release the marked market value (not cost + profit):
+                    # the entry commitment included the buy fee, which is a
+                    # real cost and must stay deducted.  The trade's
+                    # profit_amt is therefore net of that fee, so
+                    # final_cash == initial + sum(profit_amt) still holds.
+                    cash += _mark_value
+                del positions[sc]
+            else:
+                net_amt, net_pct = _generic_profit(
+                    pos['entry_price'], curr, pos['qty'], pos.get('mkt_cap_억', 500), last_day
+                )
+                _t = {
+                    'stock_code': sc, 'entry_date': pos['entry_date'],
+                    'exit_date': last_day or pos['entry_date'],
+                    'entry_price': pos['entry_price'], 'exit_price': curr,
+                    'qty': pos['qty'], 'profit_pct': net_pct, 'profit_amt': net_amt,
+                    'exit_reason': final_reason, 'execution_status': 'mark_to_market',
+                    'executable_fill': False,
+                }
+                if _use_survivorship_contract:
+                    _t['stable_identity'] = pos.get(
+                        'stable_identity', survivorship_identities.get(sc, sc))
+                trades.append(_t)
+                cash += pos.get('cost', pos['entry_price'] * pos['qty']) + net_amt
+                del positions[sc]
+
+        # T+2 settlement receivables from the final sessions are real cash
+        # owed to the account.  Without this flush the last sale proceeds stay
+        # in ``settlement_pending`` forever, so ``final_cash`` is short by the
+        # unsettled amount and ``cash_reconciliation`` fails even though every
+        # trade is accounted for.  Flushing at period end (and marking pending
+        # amounts in ``_marked_equity``) keeps
+        # ``final_cash == initial_cash + sum(profit_amt)`` exact.
+        if settlement_pending:
+            cash += _settlement_pending_total(settlement_pending)
+            settlement_pending.clear()
 
         # 종목명 + 성과
-        conn2 = connect_primary_db(timeout=120)
+        conn2 = connect_primary_db(readonly=bool(_bt_file_sink_dir()), timeout=120)
         name_map = {}
         codes = list({t['stock_code'] for t in trades})
         for idx in range(0, len(codes), 100):
@@ -4252,19 +5411,27 @@ def _run_generic_backtest(version: str, signal_fn,
             'top_winners':  [{'name': k, 'profit': int(v)} for k, v in sorted(per_name.items(), key=lambda x: -x[1])[:5]],
             'top_losers':   [{'name': k, 'profit': int(v)} for k, v in sorted(per_name.items(), key=lambda x:  x[1])[:5]],
             'exit_reasons': dict(exit_reasons),
+            'execution_contract': (_p15_contract.payload() if _use_execution_contract else None),
+            'execution_contract_fingerprint': (_p15_contract.fingerprint() if _use_execution_contract else None),
+            'survivorship_report': (
+                __import__('btfix_p1_6').survivorship_report(
+                    trades, survivorship_events, total_capital, survivorship_identities,
+                    survivorship_restrictions,
+                ) if _use_survivorship_contract else None
+            ),
             'trades':       sorted(trades, key=lambda x: x['exit_date'], reverse=True),
             'summary':      summary_text,
         }
         _save_result(run_id, result)
         try:
             from run_registry import register_artifact
-            spec_conn = connect_primary_db(timeout=30)
+            spec_conn = connect_primary_db(readonly=bool(_bt_file_sink_dir()), timeout=30)
             spec_row = spec_conn.execute(
                 "SELECT run_hash FROM backtest_run_specs WHERE run_id=?", (run_id,)
             ).fetchone()
             spec_conn.close()
-            if spec_row and spec_row[0]:
-                run_hash = spec_row[0]
+            run_hash = (spec_row[0] if spec_row and spec_row[0] else _bt_sink_run_hash(run_id))
+            if run_hash:
                 register_artifact(run_hash, "execution_contract", True, {
                     "signal_timing": "close_D", "execution_timing": "next_open",
                     "integer_shares": True, "stale_price_exit": "zero_recovery_if_no_period_end_price",
@@ -4277,7 +5444,7 @@ def _run_generic_backtest(version: str, signal_fn,
                     "initial_cash": total_capital, "final_cash": cash,
                     "ledger_expected_cash": expected_cash, "delta": cash_delta,
                 })
-                pit_conn = connect_primary_db(timeout=30)
+                pit_conn = connect_primary_db(readonly=bool(_bt_file_sink_dir()), timeout=30)
                 pit_counts = dict(pit_conn.execute("""
                     SELECT interval_quality,COUNT(*) FROM security_master_history
                     WHERE market IN ('KOSPI','KOSDAQ') AND is_tradable=1 AND is_etf_etn=0
@@ -4330,9 +5497,12 @@ def _run_generic_backtest(version: str, signal_fn,
         import traceback
         err = f"{e}\n{traceback.format_exc()}"
         try:
-            c = connect_primary_db(timeout=120)
-            c.execute("UPDATE backtest_runs SET status='error',summary_text=? WHERE run_id=?", (err, run_id))
-            c.commit(); c.close()
+            if _bt_file_sink_dir():
+                _bt_sink_write(f"error_{run_id}.json", {"run_id": run_id, "error": err, "file_sink_only": True})
+            else:
+                c = connect_primary_db(timeout=120)
+                c.execute("UPDATE backtest_runs SET status='error',summary_text=? WHERE run_id=?", (err, run_id))
+                c.commit(); c.close()
         except Exception:
             pass
         raise
@@ -4360,19 +5530,18 @@ def _load_company_revenue_map(stock_codes: list) -> Dict[str, float]:
     if not stock_codes:
         return {}
     try:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
+        conn = connect_primary_db(timeout=30)
         ph = ",".join("?" * len(stock_codes))
         rows = conn.execute(f"""
-            SELECT stock_code, year, report_type, revenue
-            FROM financial_data
-            WHERE stock_code IN ({ph}) AND is_annual=1
-              AND revenue IS NOT NULL AND revenue > 0
-            ORDER BY stock_code, year DESC,
-                     CASE report_type WHEN 'CFS' THEN 0 ELSE 1 END
+            SELECT stock_code, year, revenue
+            FROM {preferred_period_source('financial_data', 'f')} f
+            WHERE f.stock_code IN ({ph}) AND f.is_annual=1
+              AND f.revenue IS NOT NULL AND f.revenue > 0
+            ORDER BY f.stock_code, f.year DESC
         """, stock_codes).fetchall()
         conn.close()
         result: Dict[str, float] = {}
-        for sc, _yr, _rt, rev in rows:
+        for sc, _yr, rev in rows:
             if sc not in result:          # 종목당 최신연도·CFS우선 1건만 채택
                 result[sc] = float(rev)
         return result
@@ -4389,19 +5558,18 @@ def _load_company_quarterly_revenue_yoy(stock_codes: list) -> Dict[str, Dict[str
     if not stock_codes:
         return {}
     try:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
+        conn = connect_primary_db(timeout=30)
         ph = ",".join("?" * len(stock_codes))
         rows = conn.execute(f"""
-            SELECT stock_code, year, quarter, report_type, revenue
-            FROM financial_data
-            WHERE stock_code IN ({ph}) AND is_annual=0 AND quarter IS NOT NULL
-              AND revenue IS NOT NULL AND revenue > 0
-            ORDER BY stock_code, year, quarter,
-                     CASE report_type WHEN 'CFS' THEN 0 ELSE 1 END
+            SELECT stock_code, year, quarter, revenue
+            FROM {preferred_period_source('financial_data', 'f')} f
+            WHERE f.stock_code IN ({ph}) AND f.is_annual=0 AND f.quarter IS NOT NULL
+              AND f.revenue IS NOT NULL AND f.revenue > 0
+            ORDER BY f.stock_code, f.year, f.quarter
         """, stock_codes).fetchall()
         conn.close()
         q_rev: Dict[str, Dict[tuple, float]] = {}
-        for sc, yr, q, _rt, rev in rows:
+        for sc, yr, q, rev in rows:
             m = q_rev.setdefault(sc, {})
             key = (int(yr), int(q))
             if key not in m:            # 분기당 CFS우선 1건만 채택
@@ -4882,6 +6050,79 @@ def _load_contract_win_events(conn, stock_codes: list) -> "Dict[str, list]":
     return out
 
 
+def load_contract_momentum_events(conn, start_date: str, end_date: str,
+                                  data_asof_ts: str | None = None) -> list[dict]:
+    """Read the contract-momentum signal source through the common reader.
+
+    The direct strategy path uses this adapter so its BT-FIX branch contains
+    no SQL or current-ledger fallback.  Contract disclosures are event inputs,
+    not price/financial facts; the disclosure/update cutoff is still applied
+    here for point-in-time replay.
+    """
+    cutoff = data_asof_ts or "9999-12-31 23:59:59"
+    rows = conn.execute(
+        """SELECT rcept_no, stock_code, disclosed_at, COALESCE(report_nm,''),
+                      COALESCE(contract_ratio_pct,0), COALESCE(is_overseas,0),
+                      COALESCE(ai_score,0), COALESCE(contract_amount_krw,0),
+                      contract_start, contract_end, id, created_at, updated_at,
+                      corrects_rcept_no, corrected_by_rcept_no
+                 FROM dart_contracts
+                WHERE stock_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'
+                  AND contract_ratio_pct IS NOT NULL
+                  AND COALESCE(is_correction,0)=0
+                  AND COALESCE(updated_at,created_at) <= ?
+                  AND disclosed_at IS NOT NULL""", (cutoff,)
+    ).fetchall()
+    out = []
+    for row in rows:
+        (rcept_no, code, disclosed_at, report_nm, ratio, overseas, ai_score,
+         amount, contract_start, contract_end, row_id, created_at, updated_at,
+         corrects_no, corrected_by_no) = row
+        raw = "".join(ch for ch in str(disclosed_at or "") if ch.isdigit())
+        if len(raw) < 8:
+            continue
+        day = f"{raw[:4]}-{raw[4:6]}-{raw[6:8]}"
+        if day < start_date or day > end_date:
+            continue
+        out.append({"rcept_no": rcept_no, "stock_code": str(code), "disclosed_at": day,
+                    "report_nm": report_nm, "contract_ratio_pct": float(ratio or 0),
+                    "is_overseas": int(overseas or 0), "ai_score": float(ai_score or 0),
+                    "contract_amount_krw": float(amount or 0),
+                    "contract_start": contract_start, "contract_end": contract_end,
+                    "row_id": row_id, "created_at": created_at, "updated_at": updated_at,
+                    "corrects_rcept_no": corrects_no, "corrected_by_rcept_no": corrected_by_no})
+    return out
+
+
+def load_pit_universe_intervals(conn, stock_codes: list[str]) -> dict[str, list[tuple]]:
+    """Load security-master intervals for the PIT adjusted-price loader."""
+    if not stock_codes:
+        return {}
+    ph = ",".join("?" for _ in stock_codes)
+    out: dict[str, list[tuple]] = {}
+    for code, effective_from, effective_to, is_tradable, security_type, quality in conn.execute(
+        f"""SELECT stock_code,effective_from,effective_to,is_tradable,security_type,interval_quality
+                FROM security_master_history WHERE stock_code IN ({ph})
+                ORDER BY stock_code,effective_from""", stock_codes
+    ).fetchall():
+        out.setdefault(str(code), []).append(
+            (effective_from, effective_to, is_tradable, security_type, quality))
+    return out
+
+
+def load_trade_amounts(conn, stock_codes: list[str], start: str, end: str) -> dict[tuple, float]:
+    """Read exchange turnover for an already-loaded price universe."""
+    if not stock_codes:
+        return {}
+    ph = ",".join("?" for _ in stock_codes)
+    return {(str(code), str(day)[:10]): float(amount or 0)
+            for code, day, amount in conn.execute(
+                f"""SELECT stock_code,date,COALESCE(trade_amount,0)
+                       FROM price_history WHERE stock_code IN ({ph})
+                        AND date>=? AND date<=?""", [*stock_codes, start, end]
+            ).fetchall()}
+
+
 def _load_segment_divergence_events(conn, stock_codes: list) -> "Dict[str, list]":
     """사업부문별 매출(segment_revenue, 연간) 다이버전스 이벤트를 종목별로 사전계산.
 
@@ -4912,8 +6153,8 @@ def _load_segment_divergence_events(conn, stock_codes: list) -> "Dict[str, list]
 
     rev_rows = conn.execute(
         f"""SELECT stock_code, year, revenue
-            FROM financial_data
-            WHERE stock_code IN ({ph}) AND is_annual=1 AND report_type='CFS'
+            FROM {preferred_period_source('financial_data', 'f')} f
+            WHERE stock_code IN ({ph}) AND is_annual=1
               AND revenue IS NOT NULL AND revenue > 0""",
         list(stock_codes),
     ).fetchall()

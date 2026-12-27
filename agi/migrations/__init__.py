@@ -17,6 +17,7 @@ from agi.migrations import (
     m0002_revision_observation,
     m0003_company_reports,
     m0004_skipped_no_store_policy,
+    m0005_company_report_current_pointer,
 )
 
 # 적용 순서 = 목록 순서. 각 항목은 MigrationSpec.
@@ -25,6 +26,7 @@ MIGRATIONS = (
     m0002_revision_observation.MIGRATION,
     m0003_company_reports.MIGRATION,
     m0004_skipped_no_store_policy.MIGRATION,
+    m0005_company_report_current_pointer.MIGRATION,
 )
 
 __all__ = [
@@ -33,4 +35,5 @@ __all__ = [
     "m0002_revision_observation",
     "m0003_company_reports",
     "m0004_skipped_no_store_policy",
+    "m0005_company_report_current_pointer",
 ]

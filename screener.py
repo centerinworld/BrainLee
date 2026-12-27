@@ -922,26 +922,29 @@ def high_profit_compound_screening(
                   AND COALESCE(su.stock_name, '') NOT LIKE '%ETN%'
                   AND COALESCE(su.sector_large, '') IN ('IT', '의료', '경기소비재', '산업재')
             ),
-            price_base AS (
-                SELECT p.stock_code, p.date, p.close, p.high, p.volume,
-                       COALESCE(NULLIF(p.trade_amount, 0), p.close * p.volume) AS trade_amount,
-                       ROW_NUMBER() OVER (PARTITION BY p.stock_code ORDER BY p.date DESC) AS rn
-                FROM price_history p
-                JOIN latest_universe u ON u.stock_code = p.stock_code
-                WHERE p.close > 0
-            ),
             price_agg AS (
-                SELECT stock_code,
-                       MAX(CASE WHEN rn = 1 THEN date END) AS latest_date,
-                       MAX(CASE WHEN rn = 1 THEN close END) AS close,
-                       MAX(high) AS high52,
-                       AVG(CASE WHEN rn <= 20 THEN trade_amount END) AS avg_turnover20,
-                       AVG(CASE WHEN rn <= 20 THEN volume END) AS avg_volume20,
-                       MAX(CASE WHEN rn = 1 THEN volume END) AS latest_volume
-                FROM price_base
-                WHERE rn <= 252
-                GROUP BY stock_code
-                HAVING COUNT(*) >= 120
+                SELECT u.stock_code,
+                       x.latest_date, x.close, x.high52,
+                       x.avg_turnover20, x.avg_volume20, x.latest_volume
+                FROM latest_universe u
+                CROSS JOIN LATERAL (
+                    SELECT MAX(p.date) AS latest_date,
+                           MAX(p.close) FILTER (WHERE p.rn = 1) AS close,
+                           MAX(p.high) AS high52,
+                           AVG(p.trade_amount) FILTER (WHERE p.rn <= 20) AS avg_turnover20,
+                           AVG(p.volume) FILTER (WHERE p.rn <= 20) AS avg_volume20,
+                           MAX(p.volume) FILTER (WHERE p.rn = 1) AS latest_volume
+                    FROM (
+                        SELECT p.date, p.close, p.high, p.volume,
+                               COALESCE(NULLIF(p.trade_amount, 0), p.close * p.volume) AS trade_amount,
+                               ROW_NUMBER() OVER (ORDER BY p.date DESC) AS rn
+                        FROM price_history p
+                        WHERE p.stock_code = u.stock_code AND p.close > 0
+                        ORDER BY p.date DESC
+                        LIMIT 252
+                    ) p
+                    HAVING COUNT(*) >= 120
+                ) x
             ),
             insider AS (
                 SELECT stock_code,

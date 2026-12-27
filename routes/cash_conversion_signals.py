@@ -6,9 +6,11 @@ from db_compat import connect_primary_db
 import sqlite3
 import subprocess
 import sys
+import math
 from pathlib import Path
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, HTTPException
+from pydantic import BaseModel, Field
 
 
 router = APIRouter()
@@ -16,10 +18,134 @@ DB_PATH = "/Volumes/Realtek_NVME/stock_dashboard/runtime/stock.db"
 ROOT = Path("/Volumes/Realtek_NVME/stock_dashboard/runtime")
 
 
-def _db() -> sqlite3.Connection:
-    conn = connect_primary_db(timeout=30)
+class ScreenRule(BaseModel):
+    field: str
+    op: str = "gte"
+    value: float | str | None = None
+
+
+class ScreenRequest(BaseModel):
+    rules: list[ScreenRule] = Field(default_factory=list, max_length=30)
+    join: str = Field(default="AND", pattern="^(AND|OR)$")
+    fs_div: str = Field(default="CFS", pattern="^(CFS|OFS|ALL)$")
+    limit: int = Field(default=200, ge=1, le=500)
+    offset: int = Field(default=0, ge=0, le=100000)
+
+
+_SCREEN_FIELDS = {
+    "rolling4_fcf_margin_pct", "rolling4_free_cf", "rolling4_operating_cf",
+    "rolling4_revenue", "rolling4_ocf_positive_quarters", "fcf_yoy_pct",
+    "ocf_margin_pct", "fcf_margin_pct", "free_cf", "operating_cf",
+    "capex", "revenue", "operating_profit", "signal_score", "risk_score",
+    "fiscal_year", "fiscal_quarter", "sector_large", "market", "quality_flag",
+    "revenue_mismatch_suspect",
+}
+_SCREEN_OPS = {"gte", "gt", "lte", "lt", "eq", "neq", "contains", "is_not_null", "is_null"}
+_SCREEN_NUMERIC_FIELDS = {
+    "rolling4_fcf_margin_pct", "rolling4_free_cf", "rolling4_operating_cf",
+    "rolling4_revenue", "rolling4_ocf_positive_quarters", "fcf_yoy_pct",
+    "ocf_margin_pct", "fcf_margin_pct", "free_cf", "operating_cf", "capex",
+    "revenue", "operating_profit", "signal_score", "risk_score",
+    "fiscal_year", "fiscal_quarter", "revenue_mismatch_suspect",
+}
+_SCREEN_TEXT_FIELDS = {"sector_large", "market", "quality_flag"}
+
+
+@router.post("/screen")
+def screen_cash_conversion_signals(payload: ScreenRequest):
+    """Latest-per-stock configurable AND/OR screener; read-only.
+
+    This POST is intentionally a public read exception: the request carries
+    screen criteria, but it never mutates the cash-conversion signal store.
+    The exact path/method is allowlisted in ``security_gate.py``; other POSTs
+    under this prefix remain owner-protected.
+    """
+    # This public read-via-POST path must be safe even when the signal table
+    # has not been provisioned yet.  Use a database read-only session and do
+    # not call _ensure_table: that helper performs CREATE/ALTER/COMMIT.
+    conn = _db(readonly=True)
+    try:
+        for rule in payload.rules:
+            if rule.field not in _SCREEN_FIELDS:
+                raise HTTPException(status_code=400, detail=f"지원하지 않는 지표: {rule.field}")
+            if rule.op not in _SCREEN_OPS:
+                raise HTTPException(status_code=400, detail=f"지원하지 않는 연산자: {rule.op}")
+            if rule.op not in {"is_null", "is_not_null"}:
+                if rule.value is None or (isinstance(rule.value, str) and not rule.value.strip()):
+                    raise HTTPException(status_code=400, detail=f"조건 {rule.field}: 비교값이 필요합니다")
+                if rule.field in _SCREEN_NUMERIC_FIELDS:
+                    if rule.op == "contains":
+                        raise HTTPException(status_code=400, detail=f"숫자 지표에는 '포함'을 사용할 수 없습니다: {rule.field}")
+                    try:
+                        value = float(rule.value)
+                    except (TypeError, ValueError):
+                        raise HTTPException(status_code=400, detail=f"숫자값이 아닙니다: {rule.field}")
+                    if not math.isfinite(value):
+                        raise HTTPException(status_code=400, detail=f"유효하지 않은 숫자값입니다: {rule.field}")
+                    rule.value = value
+                elif rule.field in _SCREEN_TEXT_FIELDS and rule.op not in {"eq", "neq", "contains"}:
+                    raise HTTPException(status_code=400, detail=f"텍스트 지표에는 숫자 비교를 사용할 수 없습니다: {rule.field}")
+        if not _table_available(conn):
+            return {
+                "available": False, "returned": 0, "limit": payload.limit,
+                "offset": payload.offset, "truncated": False, "has_more": False,
+                "join": payload.join, "fs_div": payload.fs_div,
+                "rules": [r.model_dump() for r in payload.rules], "signals": [],
+            }
+        fs_clause = "" if payload.fs_div == "ALL" else "AND fs_div=?"
+        params: list = [payload.fs_div] if payload.fs_div != "ALL" else []
+        conditions: list[str] = []
+        for rule in payload.rules:
+            col = rule.field
+            if rule.op == "is_not_null": conditions.append(f"{col} IS NOT NULL"); continue
+            if rule.op == "is_null": conditions.append(f"{col} IS NULL"); continue
+            if rule.op == "contains": conditions.append(f"COALESCE(CAST({col} AS TEXT),'') ILIKE ?"); params.append(f"%{rule.value}%"); continue
+            if rule.op == "eq": sqlop = "="
+            elif rule.op == "neq": sqlop = "<>"
+            elif rule.op == "gte": sqlop = ">="
+            elif rule.op == "gt": sqlop = ">"
+            elif rule.op == "lte": sqlop = "<="
+            else: sqlop = "<"
+            conditions.append(f"{col} {sqlop} ?")
+            params.append(rule.value)
+        condition_sql = f" {payload.join} ".join(conditions)
+        params.extend([payload.limit + 1, payload.offset])
+        rows = conn.execute(f"""
+            WITH latest AS (
+                SELECT *, ROW_NUMBER() OVER (
+                    PARTITION BY stock_code, fs_div ORDER BY fiscal_year DESC, fiscal_quarter DESC, updated_at DESC
+                ) AS rn
+                FROM cash_conversion_signals
+                WHERE 1=1 {fs_clause}
+            )
+            SELECT * FROM latest
+            WHERE rn=1 {('AND (' + condition_sql + ')') if conditions else ''}
+            ORDER BY COALESCE(rolling4_fcf_margin_pct, fcf_margin_pct, 0) DESC, stock_code
+            LIMIT ? OFFSET ?
+        """, params).fetchall()
+        truncated = len(rows) > payload.limit
+        rows = [{k: v for k, v in dict(r).items() if k != "rn"} for r in rows[:payload.limit]]
+        return {"returned": len(rows), "limit": payload.limit, "offset": payload.offset,
+                "truncated": truncated, "has_more": truncated,
+                "join": payload.join, "fs_div": payload.fs_div,
+                "rules": [r.model_dump() for r in payload.rules], "signals": rows}
+    finally:
+        conn.close()
+
+
+def _db(*, readonly: bool = False) -> sqlite3.Connection:
+    conn = connect_primary_db(timeout=30, readonly=readonly)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def _table_available(conn: sqlite3.Connection) -> bool:
+    """Return table presence without DDL or writes (including on PostgreSQL)."""
+    try:
+        conn.execute("SELECT 1 FROM cash_conversion_signals LIMIT 0")
+    except Exception:
+        return False
+    return True
 
 
 def _ensure_table(conn: sqlite3.Connection) -> None:

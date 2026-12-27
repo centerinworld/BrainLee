@@ -63,7 +63,7 @@ _ACCOUNT_MAP = [
     (["자본총계"],                                                "total_equity"),
     (["자본금"],                                                  "capital_stock"),
     # EPS: DART 공시에 따라 계정명 상이 — "기본주당이익(손실)" 등 추가
-    (["기본주당순이익", "주당순이익", "기본EPS", "기본주당이익"],  "eps"),
+    (["기본주당순이익", "기본주당이익", "주당순이익", "기본EPS"],  "eps"),
     # BPS: 재무상태표 주석에 주로 표기
     (["주당순자산", "1주당순자산가액", "주당장부가액"],            "bps"),
     (["주당배당금", "주당현금배당금"],                             "dps"),
@@ -74,6 +74,19 @@ _ACCOUNT_MAP = [
     # → fix_financial_gaps.py (FnGuide CF 스크래핑)으로 보완
     (["감가상각비"],                                              "depreciation_amortization"),
 ]
+
+_TOTAL_SHARES_COMPONENT_EXCLUDES = (
+    "전환우선주행사시발행주식수", "전환사채전환청구시발행주식수",
+    "신주인수권행사시발행주식수", "착오정정", "자본변동",
+)
+
+
+def is_total_shares_account(account_name: str) -> bool:
+    """Capital-change components are not a total shares account."""
+    label = str(account_name or "").replace(" ", "")
+    return ("발행주식수" in label or "유통주식수" in label) and not any(
+        token in label for token in _TOTAL_SHARES_COMPONENT_EXCLUDES
+    )
 
 _BLANK_FIN = {
     "revenue": None, "operating_profit": None, "net_income": None,
@@ -157,6 +170,7 @@ def _parse_fin_df(df, stock_code: Optional[str] = None) -> dict:
     import pandas as _pd
     m = dict(_BLANK_FIN)
     ni_components: dict[str, float] = {}
+    eps_zero_explicit = False
     if df is None or df.empty:
         return m
     prof = get_profile(stock_code or "")
@@ -209,6 +223,10 @@ def _parse_fin_df(df, stock_code: Optional[str] = None) -> dict:
                 # 세부항목으로 자본총계를 덮어쓰는 오염을 원천 차단한다.
                 continue
         if mapped:
+            if mapped == "eps" and val == 0:
+                # Keep the explicit zero pending until the report's NI is known.
+                eps_zero_explicit = True
+                continue
             # LOW_PRIORITY_OP(ifrs-full_GrossProfit 등)는 HIGH_PRIORITY_OP가 이미 세팅된 경우 덮어쓰기 금지
             # (SK하이닉스 사례: GrossProfit=58.69조가 OperatingIncomeLoss=47.21조를 덮어쓰는 버그)
             from collectors.dart_mapping_engine import HIGH_PRIORITY_OP_IDS, LOW_PRIORITY_OP_IDS
@@ -224,6 +242,12 @@ def _parse_fin_df(df, stock_code: Optional[str] = None) -> dict:
             continue
 
         for keywords, field in account_map:
+            if field == "total_shares" and not is_total_shares_account(acc):
+                continue
+            if field == "total_shares" and val == 0:
+                # A zero share count is a missing/placeholder observation, not a
+                # valid issued-share total. Keep it NULL for later evidence fill.
+                continue
             if field == "net_income" and "주당" in acc:
                 continue
             if field == "net_income" and any(x in acc for x in ("귀속", "비지배", "지배기업")):
@@ -241,7 +265,7 @@ def _parse_fin_df(df, stock_code: Optional[str] = None) -> dict:
             # "영업이익" 키워드의 서브스트링 — 2026-08-09(2차) 삼성전자 등 8개사 원문 폭넓게
             # 재조사 중 발견(기존엔 "계속영업이익"만 제외돼 있었음, 대칭적으로 "중단"도 위험
             # 동일). account_id 매핑이 우선 적용되는 회사는 미발현이나 선제 방어.
-            if field == "operating_profit" and any(x in acc for x in ("중단", "신용손실충당금", "반영전")):
+            if field == "operating_profit" and any(x in acc for x in ("계속", "중단", "신용손실충당금", "반영전")):
                 continue
             # revenue: "매출원가", "매출총이익", "매출차감" 등 하위항목은 제외
             # (ifrs-full_Revenue로 account_id 매핑이 먼저 수행되므로, 키워드 스캔에서 하위항목이 덮어쓰는 버그 방지)
@@ -284,6 +308,9 @@ def _parse_fin_df(df, stock_code: Optional[str] = None) -> dict:
             # 별도 스크립트로 사용자 확인 후 수행 — 여기서는 향후 수집분만 방지).
             if field == "eps" and "우선주" in acc:
                 continue
+            if field == "eps" and val == 0:
+                eps_zero_explicit = True
+                continue
             if any(kw in acc for kw in keywords):
                 # 이미 비영값이 세팅된 경우 키워드 스캔으로 덮어쓰기 방지
                 # (resolve_field로 올바른 값이 이미 세팅된 경우 보호)
@@ -299,7 +326,6 @@ def _parse_fin_df(df, stock_code: Optional[str] = None) -> dict:
 
     if m.get("net_income") is None and ni_components:
         m["net_income"] = sum(ni_components.values())
-
     # 내부 추적 키 제거
     m.pop("_op_high_priority_set", None)
     m.pop("_op_low_priority_pending", None)
@@ -309,6 +335,10 @@ def _parse_fin_df(df, stock_code: Optional[str] = None) -> dict:
         m["revenue"] = None
 
     _apply_parent_basis(df, m)
+    # Re-evaluate after the parent-basis pass: EPS zero is real only when the
+    # final dominant-owner NI is zero as well.
+    if m.get("eps") is None and eps_zero_explicit and abs(float(m.get("net_income") or 0)) < 1:
+        m["eps"] = 0.0
     return m
 
 
@@ -360,6 +390,9 @@ _CAPEX_INTANGIBLE_IDS = frozenset({
     "ifrs-full_PurchaseOfIntangibleAssets",
     "ifrs-full_PurchaseOfIntangibleAssetsClassifiedAsInvestingActivities",
 })
+_CAPEX_LEASE_IDS = frozenset({
+    "dart_PurchaseOfFinanceLeaseAssets",
+})
 
 
 def _parse_cf_df(df, stock_code: Optional[str] = None) -> dict:
@@ -381,6 +414,11 @@ def _parse_cf_df(df, stock_code: Optional[str] = None) -> dict:
             continue
 
         mapped = resolve_field(stock_code or "", acc_id, acc)
+        lease_label = any(token in acc for token in ("금융리스자산", "렌탈자산", "리스자산", "임차자산", "임차개량", "임차시설"))
+        lease_excluded = any(token in acc for token in ("사용권", "권리", "임차보증금", "리스부채", "보증금"))
+        is_lease = (acc_id in _CAPEX_LEASE_IDS or lease_label) and not lease_excluded and "ProceedsFrom" not in acc_id
+        if is_lease:
+            mapped = "capex"
         # depreciation: 2026-08-10 발견 — ①"대손상각비"(수취채권 대손충당금, 감가상각과 무관)가
         # account_id 미매핑(resolve_field=None)이라 아래 키워드폴백의 bare "상각비"에 오매칭.
         # ②"사용권자산손상차손"(사용권자산 "손상"이지 "감가상각"이 아님)이 DART 원문 자체에서
@@ -409,7 +447,7 @@ def _parse_cf_df(df, stock_code: Optional[str] = None) -> dict:
                 elif mapped == "capex":
                     is_ppe = acc_id in _CAPEX_PPE_IDS
                     is_int = acc_id in _CAPEX_INTANGIBLE_IDS
-                    if is_ppe:
+                    if is_ppe or is_lease:
                         # PP&E 항상 우선. 2026-08-10 수정: _CAPEX_PPE_IDS에 주력자산
                         # (ifrs-full_PurchaseOfPropertyPlantAndEquipment)과 기타자산
                         # (dart_PurchaseOfOtherPropertyPlantAndEquipment)이 함께 등록돼
@@ -419,7 +457,7 @@ def _parse_cf_df(df, stock_code: Optional[str] = None) -> dict:
                         # 계정이라 대체가 아니라 합산이 맞음(068270 실측: 기타=0이라 우연히
                         # 미발현이었으나 기타값이 있는 회사에서는 과소/과대 왜곡 가능).
                         m["capex"] = (m["capex"] or 0.0) + abs(val)
-                        _capex_from_ppe = True
+                        _capex_from_ppe = _capex_from_ppe or is_ppe or is_lease
                         continue
                     elif is_int and _capex_from_ppe:
                         continue  # PP&E 이미 있으면 무형자산 skip
@@ -448,6 +486,8 @@ def _parse_cf_df(df, stock_code: Optional[str] = None) -> dict:
                 continue
             if any(kw in acc for kw in keywords):
                 if field == "capex":
+                    if any(token in acc for token in ("사용권", "권리", "임차보증금", "리스부채", "보증금")) or "ProceedsFrom" in acc_id:
+                        continue
                     # PP&E 키워드: 유형자산의취득, 유형자산및투자부동산의취득
                     is_ppe_kw = any(kw in acc for kw in
                                     ["유형자산의취득", "유형자산취득", "유형자산및투자부동산의취득"])

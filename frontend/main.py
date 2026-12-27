@@ -1130,6 +1130,9 @@ def ingest_fundamentals(financial: schemas.FinancialIngest, db: Session = Depend
     """
     try:
         return crud.upsert_financial_data(db, financial)
+    except crud.InsertOnlyConflict as e:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=str(e))
     except Exception as e:
         logger.error(f"재무 데이터 수신 중 오류 발생: {e}")
         raise HTTPException(status_code=500, detail="데이터 저장 중 오류가 발생했습니다.")

@@ -11,6 +11,7 @@ AI 분석 → 매수 시그널 (★1~★5) → 텔레그램 알림
 """
 
 from db_compat import connect_primary_db
+from signal_data_gate import preferred_period_source
 import json
 import logging
 import os
@@ -1028,11 +1029,10 @@ def collect_dart_contracts(days: int = 1, min_signal: int = 2,
         # quarter=4/0 우선 > DART 소스 우선 > id DESC) 재사용.
         if not parsed["contract_ratio_pct"] and parsed.get("contract_amount_krw") and stock_code:
             conn = connect_primary_db(timeout=30)
-            row = conn.execute("""
-                SELECT revenue FROM financial_data
+            row = conn.execute(f"""
+                SELECT revenue FROM {preferred_period_source('financial_data', 'f')} f
                 WHERE stock_code=? AND is_annual=1 AND revenue IS NOT NULL AND revenue > 0
                 ORDER BY year DESC,
-                         (CASE WHEN report_type='CFS' THEN 0 ELSE 1 END),
                          (CASE WHEN quarter=4 THEN 0 WHEN quarter=0 THEN 1 ELSE 2 END),
                          (CASE WHEN data_source='dart' THEN 0 ELSE 1 END),
                          id DESC

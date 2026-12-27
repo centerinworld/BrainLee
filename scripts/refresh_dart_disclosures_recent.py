@@ -23,6 +23,13 @@ import requests
 ROOT = Path("/Volumes/Realtek_NVME/stock_dashboard/runtime")
 DB_PATH = ROOT / "stock.db"
 API_URL = "https://opendart.fss.or.kr/api/list.json"
+PERIODIC_REPORT_TOKENS = ("사업보고서", "반기보고서", "분기보고서")
+
+
+def periodic_report_items(items: list[dict]) -> list[dict]:
+    """Keep 사업/반기/분기 reports, including names containing 기재정정."""
+    return [item for item in items if any(token in str(item.get("report_nm") or "")
+                                         for token in PERIODIC_REPORT_TOKENS)]
 
 import sys
 
@@ -61,6 +68,10 @@ def normalize_date(s: str) -> str:
     return s
 
 
+class DartQuotaDeferred(RuntimeError):
+    """All configured keys returned OpenDART status 020."""
+
+
 def request_page(keys: list[str], params: dict, key_idx: int) -> tuple[dict, int]:
     last_error = None
     for offset in range(len(keys)):
@@ -73,9 +84,15 @@ def request_page(keys: list[str], params: dict, key_idx: int) -> tuple[dict, int
         status = str(data.get("status", ""))
         if status == "000":
             return data, idx
+        if status == "013":
+            # OpenDART 013 = no filings for the query (e.g. a weekend with no periodic
+            # reports). That is an empty result, not a failure.
+            return {"status": "013", "total_count": 0, "list": []}, idx
         last_error = f"{status} {data.get('message')}"
         if status not in {"020", "800"}:
             break
+    if last_error and str(last_error).startswith("020 "):
+        raise DartQuotaDeferred(f"OpenDART list quota deferred: {last_error}")
     raise RuntimeError(f"OpenDART list failed: {last_error}")
 
 
@@ -85,7 +102,10 @@ def upsert_rows(conn: sqlite3.Connection, items: list[dict]) -> int:
     for item in items:
         stock_code = str(item.get("stock_code") or "").zfill(6)
         rcept_no = str(item.get("rcept_no") or "")
-        if not (stock_code.isdigit() and len(stock_code) == 6 and rcept_no):
+        # DART uses six-character alphanumeric codes for some listed products
+        # (for example 0010V0). They are valid universe keys and must not be
+        # dropped from the disclosure index just because they are not numeric.
+        if not (stock_code.isalnum() and len(stock_code) == 6 and rcept_no):
             continue
         rows.append(
             (
@@ -127,6 +147,8 @@ def main() -> int:
     parser.add_argument("--end", help="YYYYMMDD end date")
     parser.add_argument("--page-count", type=int, default=100, help="OpenDART page_count, max 100")
     parser.add_argument("--sleep", type=float, default=0.15, help="seconds between pages")
+    parser.add_argument("--periodic-only", action="store_true",
+                        help="send pblntf_ty=A and retain periodic reports, including amended names")
     args = parser.parse_args()
 
     end = datetime.strptime(args.end, "%Y%m%d").date() if args.end else date.today()
@@ -150,8 +172,16 @@ def main() -> int:
             "page_no": page_no,
             "page_count": min(max(args.page_count, 1), 100),
         }
-        data, key_idx = request_page(keys, params, key_idx)
+        if args.periodic_only:
+            params["pblntf_ty"] = "A"
+        try:
+            data, key_idx = request_page(keys, params, key_idx)
+        except DartQuotaDeferred as exc:
+            print({"status": "deferred", "reason": "dart_quota", "message": str(exc)})
+            return 2
         items = data.get("list") or []
+        if args.periodic_only:
+            items = periodic_report_items(items)
         total_count = int(data.get("total_count") or len(items))
         inserted += upsert_rows(conn, items)
         if page_no * params["page_count"] >= total_count or not items:

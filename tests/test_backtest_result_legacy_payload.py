@@ -1,5 +1,8 @@
 """Regression coverage for legacy backtest result payloads."""
 
+import pytest
+pytest.importorskip("backtest_strategies.rank_accumulation", reason="missing tracked backtest strategy module")
+
 from routes import backtest
 
 

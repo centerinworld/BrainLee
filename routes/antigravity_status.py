@@ -8,6 +8,7 @@ import sys
 import datetime
 from typing import Dict, Any, List
 from fastapi import APIRouter
+from endpoint_swr_cache import swr_endpoint
 
 try:
     import psutil
@@ -35,6 +36,7 @@ except Exception as e:
 router = APIRouter(prefix="/api/antigravity", tags=["Antigravity Status Board"])
 
 @router.get("/monitoring-status")
+@swr_endpoint(("antigravity", "monitoring-status"), 15)
 def get_full_monitoring_status() -> Dict[str, Any]:
     """맥미니(M4) 멀티 에이전트 전체 작업 현황, 토큰 사용량, 하드웨어 및 Self-healing 상태"""
     now = datetime.datetime.now()

@@ -9,20 +9,63 @@ collectors/kiwoom_collector.py — 키움 REST/WebSocket 연동 수집기
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import logging
+import re
 import sqlite3
 import time
-from datetime import datetime
+from datetime import datetime, time as dt_time
+from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import requests
 
 import config
+from api_rate_limiter import api_limiter
 from collectors.base import BaseCollector
 from db_utils import connect_stock_db
 
 logger = logging.getLogger(__name__)
+
+RAW_KA10059_ROOT = Path("/Volumes/Realtek_NVME/stock_dashboard/data_raw/kiwoom_ka10059")
+KA10059_REQUIRED_FIELDS = ("orgn", "frgnr_invsr", "natfor", "ind_invsr")
+
+
+def classify_ka10059_response(rows: list[dict[str, Any]]) -> str:
+    """Classify a response before it can update the trusted Kiwoom table."""
+    if not rows:
+        return "INCOMPLETE"
+    if any(any(field not in row for field in KA10059_REQUIRED_FIELDS) for row in rows):
+        return "INCOMPLETE"
+    try:
+        values = [float(row.get(field) or 0) for row in rows for field in KA10059_REQUIRED_FIELDS]
+    except (TypeError, ValueError):
+        return "INCOMPLETE"
+    return "INCOMPLETE" if values and all(value == 0 for value in values) else "COMPLETE"
+
+
+def save_ka10059_raw(root: Path, trade_date: str, stock_code: str,
+                     payload: dict[str, Any], status: str, attempt: int) -> Path:
+    """Save a response without overwriting an earlier response for the key."""
+    folder = root / trade_date
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{stock_code}.json.gz"
+    if path.exists():
+        suffix = f".retry{attempt}"
+        candidate = folder / f"{stock_code}{suffix}.json.gz"
+        n = attempt
+        while candidate.exists():
+            n += 1
+            candidate = folder / f"{stock_code}.retry{n}.json.gz"
+        path = candidate
+    envelope = {"status": status, "attempt": attempt,
+                "fetched_at": datetime.now().astimezone().isoformat(),
+                "response": payload}
+    with gzip.open(path, "wt", encoding="utf-8") as stream:
+        json.dump(envelope, stream, ensure_ascii=False)
+    return path
 
 
 class KiwoomCollector(BaseCollector):
@@ -141,6 +184,12 @@ class KiwoomCollector(BaseCollector):
         if not self.is_configured():
             return {"ok": False, "reason": "KIWOOM_ENABLED 또는 APP_KEY/SECRET_KEY 미설정"}
 
+        # Token and TR calls share the process/file-backed KIWOOM bucket.  The
+        # scheduler runs Kiwoom jobs in separate threads, so the per-instance
+        # BaseCollector limiter is not sufficient here.
+        if not api_limiter.wait("KIWOOM", caller="kiwoom_collector.issue_token"):
+            return {"ok": False, "reason": "KIWOOM shared rate limit unavailable"}
+
         url = f"{self.base_url}/oauth2/token"
         payload = {
             "grant_type": "client_credentials",
@@ -175,6 +224,35 @@ class KiwoomCollector(BaseCollector):
             return False
         self._last_token_error = None
         return True
+
+    def _ensure_token_with_retry(self, attempts: int = 2) -> bool:
+        """Refresh a transiently unavailable token before abandoning a job.
+
+        Token issuance is shared with every Kiwoom worker.  A limiter wait or
+        short-lived Kiwoom auth response can therefore fail one websocket/TR
+        call even though the next attempt would be healthy.  Do not hide a
+        persistent 8050/IP failure: the final attempt still returns False.
+        """
+        attempt = 0
+        while True:
+            if self.ensure_token():
+                return True
+            err = getattr(self, "_last_token_error", None) or {}
+            reason = err.get("reason", "") if isinstance(err, dict) else ""
+            if reason.startswith("token_non_json_http_5") or reason.startswith("HTTP 5"):
+                max_attempts, delays = 4, (2.0, 5.0, 10.0)
+            elif reason == "KIWOOM shared rate limit unavailable" or reason.startswith("예외:"):
+                max_attempts, delays = 2, (1.0,)
+            else:
+                return False
+            if attempt + 1 < max_attempts:
+                delay = delays[attempt]
+                logger.warning("[KIWOOM] token_fail; refresh retry in %.1fs", delay)
+                time.sleep(delay)
+                attempt += 1
+            else:
+                return False
+        return False
 
     def health_check(self) -> dict[str, Any]:
         if not self.enabled:
@@ -326,7 +404,7 @@ class KiwoomCollector(BaseCollector):
             return {"ok": False, "reason": "market_type must be 000, 001, or 101"}
         if rank_type not in {"buy", "sell"}:
             return {"ok": False, "reason": "rank_type must be buy or sell"}
-        if not self.ensure_token():
+        if not self._ensure_token_with_retry():
             return {"ok": False, "reason": "token_fail"}
 
         self._ensure_large_trade_rank_table()
@@ -346,16 +424,65 @@ class KiwoomCollector(BaseCollector):
             "mac_tp": "0",
             "stex_tp": "1",  # 거래소 1=KRX (키움 공통 관례 1=KRX/2=NXT/3=통합)
         }
-        try:
-            response = requests.post(
-                f"{self.base_url}/api/dostk/rkinfo",
-                headers=self._auth_headers(api_id="ka00190"),
-                json=body,
-                timeout=12,
-            )
-            data = response.json() if response.content else {}
-        except Exception as exc:
-            return {"ok": False, "reason": f"HTTP 오류: {exc}"}
+        # ka00190 is called twice per cycle (buy/sell), while condition and
+        # other Kiwoom jobs run in sibling scheduler threads.  Every attempt
+        # therefore claims the same shared KIWOOM slot.  A 429 consumes a
+        # bounded retry with exponential backoff instead of immediately
+        # poisoning the whole cycle on the sell-side request.
+        response = None
+        data: dict[str, Any] = {}
+        for attempt in range(3):
+            if not api_limiter.wait("KIWOOM", caller="kiwoom_collector.fetch_large_trade_rank"):
+                return {"ok": False, "reason": "KIWOOM shared rate limit unavailable"}
+            try:
+                response = requests.post(
+                    f"{self.base_url}/api/dostk/rkinfo",
+                    headers=self._auth_headers(api_id="ka00190"),
+                    json=body,
+                    timeout=12,
+                )
+                if response.status_code == 429:
+                    if attempt == 2:
+                        return {"ok": False, "reason": "HTTP 429"}
+                    retry_after = response.headers.get("Retry-After")
+                    try:
+                        delay = float(retry_after) if retry_after is not None else 2 ** attempt
+                    except (TypeError, ValueError):
+                        delay = 2 ** attempt
+                    time.sleep(max(1.0, min(delay, 30.0)))
+                    continue
+                body_head = str(getattr(response, "text", "") or "")[:200].replace("\n", " ")
+                if not response.content:
+                    logger.warning(
+                        "[KIWOOM] ka00190 %s empty response body; retry=%s status=%s body_head=%r",
+                        rank_type, attempt < 2, response.status_code, body_head,
+                    )
+                    if attempt < 2:
+                        time.sleep(min(2.0 ** attempt, 5.0))
+                        continue
+                    return {
+                        "ok": False,
+                        "reason": f"empty_response_body status={response.status_code} body_head={body_head!r}",
+                    }
+                try:
+                    data = response.json()
+                except (ValueError, TypeError) as exc:
+                    logger.warning(
+                        "[KIWOOM] ka00190 %s non-JSON response; retry=%s status=%s body_head=%r error=%s",
+                        rank_type, attempt < 2, response.status_code, body_head, exc,
+                    )
+                    if attempt < 2:
+                        time.sleep(min(2.0 ** attempt, 5.0))
+                        continue
+                    return {
+                        "ok": False,
+                        "reason": f"non_json_response status={response.status_code} body_head={body_head!r}",
+                    }
+                break
+            except Exception as exc:
+                return {"ok": False, "reason": f"HTTP 오류: {exc}"}
+        if response is None:
+            return {"ok": False, "reason": "HTTP request not attempted"}
         if response.status_code >= 400:
             return {"ok": False, "reason": f"HTTP {response.status_code}", "raw": str(data)[:500]}
         if not isinstance(data, dict):
@@ -628,7 +755,7 @@ class KiwoomCollector(BaseCollector):
             conn.close()
 
     async def _ws_collect_once(self, stock_codes: list[str], types: list[str], duration_sec: int = 15) -> dict[str, Any]:
-        if not self.ensure_token():
+        if not self._ensure_token_with_retry():
             return {"ok": False, "reason": "token_fail"}
 
         try:
@@ -640,6 +767,9 @@ class KiwoomCollector(BaseCollector):
         started = time.time()
 
         close_reason = ""
+        registered = False
+        msg_counts: dict[str, int] = {}
+        sample_keys: list[str] = []
         async with websockets.connect(self.ws_url, ping_interval=20, ping_timeout=20) as ws:
             await ws.send(json.dumps({"trnm": "LOGIN", "token": self._token}, ensure_ascii=False))
 
@@ -677,6 +807,7 @@ class KiwoomCollector(BaseCollector):
                     continue
 
                 trnm = str(msg.get("trnm") or "")
+                msg_counts[trnm or "?"] = msg_counts.get(trnm or "?", 0) + 1
                 if trnm == "PING":
                     await ws.send(json.dumps(msg, ensure_ascii=False))
                     continue
@@ -684,6 +815,7 @@ class KiwoomCollector(BaseCollector):
                     if int(msg.get("return_code", 0) or 0) != 0:
                         close_reason = f"reg_fail:{msg.get('return_msg') or msg.get('return_code')}"
                         break
+                    registered = True
                     continue
                 if trnm == "LOGIN":
                     continue
@@ -693,32 +825,63 @@ class KiwoomCollector(BaseCollector):
                     data_rows = [data_rows]
 
                 for row in data_rows:
+                    if not isinstance(row, dict):
+                        continue
                     code = str(row.get("item") or row.get("stk_cd") or row.get("stock_code") or "")
                     if not code:
+                        if len(sample_keys) < 8:
+                            sample_keys.append(",".join(sorted(map(str, row.keys())))[:120])
                         continue
                     self._save_realtime_snapshot(code, source_type=trnm or "WS", payload=row)
                     saved_count += 1
 
-        result = {"ok": True, "saved": saved_count, "duration_sec": duration_sec, "codes": stock_codes, "types": types}
+        result = {
+            "ok": not (close_reason and saved_count == 0),
+            "saved": saved_count,
+            "duration_sec": duration_sec,
+            "codes": stock_codes,
+            "types": types,
+            "registered": registered,
+        }
         if close_reason:
             result["close_reason"] = close_reason
+            if saved_count == 0:
+                result["reason"] = close_reason
+        # Diagnostics for zero-save cycles: which message types actually
+        # arrived after REG.  Zero ticks for a whole watch universe during
+        # market hours is not "quiet"; keep it a failure, but make the cause
+        # visible (e.g. no REAL frames vs. frames without an item code).
+        result["msg_counts"] = dict(msg_counts)
+        if sample_keys:
+            result["sample_keys"] = sample_keys
         return result
 
     def collect_realtime_snapshot(self, stock_codes: list[str], types: list[str] | None = None, duration_sec: int = 15) -> dict[str, Any]:
         if not stock_codes:
             return {"ok": False, "reason": "stock_codes empty"}
         types = types or ["0A", "0B", "0C"]  # 주식체결/우선호가/호가잔량
-        try:
-            return asyncio.run(self._ws_collect_once(stock_codes=stock_codes, types=types, duration_sec=duration_sec))
-        except RuntimeError:
-            # 이미 이벤트 루프가 돌고 있는 환경 fallback
-            loop = asyncio.new_event_loop()
+        for attempt in range(2):
             try:
-                return loop.run_until_complete(self._ws_collect_once(stock_codes=stock_codes, types=types, duration_sec=duration_sec))
-            finally:
-                loop.close()
-        except Exception as e:
-            return {"ok": False, "reason": f"예외: {e}"}
+                result = asyncio.run(self._ws_collect_once(stock_codes=stock_codes, types=types, duration_sec=duration_sec))
+            except RuntimeError:
+                # 이미 이벤트 루프가 돌고 있는 환경 fallback
+                loop = asyncio.new_event_loop()
+                try:
+                    result = loop.run_until_complete(self._ws_collect_once(stock_codes=stock_codes, types=types, duration_sec=duration_sec))
+                finally:
+                    loop.close()
+            except Exception as e:
+                return {"ok": False, "reason": f"예외: {e}"}
+            if result.get("ok") or not str(result.get("reason") or "").startswith("ws_login_fail") or attempt:
+                return result
+            # A rejected login can be a stale REST token even when its expiry
+            # timestamp says it is alive.  Force one fresh token and retry the
+            # websocket handshake once; persistent Kiwoom-side auth failures
+            # remain visible to the scheduler.
+            self._token = None
+            self._token_expiry_epoch = 0.0
+            time.sleep(1.0)
+        return result
 
     # ── ka10059: 종목별 투자자 매매 동향 ─────────────────────────────────
     def _ensure_investor_tables(self) -> None:
@@ -884,9 +1047,38 @@ class KiwoomCollector(BaseCollector):
         finally:
             conn.close()
 
+    @staticmethod
+    def _condition_snapshot_market_hours() -> bool:
+        """Return whether condition snapshots may reconnect right now (KST)."""
+        now = datetime.now(ZoneInfo("Asia/Seoul"))
+        return now.weekday() < 5 and dt_time(9, 0) <= now.time() <= dt_time(15, 30)
+
     async def _ws_condition_snapshot(self, max_conditions: int) -> dict[str, Any]:
+        """Run one bounded snapshot retry; direct callers fail closed off-hours."""
+        if not self._condition_snapshot_market_hours():
+            return {"ok": False, "reason": "closed_ok"}
+
+        try:
+            import websockets
+        except Exception as exc:
+            return {"ok": False, "reason": f"websockets module unavailable: {exc}"}
+
+        for attempt in range(2):
+            try:
+                return await self._ws_condition_snapshot_once(max_conditions)
+            except websockets.ConnectionClosedOK as exc:
+                logger.info("[키움조건검색] 웹소켓 정상 종료, 재연결 시도(%d/1): %s", attempt, exc)
+                if attempt == 0 and self._condition_snapshot_market_hours():
+                    continue
+                return {"ok": False, "reason": "closed_ok"}
+
+        return {"ok": False, "reason": "closed_ok"}
+
+    async def _ws_condition_snapshot_once(self, max_conditions: int) -> dict[str, Any]:
         if not self.ensure_token():
             return {"ok": False, "reason": "token_fail"}
+        if not api_limiter.wait("KIWOOM", caller="kiwoom_collector.condition_snapshot"):
+            return {"ok": False, "reason": "KIWOOM shared rate limit unavailable"}
         try:
             import websockets
         except Exception as exc:
@@ -967,6 +1159,9 @@ class KiwoomCollector(BaseCollector):
 
     def collect_condition_snapshot(self, max_conditions: int | None = None) -> dict[str, Any]:
         """Collect all configured Hero4 conditions and record current hits plus changes."""
+        if not self._condition_snapshot_market_hours():
+            logger.info("[키움조건검색] 장외 시간이라 스냅샷을 건너뜁니다")
+            return {"ok": False, "reason": "closed_ok"}
         self._ensure_condition_membership_table()
         limit = max_conditions if max_conditions is not None else int(
             getattr(config, "KIWOOM_CONDITION_SCAN_LIMIT", 100)
@@ -1143,29 +1338,53 @@ class KiwoomCollector(BaseCollector):
         }
 
         all_rows: list[dict] = []
-        cont_yn = "N"
-        next_key = ""
+        last_data: dict[str, Any] = {}
+        response_status = "INCOMPLETE"
+        raw_paths: list[str] = []
+        for attempt in (1, 2):
+            all_rows = []
+            cont_yn = "N"
+            next_key = ""
+            last_data = {}
+            for page in range(max_pages):
+                headers = self._auth_headers(api_id="ka10059", cont_yn=cont_yn, next_key=next_key)
+                try:
+                    resp = requests.post(url, headers=headers, json=body, timeout=10)
+                    last_data = resp.json() if resp.content else {}
+                except Exception as e:
+                    logger.warning("[KIWOOM] ka10059 %s %s attempt=%s HTTP 오류: %s", stock_code, base_dt, attempt, e)
+                    last_data = {"error": str(e)}
+                    break
 
-        for page in range(max_pages):
-            headers = self._auth_headers(api_id="ka10059", cont_yn=cont_yn, next_key=next_key)
-            try:
-                resp = requests.post(url, headers=headers, json=body, timeout=10)
-                data = resp.json() if resp.content else {}
-            except Exception as e:
-                return {"ok": False, "reason": f"HTTP 오류: {e}", "saved": len(all_rows)}
+                rows = last_data.get("stk_invsr_orgn") or []
+                if not isinstance(rows, list):
+                    rows = []
+                all_rows.extend(rows)
 
-            rows = data.get("stk_invsr_orgn") or []
-            if not isinstance(rows, list):
+                cont_yn = resp.headers.get("cont-yn", "N")
+                next_key = resp.headers.get("next-key", "")
+                if cont_yn != "Y" or not next_key:
+                    break
+                if page < max_pages - 1:
+                    time.sleep(0.3)
+
+            response_status = classify_ka10059_response(all_rows)
+            raw_path = save_ka10059_raw(
+                RAW_KA10059_ROOT, base_dt, stock_code,
+                {**last_data, "stk_invsr_orgn": all_rows}, response_status, attempt,
+            )
+            raw_paths.append(str(raw_path))
+            if response_status == "COMPLETE":
                 break
-            all_rows.extend(rows)
+            logger.warning("[KIWOOM] ka10059 %s %s INCOMPLETE attempt=%s; retry=%s",
+                           stock_code, base_dt, attempt, attempt == 1)
+            if attempt == 1:
+                time.sleep(1.0)
 
-            # 다음 페이지
-            cont_yn = resp.headers.get("cont-yn", "N")
-            next_key = resp.headers.get("next-key", "")
-            if cont_yn != "Y" or not next_key:
-                break
-            if page < max_pages - 1:
-                time.sleep(0.3)  # rate limit
+        if response_status != "COMPLETE":
+            return {"ok": True, "status": "INCOMPLETE", "stock_code": stock_code,
+                    "rows": len(all_rows), "saved": 0, "raw_paths": raw_paths,
+                    "next_retry": True}
 
         # DB 저장 (locked 시 최대 5회 재시도, 10초 간격)
         saved = 0
@@ -1236,7 +1455,9 @@ class KiwoomCollector(BaseCollector):
                 except Exception:
                     pass
 
-        return {"ok": True, "stock_code": stock_code, "rows": len(all_rows), "saved": saved}
+        return {"ok": True, "status": "COMPLETE", "stock_code": stock_code,
+                "rows": len(all_rows), "saved": saved, "raw_paths": raw_paths,
+                "next_retry": False}
 
     # ── ka10001: 종목 기본정보 (PER/PBR/ROE/EPS/BPS/유동주식수) ──────────
     def fetch_stock_info(self, stock_code: str) -> dict[str, Any]:
@@ -1400,7 +1621,7 @@ class KiwoomCollector(BaseCollector):
         total_saved = 0
         for sc in stock_codes[:limit]:
             result = self.fetch_investor_by_stock(sc, max_pages=max_pages)
-            if result.get("ok"):
+            if result.get("status") == "COMPLETE":
                 updated += 1
                 total_saved += result.get("saved", 0)
             else:
@@ -1414,6 +1635,7 @@ class KiwoomCollector(BaseCollector):
             "total_saved": total_saved,
             "target_dt": target_dt,
             "skipped_existing": skipped_existing,
+            "incomplete": failed,
         }
 
     def bulk_update_stock_universe(
@@ -1566,10 +1788,11 @@ class KiwoomCollector(BaseCollector):
             stock_codes = [r[0] for r in conn.execute("""
                 SELECT stock_code FROM stock_universe
                 WHERE market IN ('유가증권','코스닥','KOSPI','KOSDAQ')
-                  AND stock_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'
+                  AND LENGTH(stock_code)=6
                   AND market_cap IS NOT NULL
                 ORDER BY market_cap DESC LIMIT ?
-            """, (limit,)).fetchall()]
+            """, (limit,)).fetchall()
+                       if r and re.fullmatch(r"[0-9A-Z]{6}", str(r[0] or "").upper())]
             conn.close()
 
         saved_total = 0
@@ -1596,10 +1819,11 @@ class KiwoomCollector(BaseCollector):
             stock_codes = [r[0] for r in conn.execute("""
                 SELECT stock_code FROM stock_universe
                 WHERE market IN ('유가증권','코스닥','KOSPI','KOSDAQ')
-                  AND stock_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'
+                  AND LENGTH(stock_code)=6
                   AND market_cap IS NOT NULL
                 ORDER BY market_cap DESC LIMIT ?
-            """, (limit,)).fetchall()]
+            """, (limit,)).fetchall()
+                       if r and re.fullmatch(r"[0-9A-Z]{6}", str(r[0] or "").upper())]
             conn.close()
 
         saved_total = 0; errors = 0

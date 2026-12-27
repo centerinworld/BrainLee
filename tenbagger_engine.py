@@ -48,9 +48,12 @@ import time
 from datetime import datetime, date, timedelta
 from typing import Optional
 
+from endpoint_swr_cache import BoundedTTLMap
+
 import config
 from db_compat import connect_primary_db
 from db_utils import STOCK_DB_PATH
+from signal_data_gate import preferred_period_source
 
 logger = logging.getLogger(__name__)
 
@@ -255,24 +258,24 @@ def _fetch_price_data(conn, stock_code: str) -> dict:
 
 def _fetch_financials(conn, stock_code: str) -> dict:
     """최근 2개년 연간 재무 데이터 → 성장률 계산."""
-    # 2026-09-24: 연간행도 CFS·OFS가 같은 연도에 공존(1,185종목)해 LIMIT 3이 같은 해의
-    # CFS/OFS를 집어 '성장률'을 계산했다 → 최신 연도의 basis(동률 CFS) 하나로 고정.
-    all_rows = conn.execute("""
+    # 연간행은 preferred_period_source가 연도마다 CFS→OFS 순서로 정확히 한 행을
+    # 고른다. 최신 연도가 CFS, 그 전년도가 OFS-only여도 성장률을 계산할 수 있다.
+    all_rows = conn.execute(f"""
         SELECT year, revenue, operating_profit, net_income,
                total_equity, total_assets, eps, report_type
-        FROM   financial_data
+        FROM   {preferred_period_source('financial_data', 'f')} f
         WHERE  stock_code = ?
           AND  is_annual = 1
-          AND  quarter = 4
           AND  revenue IS NOT NULL
           AND  revenue > 0
-        ORDER  BY year DESC, CASE report_type WHEN 'CFS' THEN 0 ELSE 1 END
+        ORDER  BY year DESC
         LIMIT  12
     """, (stock_code,)).fetchall()
     if not all_rows:
         return {}
-    _basis = all_rows[0][7]
-    rows = [r[:7] for r in all_rows if r[7] == _basis][:3]
+    _bases = {str(r[7] or "CFS").upper() for r in all_rows}
+    _basis = next(iter(_bases)) if len(_bases) == 1 else "MIXED"
+    rows = [r[:7] for r in all_rows][:3]
 
     if len(rows) < 2 or int(rows[0][0]) - int(rows[1][0]) != 1:
         return {}
@@ -293,12 +296,11 @@ def _fetch_financials(conn, stock_code: str) -> dict:
     if r0["net_income"] and r0["total_equity"] and r0["total_equity"] > 0:
         roe_calc = r0["net_income"] / r0["total_equity"] * 100
 
-    cf_row = conn.execute("""
+    cf_row = conn.execute(f"""
         SELECT year, quarter, operating_cf_q, capex_q
-        FROM cash_flow_data
+        FROM {preferred_period_source('cash_flow_data', 'c')} c
         WHERE stock_code = ?
           AND is_annual = 0
-          AND report_type = 'CFS'
           AND operating_cf_q IS NOT NULL
         ORDER BY year DESC, quarter DESC
         LIMIT 1
@@ -317,6 +319,7 @@ def _fetch_financials(conn, stock_code: str) -> dict:
         "op_profit_prev": r1["operating_profit"],  # 흑자전환 감지용
         "latest_q_operating_cf": latest_q_ocf,
         "latest_q_capex": latest_q_capex,
+        "report_basis": _basis,
     }
 
 
@@ -468,29 +471,29 @@ def _fetch_supply(conn, stock_code: str) -> dict:
 
 def _last_two_consecutive_quarters(conn, table: str, stock_code: str, field: str,
                                    extra_where: str = "", q_range: str = "1 AND 4"):
-    """같은 report_type에서 연속한 최근 두 분기 (cur, prev) 값을 반환, 없으면 None.
+    """연속한 최근 두 분기 (cur, prev) 값을 반환, 없으면 None.
 
-    2026-09-24: financial_data/cash_flow_data 분기행은 CFS·OFS가 같은 (연도,분기)에 공존해
-    `ORDER BY year DESC, quarter DESC LIMIT 2`가 같은 분기의 CFS와 OFS를 집어 가짜 QoQ를
-    만들었다(예: 삼성전자 2026Q1 CFS 133.9조 vs OFS 109.3조 → '+22%'). 최신 분기의 basis
-    (동률이면 CFS) 하나만 쓰고, 두 분기가 연속(분기 인덱스 차 1)일 때만 비교한다.
+    ``preferred_period_source``가 분기마다 CFS→OFS fallback을 적용한다. 같은
+    basis가 연속 두 분기를 덮으면 그 값을 쓰고, CFS-only/OFS-only 기간이
+    섞여 같은 basis가 2개 미만이면 기간 fallback 결과를 그대로 비교한다
+    (CFS 부재만으로 신호를 통째로 버리지 않는다).
     """
     rows = conn.execute(f"""
         SELECT year, quarter, report_type, {field}
-        FROM {table}
-        WHERE stock_code=? AND is_annual=0 AND quarter BETWEEN {q_range}
-          AND {field} IS NOT NULL {extra_where}
-        ORDER BY year DESC, quarter DESC,
-                 CASE report_type WHEN 'CFS' THEN 0 ELSE 1 END
+            FROM {preferred_period_source(table, 't')} t
+            WHERE t.stock_code=? AND t.is_annual=0 AND t.quarter BETWEEN {q_range}
+              AND t.{field} IS NOT NULL {extra_where}
+            ORDER BY year DESC, quarter DESC
         LIMIT 12
     """, (stock_code,)).fetchall()
-    if not rows:
+    if len(rows) < 2:
         return None
     basis = rows[0][2]
     same = [r for r in rows if r[2] == basis]
-    if len(same) < 2:
+    pair = same if len(same) >= 2 else rows
+    if len(pair) < 2:
         return None
-    (y0, q0, _, v0), (y1, q1, _, v1) = same[0], same[1]
+    (y0, q0, _, v0), (y1, q1, _, v1) = pair[0], pair[1]
     if (int(y0) * 4 + int(q0)) - (int(y1) * 4 + int(q1)) != 1:
         return None
     return float(v0), float(v1)
@@ -515,7 +518,7 @@ def _fetch_extra_signals(conn, stock_code: str) -> dict:
     # CB/BW 최근 1년 내 발행 여부 (희석 악재)
     dilution = conn.execute("""
         SELECT COUNT(*) as cnt, SUM(dilution_pct) as total_pct
-        FROM   dilution_events
+        FROM   dilution_events_current
         WHERE  stock_code = ?
           AND  disclosed_at >= date('now', '-365 days')
           AND  event_type IN ('CB', 'BW', 'EB', 'RIGHTS', 'RIGHTS_BONUS', '유상증자')
@@ -568,7 +571,7 @@ def _fetch_extra_signals(conn, stock_code: str) -> dict:
     try:
         dilution_count_1y = int(conn.execute("""
             SELECT COUNT(*)
-            FROM dilution_events
+            FROM dilution_events_current
             WHERE stock_code=?
               AND disclosed_at >= date('now', '-365 days')
               AND event_type IN ('CB', 'BW', 'EB', 'RIGHTS', 'RIGHTS_BONUS')
@@ -577,7 +580,7 @@ def _fetch_extra_signals(conn, stock_code: str) -> dict:
         """, (stock_code,)).fetchone()[0] or 0)
         dilution_count_3y = int(conn.execute("""
             SELECT COUNT(*)
-            FROM dilution_events
+            FROM dilution_events_current
             WHERE stock_code=?
               AND disclosed_at >= date('now', '-1095 days')
               AND event_type IN ('CB', 'BW', 'EB', 'RIGHTS', 'RIGHTS_BONUS')
@@ -591,17 +594,17 @@ def _fetch_extra_signals(conn, stock_code: str) -> dict:
             repeat_dilution_risk = True
             repeat_dilution_level = "high"
 
-        cash_row = conn.execute("""
+        cash_row = conn.execute(f"""
             SELECT cash_end
-            FROM cash_flow_data
+            FROM {preferred_period_source('cash_flow_data', 'c')} c
             WHERE stock_code=? AND cash_end IS NOT NULL
-            ORDER BY year DESC, quarter DESC, (report_type='CFS') DESC
+            ORDER BY year DESC, quarter DESC
             LIMIT 1
         """, (stock_code,)).fetchone()
         latest_cash = float(cash_row[0]) if cash_row and cash_row[0] is not None else None
         put_rows = conn.execute("""
             SELECT put_option_date, issue_amount, event_type, report_nm
-            FROM dilution_events
+            FROM dilution_events_current
             WHERE stock_code=?
               AND put_option_date IS NOT NULL
               AND issue_amount IS NOT NULL
@@ -794,8 +797,8 @@ def _fetch_extra_signals(conn, stock_code: str) -> dict:
                 # ── 3중 검증: 25~100% 구간에서만 의미 (Codex 분석 결과) ──
                 if 25.0 <= yoy_pct <= 100.0:
                     # 1) 동연도 매출 성장률 확인
-                    rev_rows = conn.execute("""
-                        SELECT year, revenue FROM financial_data
+                    rev_rows = conn.execute(f"""
+                        SELECT year, revenue FROM {preferred_period_source('financial_data', 'f')} f
                         WHERE stock_code=? AND is_annual=1
                           AND revenue IS NOT NULL AND revenue > 0
                         ORDER BY year DESC LIMIT 2
@@ -2128,7 +2131,11 @@ def check_sell_signal(entry_price: float, current_price: float,
     }
 
 
-_ACTION_SIGNALS_CACHE: dict = {}
+_ACTION_SIGNALS_CACHE = BoundedTTLMap(
+    max_entries=32,
+    max_bytes=8 * 1024 * 1024,
+    max_entry_bytes=1 * 1024 * 1024,
+)
 
 
 def _action_signals_ttl_secs() -> float:

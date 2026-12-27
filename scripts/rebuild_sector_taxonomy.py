@@ -269,16 +269,43 @@ def sync_internal(conn, snapshot_date: str) -> dict[str, Any]:
         "290550": "DART 2025 제품: 스마트폰 65.04%, 전장 25.19% (연성회로/모듈 조립)",
         "054040": "DART 2025 제품: OLED-PBA 59.19%, QD/LCD 모듈 부품 32.84%",
     }
-    # (code -> rationale, status). 'verified' = DART 제품명에 패키징/테스트 용어가 직접 있음.
-    # 036540(SFA반도체)은 제품 구분이 '메모리/비메모리'뿐이라 공정 근거가 직접 없어 'inferred'로 둔다.
+    # (code -> {rationale, status, source, provisional}). 'verified' = 패키징/테스트
+    # 공정 근거가 직접 있음. `source`는 그 근거가 어디서 왔는지(DART 제품명 vs 리포트
+    # 원문)를 정확히 구분해서 기록한다 — 2026-10-21 외부 검토(P2)에서 두 종목(036540/
+    # 061970)의 `source`가 다른 5종목과 똑같이 "DART company_product_mix 2025"로
+    # 잘못 적혀 있던 걸 지적받았다(실제 근거는 DART가 아니라 애널리스트 리포트 본문).
+    # `provisional=True`는 "증권사 리포트 서술 근거 — 공식 DART 제품명 수준의 확정이
+    # 아니다"라는 뜻이고, confidence도 90(DART 직접근거 96보다 낮음)으로 다르게 매겨
+    # 화면·API에서 구분 가능하게 한다(사용자 재확인 전 잠정). 되돌림: 036540/061970의
+    # status를 "inferred"로, provisional을 지우고 스크립트 재실행.
     curated_osat = {
-        "033640": ("DART 2025 제품: WLP Bumping(용역) 합계 34.15%+수출 29.23%", "verified"),
-        "330860": ("DART 2025 제품: Wafer Test 99.07%, PKG Test 0.42%", "verified"),
-        "067310": ("DART 2025 제품: PKG(패키징) 37.73%, 반도체제조 소계 41.11%", "verified"),
-        "097800": ("DART 2025 제품: PKG 77.07%, TEST 22.42% (합 99.49%)", "verified"),
-        "131970": ("DART 2025 제품: WaferTest 92.46%, PKGTest 5.93% (두산테스나)", "verified"),
-        "036540": ("sector_mid='반도체 제조업', 제품 구분은 메모리/비메모리뿐 — 공정(패키징/테스트) 직접 근거 없음(SFA반도체)", "inferred"),
-        "061970": ("DART 2025 제품: '용역매출 반도체' 98.83% — 패키징/범핑 공정명이 직접 없음(LB세미콘)", "inferred"),
+        "033640": {"rationale": "DART 2025 제품: WLP Bumping(용역) 합계 34.15%+수출 29.23%",
+                   "status": "verified", "source": "DART company_product_mix 2025"},
+        "330860": {"rationale": "DART 2025 제품: Wafer Test 99.07%, PKG Test 0.42%",
+                   "status": "verified", "source": "DART company_product_mix 2025"},
+        "067310": {"rationale": "DART 2025 제품: PKG(패키징) 37.73%, 반도체제조 소계 41.11%",
+                   "status": "verified", "source": "DART company_product_mix 2025"},
+        "097800": {"rationale": "DART 2025 제품: PKG 77.07%, TEST 22.42% (합 99.49%)",
+                   "status": "verified", "source": "DART company_product_mix 2025"},
+        "131970": {"rationale": "DART 2025 제품: WaferTest 92.46%, PKGTest 5.93% (두산테스나)",
+                   "status": "verified", "source": "DART company_product_mix 2025"},
+        # 2026-10-21 승격(잠정): DART 제품명(메모리/비메모리)엔 공정 근거가 없었지만,
+        # 하나증권 리포트(20260810_SFA반도체_..._하나증권_260811.pdf) 본문이 "조립·
+        # 테스트·모듈을 일괄 수행하는 후공정 업체", "1공장 컨벤셔널 패키지 조립, 2공장
+        # 범핑·웨이퍼 테스트"라고 명시 — 패키징·범핑·테스트 전부 직접 언급됨.
+        "036540": {"rationale": "리포트 원문(하나증권 260811): '조립·테스트·모듈 일괄 수행 "
+                                "후공정 업체', '1공장 패키지 조립/2공장 범핑·웨이퍼테스트'(SFA반도체)",
+                   "status": "verified",
+                   "source": "하나증권 리포트 20260810_SFA반도체_DDR5_테스트_전량_확보_..._260811.pdf 본문",
+                   "provisional": True},
+        # 2026-10-21 승격(잠정): DART '용역매출 반도체' 98.83%엔 공정명이 없었지만,
+        # 분석 리포트(20260912_LB세미콘_분석글_260913.pdf)가 "DDI 웨이퍼에 금 범프를
+        # 입히고 검사해 주는" 업체라고 설명 — 범핑(bumping)+검사(test) 공정이 직접 언급됨.
+        "061970": {"rationale": "리포트 원문(20260912 분석글): 'DDI 웨이퍼에 범프를 입히고 "
+                                "검사해주는' 업체(LB세미콘)",
+                   "status": "verified",
+                   "source": "분석 리포트 20260912_LB세미콘_분석글_260913.pdf 본문",
+                   "provisional": True},
     }
     for row in universe:
         code = _valid_code(row["stock_code"])
@@ -307,12 +334,29 @@ def sync_internal(conn, snapshot_date: str) -> dict[str, Any]:
                 memberships.append({"stock_code": code, "node_key": key, "confidence": confidence, "status": "verified", "evidence_json": {"rationale": curated_peer[code], "source": "DART company_product_mix 2025 + curated peer review"}})
             memberships.append({"stock_code": code, "node_key": peer, "confidence": 98, "status": "verified", "is_primary": True, "evidence_json": {"rationale": curated_peer[code], "comparison_axis": "PBA/FPBA·OLED/스마트기기 모듈 제조", "source": "DART company_product_mix 2025"}})
         if code in curated_osat:
-            rationale, osat_status = curated_osat[code]
-            osat_confidence = 96 if osat_status == "verified" else 75
-            memberships.append({"stock_code": code, "node_key": osat_parent, "confidence": osat_confidence, "status": osat_status,
-                                "evidence_json": {"rationale": rationale, "source": "DART company_product_mix 2025"}})
-            memberships.append({"stock_code": code, "node_key": osat_peer, "confidence": osat_confidence, "status": osat_status, "is_primary": True,
-                                "evidence_json": {"rationale": rationale, "comparison_axis": "후공정 패키징·테스트", "source": "DART company_product_mix 2025",
+            entry = curated_osat[code]
+            rationale, osat_status, source_label = entry["rationale"], entry["status"], entry["source"]
+            provisional = bool(entry.get("provisional", False))
+            # DART 제품명 직접근거(96)보다 리포트 서술 근거(90)를 한 단계 낮게 매겨
+            # "같은 verified라도 근거 등급이 다르다"는 걸 confidence로도 구분한다.
+            if osat_status != "verified":
+                osat_confidence = 75
+            elif provisional:
+                osat_confidence = 90
+            else:
+                osat_confidence = 96
+            evidence_common: dict[str, Any] = {"rationale": rationale, "source": source_label}
+            if provisional:
+                evidence_common["provisional"] = True
+                evidence_common["verification_note"] = (
+                    "DART 제품명 직접근거가 아니라 애널리스트 리포트 본문 서술 근거 — "
+                    "사용자 재확인 전 잠정(2026-10-21)"
+                )
+            memberships.append({"stock_code": code, "node_key": osat_parent, "confidence": osat_confidence,
+                                "status": osat_status, "evidence_json": dict(evidence_common)})
+            memberships.append({"stock_code": code, "node_key": osat_peer, "confidence": osat_confidence,
+                                "status": osat_status, "is_primary": True,
+                                "evidence_json": {**evidence_common, "comparison_axis": "후공정 패키징·테스트",
                                                   "curated_basis": "2026-10-13 사용자 D03 예시 종목"}})
 
     count = replace_source_snapshot(conn, source_system=source, snapshot_date=snapshot_date, memberships=memberships)

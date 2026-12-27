@@ -21,6 +21,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from db_compat import connect_primary_db  # noqa: E402
+from scripts.review import da_evidence  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location("apply_ofs_extra", ROOT / "scripts" / "review" / "apply_ofs_extra_20261009.py")
 _ofs = importlib.util.module_from_spec(_spec)
@@ -34,7 +35,7 @@ def main():
         "SELECT stock_code, year, quarter, report_type, dep_cf_total, amort_intangible, capex_ppe, capex_intangible FROM financial_dep_capex_components").fetchall()}
     cells = conn.execute("""SELECT stock_code, year, quarter, report_type, field, db_value, fnguide_value FROM financial_field_verification
         WHERE field IN ('depreciation','capex','depreciation_amortization') AND status NOT LIKE '확정%%' AND fnguide_value IS NOT NULL""").fetchall()
-    st, plan = collections.Counter(), []
+    st, plan, evidence_rows = collections.Counter(), [], []
     for code, y, q, fs, f, dv, fg in cells:
         v = comp.get((code, y, q, fs))
         if not v:
@@ -61,9 +62,28 @@ def main():
             new = abs(x) * (-1 if (old is not None and old < 0) else 1)
             if old is not None and abs(old - new) <= 0.5:
                 continue
+            if f == "depreciation_amortization":
+                cell = da_evidence.CellKey(str(code).zfill(6), int(y), int(q), str(fs), f)
+                components = []
+                for component in da_evidence.COMPONENTS:
+                    ev = da_evidence.shadow_evidence_for_cell(
+                        cell, component, target_table=tbl, target_row_id=str(rid))
+                    components.append(ev)
+                try:
+                    checked = da_evidence.guarded_update(
+                        conn, tbl, rid, field=f, components=components,
+                        current_value=old, candidate_value=new, writer=__name__)
+                except ValueError:
+                    st["D&A 증거 부족"] += 1
+                    continue
+                evidence_rows.append({"table": tbl, "row_id": rid,
+                                      "components": checked["components"],
+                                      "value": checked["value"]})
             plan.append((tbl, rid, code, y, q, fs, col, old, new, f"{lab} = FnGuide(구성요소 표 동기화)")); n += 1
         st["동기화" if n else "이미 같음"] += 1
-    res = {"at": datetime.now().isoformat(timespec="seconds"), "apply": a.apply, "stats": dict(st), "plan_rows": len(plan)}
+    res = {"at": datetime.now().isoformat(timespec="seconds"), "apply": a.apply,
+           "dry_run": not a.apply, "stats": dict(st), "plan_rows": len(plan),
+           "evidence_rows": evidence_rows}
     if a.apply and plan:
         run_id = f"dep_capex_sync_{datetime.now():%Y%m%d_%H%M%S}"
         now = datetime.now().isoformat(timespec="seconds")
@@ -78,7 +98,17 @@ def main():
                 part = ids[i:i + 1000]
                 conn.execute(f"INSERT INTO {bk} SELECT *, ? FROM {tbl} WHERE id IN ({','.join('?' * len(part))})", [run_id] + part)
             for _, rid, code, y, q, fs, col, old, new, lab in ps:
-                conn.execute(f"UPDATE {tbl} SET {col}=?, updated_at=? WHERE id=?", (new, now, rid))
+                if col == "depreciation_amortization":
+                    components = next(x["components"] for x in evidence_rows if x["table"] == tbl and x["row_id"] == rid)
+                    checked = da_evidence.guarded_update(
+                        conn, tbl, rid, field=col, components=components,
+                        current_value=old, candidate_value=new, apply=True,
+                        writer=__name__)
+                    if not checked.get("write", {}).get("updated"):
+                        raise RuntimeError(f"D&A write protected: {tbl}/{rid}")
+                else:
+                    from write_protection import safe_update
+                    safe_update(conn, tbl, rid, {col: new}, writer=__name__)
             conn.execute(f"SELECT setval('{log}_id_seq', (SELECT COALESCE(MAX(id),1) FROM {log}))")
             conn.executemany(f"""INSERT INTO {log}(fixed_at,row_id,stock_code,year,quarter,is_annual,report_type,field_name,old_value,new_value,fix_rule,source,run_id)
                                  VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",

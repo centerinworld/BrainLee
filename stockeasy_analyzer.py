@@ -77,6 +77,7 @@ STRATEGY_PORTFOLIO_IDS = {
     "momentum": 1,
     "peak": 2,
     "value": 3,
+    "momentum_v2": 5,  # 2026-12-26: 현재 사이트의 '모멘텀 Easy'(스탁이지20). momentum(1)은 구 전략 그대로 둔다.
 }
 STOCKEASY_API_BASE = "https://stockeasy.intellio.kr/stockdata"
 
@@ -125,29 +126,23 @@ def fetch_strategy_api(strategy: str) -> dict | None:
     if not portfolio_id:
         return None
 
-    url = f"{STOCKEASY_API_BASE}/api/v1/portfolio/{portfolio_id}/holdings"
+    # 2026-10-26: 스탁이지(무료 제공 사이트)에 부담을 주지 않도록 전략 보유종목 조회만 하고, 거부되는
+    # 비로그인 요청(5분마다 3건씩 연결 끊김)은 보내지 않는다. 로그인 세션 1회 조회를 여러 프로세스가 캐시로 공유.
+    return _fetch_strategy_via_login(strategy, portfolio_id)
+
+
+def _fetch_strategy_via_login(strategy: str, portfolio_id: int) -> dict | None:
+    """2026-10-22부터 holdings API가 로그인 필수 → 로그인한 전용 브라우저 세션으로 읽는다(stockeasy_browser.py)."""
     try:
-        r = requests.get(
-            url,
-            headers={
-                "Accept": "application/json",
-                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                              "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                "X-App-Token": _stockeasy_app_token(),
-            },
-            timeout=20,
-        )
-        if not r.ok:
-            logger.warning(f"[스탁이지 API] {strategy} 실패: HTTP {r.status_code}")
-            return None
-        data = r.json()
-        if not data.get("success"):
-            logger.warning(f"[스탁이지 API] {strategy} success=false")
-            return None
-        return _normalize_strategy_api(data)
+        import stockeasy_browser
+        data = stockeasy_browser.fetch_portfolio(portfolio_id)
     except Exception as e:
-        logger.warning(f"[스탁이지 API] {strategy} 오류: {e}")
+        logger.warning(f"[스탁이지 로그인 세션] {strategy} 실패: {e}")
         return None
+    if not data or not data.get("success"):
+        logger.warning(f"[스탁이지 로그인 세션] {strategy} 응답 없음/success=false")
+        return None
+    return _normalize_strategy_api(data)
 
 
 def _normalize_strategy_api(data: dict) -> dict:
@@ -667,11 +662,9 @@ def run_analysis(strategies: list, send_tg: bool = True, verbose: bool = False) 
         # 1. 스탁이지 API 우선 사용: 종목 클릭 상세(research.summary)까지 포함된다.
         data = fetch_strategy_api(strategy)
         if not data:
-            html = fetch_strategy_page(strategy)
-            if not html:
-                logger.warning(f"[{label}] 페이지 취득 실패")
-                continue
-            data = parse_strategy_html(html)
+            # 2026-10-26: HTML 페이지 재요청 대체 경로 제거(사이트 부하 최소화 — 전략 API 1회 조회만)
+            logger.warning(f"[{label}] 스탁이지 전략 데이터 취득 실패")
+            continue
         holdings = data.get("holdings", [])
         exits    = data.get("exits", [])
 

@@ -74,7 +74,8 @@ def run_backtest_peg(start_date: str, end_date: str,
                      per_stock: float = 10_000_000,
                      max_positions: int = 10,
                      chart_confluence: bool = False,
-                     run_name: str = None, run_id: str = None) -> str:
+                     run_name: str = None, run_id: str = None,
+                     data_asof_ts: str = None) -> str:
     """V-PEG 독립전략 (2026-09-01 신규, Peter Lynch GARP — PEG<1.0 + EPS성장10%+ + MA60위)
     2026-09-01 entry_bonus 결합 실험(V1가치매수 위에 얹음, -9.3pp 악화)과 별개로,
     독립 매수조건으로 재시도."""
@@ -85,6 +86,7 @@ def run_backtest_peg(start_date: str, end_date: str,
         per_stock=per_stock, max_positions=max_positions,
         run_name=run_name or f"V-PEG독립 {start_date[:7]}~{end_date[:7]}",
         run_id=run_id,
+        data_asof_ts=data_asof_ts,
         stop_loss=-0.12, take_profit=0.30,
         mktcap_min=500,     # 500억+ (억원 단위)
         max_new_per_month=10,

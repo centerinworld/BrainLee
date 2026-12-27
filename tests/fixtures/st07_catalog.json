@@ -1,0 +1,8 @@
+{
+  "strategies": [
+    {"strategy_key": "z_overfit", "status": "retired", "reason": "parameter instability", "source_record": "fixture:1", "run_set": "rs-z", "evidence": [{"class": "overfitting"}]},
+    {"strategy_key": "a_data", "status": "discarded", "reason": "parser defect", "source_record": "fixture:2", "run_set": null, "evidence": [{"class": "data_error"}]},
+    {"strategy_key": "m_perf", "status": "retired", "reason": "weak forward results", "source_record": "fixture:3", "run_set": "rs-m", "evidence": [{"class": "poor_performance"}]},
+    {"strategy_key": "n_unknown", "status": "retired", "reason": "legacy", "source_record": "fixture:4", "run_set": null}
+  ]
+}

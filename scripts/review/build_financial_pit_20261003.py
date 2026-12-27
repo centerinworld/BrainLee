@@ -21,8 +21,9 @@ sys.path.insert(0, str(ROOT))
 from db_compat import connect_primary_db  # noqa: E402
 
 SRC = ROOT / "research_outputs" / "financial_rereview_20261002"
+PIT_TABLE = "financial_facts_pit_legacy_20261030"  # daily legacy rebuild; versioned PIT is append-only
 QEND = {1: (3, 31), 2: (6, 30), 3: (9, 30), 0: (12, 31)}
-DDL = """CREATE TABLE IF NOT EXISTS financial_facts_pit (
+DDL = f"""CREATE TABLE IF NOT EXISTS {PIT_TABLE} (
     stock_code TEXT NOT NULL, year INTEGER NOT NULL, quarter INTEGER NOT NULL, report_type TEXT NOT NULL, field TEXT NOT NULL,
     value_kind TEXT NOT NULL, value DOUBLE PRECISION, source_report TEXT NOT NULL, available_at DATE NOT NULL,
     available_basis TEXT NOT NULL, recorded_at TEXT NOT NULL, run_id TEXT NOT NULL,
@@ -69,10 +70,10 @@ def main():
                 rows[(code, y - 1, 0, fs, f, "restated")] = (v, f"{y} 사업보고서 전기", avail(y - 1, 0, "restated", code))
     conn = connect_primary_db(timeout=900)
     conn.execute(DDL)
-    conn.execute("DELETE FROM financial_facts_pit")
+    conn.execute(f"DELETE FROM {PIT_TABLE}")
     data = [(k[0], k[1], k[2], k[3], k[4], k[5], v[0], v[1], v[2].isoformat(), "법정기한 추정", now, run_id) for k, v in rows.items()]
     for i in range(0, len(data), 10000):
-        conn.executemany("""INSERT INTO financial_facts_pit(stock_code,year,quarter,report_type,field,value_kind,value,source_report,
+        conn.executemany(f"""INSERT INTO {PIT_TABLE}(stock_code,year,quarter,report_type,field,value_kind,value,source_report,
                             available_at,available_basis,recorded_at,run_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""", data[i:i + 10000])
     conn.commit()
     n_rest = sum(1 for k in rows if k[5] == "restated")

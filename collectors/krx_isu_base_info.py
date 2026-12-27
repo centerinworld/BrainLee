@@ -22,6 +22,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 import requests
+import re
 
 import config
 from api_rate_limiter import api_limiter
@@ -30,6 +31,13 @@ logger = logging.getLogger(__name__)
 
 DB_PATH = Path(__file__).resolve().parent.parent / "stock.db"
 BASE_URL = "https://data-dbg.krx.co.kr/svc/apis"
+_KRX_CODE = re.compile(r"^[0-9A-Z]{6}$")
+
+
+def normalize_krx_code(value: object) -> str | None:
+    """Preserve KRX's six-character alphanumeric security identifier."""
+    code = str(value or "").strip().upper()
+    return code if _KRX_CODE.fullmatch(code) else None
 
 
 def _fetch(path: str, bas_dd: str) -> list[dict]:
@@ -174,8 +182,8 @@ def collect_base_info(today_str: str | None = None, max_lookback_days: int = 5) 
     updated = history = changes = skipped = 0
 
     for r in rows:
-        code = str(r.get("ISU_SRT_CD") or r.get("ISU_CD") or "").strip()[-6:]
-        if not code or len(code) != 6 or not code.isdigit():
+        code = normalize_krx_code(r.get("ISU_SRT_CD") or r.get("ISU_CD"))
+        if code is None:
             skipped += 1
             continue
 
@@ -205,10 +213,14 @@ def collect_base_info(today_str: str | None = None, max_lookback_days: int = 5) 
                 face_value           = COALESCE(?, face_value),
                 shares_issued        = COALESCE(?, shares_issued),
                 sector_type          = COALESCE(NULLIF(?, ''), sector_type),
+                -- 2026-10-27: stock_type이 NULL인 종목(네이버/FDR 경로로 처음 들어와 상속할 값이 없음, 373개)을
+                -- KRX 주식종류로 채운다. 기존 값은 덮지 않는다(scripts/review/fix_stock_type_from_krx_kind_20261027.py와 같은 매핑).
+                stock_type           = COALESCE(stock_type, CASE WHEN ? = '보통주' THEN '보통주'
+                                                                 WHEN ? LIKE '%우선주' THEN '우선주' END),
                 base_info_updated_at = CURRENT_TIMESTAMP
             WHERE stock_code = ?
         """, (isin, eng_name, secugrp, kind_stk, full_name,
-              abbrv, market, list_dd, parval, list_shrs, sector_tp, code))
+              abbrv, market, list_dd, parval, list_shrs, sector_tp, kind_stk, kind_stk, code))
         if cur.rowcount > 0:
             updated += 1
 

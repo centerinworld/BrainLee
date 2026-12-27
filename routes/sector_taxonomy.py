@@ -9,6 +9,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query
 
 from db_compat import connect_primary_db
+from endpoint_swr_cache import endpoint_swr_cache
 from sector_taxonomy import LATEST_MEMBERSHIPS_SQL
 
 router = APIRouter()
@@ -36,8 +37,7 @@ def _days_old(value: str | None) -> int | None:
         return None
 
 
-@router.get("/overview")
-def overview():
+def _compute_overview():
     with connect_primary_db(readonly=True) as conn:
         universe = conn.execute(
             "SELECT COUNT(DISTINCT stock_code) FROM stock_universe WHERE COALESCE(stock_type,'보통주') NOT IN ('ETF','ETN')"
@@ -74,6 +74,11 @@ def overview():
             "principle": "원천 분류와 내부 해석을 분리하고 종목당 여러 태그를 허용",
         },
     }
+
+
+@router.get("/overview")
+def overview():
+    return endpoint_swr_cache.get(("sector-taxonomy", "overview"), _compute_overview, 1800)
 
 
 @router.get("/tree")
@@ -224,6 +229,8 @@ def peer_groups(limit: int = Query(100, ge=1, le=500)):
             for member in members:
                 value = _dict(member)
                 value["evidence"] = _json(value.pop("evidence_json"))
+                value["provisional"] = bool(value["evidence"].get("provisional", False))
+                value["evidence_source"] = value["evidence"].get("source")
                 item["members"].append(value)
             output.append(item)
     return {"groups": output}

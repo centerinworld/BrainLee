@@ -7,6 +7,9 @@ LOG_DIR="$ROOT/ETF_check/logs"
 LOCK_DIR="$ROOT/ETF_check/run/daily_pipeline.lock"
 TARGET_DATE="${1:-}"
 ENABLE_ETFCHECK_VALIDATION="${ENABLE_ETFCHECK_VALIDATION:-0}"
+ETF_SECONDARY_ENABLED="${ETF_SECONDARY_ENABLED:-1}"
+ETF_SECONDARY_NAVER_LIMIT="${ETF_SECONDARY_NAVER_LIMIT:-0}"
+ETF_SECONDARY_TOSS_LIMIT="${ETF_SECONDARY_TOSS_LIMIT:-0}"  # 2026-12-06 owner: Toss secondary collection stopped (0 = no Toss calls; set 100 to resume)
 export ENABLE_ETFCHECK_VALIDATION
 
 if [[ -z "$TARGET_DATE" ]]; then
@@ -76,6 +79,18 @@ else
   echo "[$(date '+%F %T')] STAGE_SKIP etfcheck_sample/parity external ETF Check disabled"
 fi
 run_stage postcondition "$PYTHON" ETF_check/verify_daily_pipeline.py --date "$TARGET_DATE" || failed=1
+if [[ "$ETF_SECONDARY_ENABLED" == "1" ]]; then
+  # Naver/Toss are advisory sources only. Their failure must not publish or
+  # invalidate the KRX canonical snapshot.
+  secondary_args=(--date "$TARGET_DATE" --source both --toss-limit "$ETF_SECONDARY_TOSS_LIMIT")
+  if [[ "$ETF_SECONDARY_NAVER_LIMIT" != "0" ]]; then
+    secondary_args+=(--limit "$ETF_SECONDARY_NAVER_LIMIT")
+  fi
+  run_stage secondary_sources "$PYTHON" ETF_check/secondary_composition_collector.py "${secondary_args[@]}" || \
+    echo "[$(date '+%F %T')] secondary sources advisory failure; KRX publication unchanged"
+else
+  echo "[$(date '+%F %T')] STAGE_SKIP secondary_sources disabled"
+fi
 
 echo "[$(date '+%F %T')] END base_date=$TARGET_DATE exit=$failed"
 exit $failed

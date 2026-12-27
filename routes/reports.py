@@ -18,6 +18,7 @@ from services.gemini_openai_compat import OpenAI
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse, RedirectResponse
 from pathlib import Path
+from endpoint_swr_cache import swr_endpoint
 
 router = APIRouter()
 
@@ -137,6 +138,7 @@ def download_report(report_id: int):
 
 
 @router.get("/sectors")
+@swr_endpoint(("reports", "sectors"), 600)
 def get_report_sectors():
     """섹터별 보고서 통계.
     stock_code가 없는(섹터 단위) 보고서만 집계.

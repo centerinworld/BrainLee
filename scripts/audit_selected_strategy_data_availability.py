@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import argparse
 import json
 import sys
 from datetime import datetime
@@ -10,7 +11,9 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
+# The workspace root has a legacy config.py; force runtime/config.py so this
+# audit always reads the PostgreSQL primary regardless of cwd.
+if not sys.path or sys.path[0] != str(ROOT):
     sys.path.insert(0, str(ROOT))
 
 from backtest_common import (  # noqa: E402
@@ -92,7 +95,7 @@ def _multi_input_verdict(conn, strategy: str, run_hash: str) -> dict:
     return verdict
 
 
-def audit() -> dict:
+def audit(*, persist: bool = True) -> dict:
     function_sources = _function_sources()
     file_sources = {
         str(path.relative_to(ROOT)): path.read_text(encoding="utf-8") for path in CODE_PATHS
@@ -187,16 +190,17 @@ def audit() -> dict:
     finally:
         conn.close()
 
-    for item in components:
-        register_artifact(item["run_hash"], "data_availability", item["passed"], {
-            "strategy": item["strategy"], "period": item["period"],
-            "reason": item["reason"],
-            "delayed_dependencies": item["delayed_dependencies"],
-            "data_asof_ts": item["data_asof_ts"],
-            "provenance": item["provenance"],
-            "pit_grade": (item["provenance"] or {}).get("pit_grade") if isinstance(item["provenance"], dict) else None,
-            "required_for_delayed_data": "persisted signal-input row ids and available_at values",
-        })
+    if persist:
+        for item in components:
+            register_artifact(item["run_hash"], "data_availability", item["passed"], {
+                "strategy": item["strategy"], "period": item["period"],
+                "reason": item["reason"],
+                "delayed_dependencies": item["delayed_dependencies"],
+                "data_asof_ts": item["data_asof_ts"],
+                "provenance": item["provenance"],
+                "pit_grade": (item["provenance"] or {}).get("pit_grade") if isinstance(item["provenance"], dict) else None,
+                "required_for_delayed_data": "persisted signal-input row ids and available_at values",
+            })
 
     strategies = {}
     for item in components:
@@ -235,7 +239,14 @@ def write(result: dict) -> None:
 
 
 if __name__ == "__main__":
-    result = audit()
-    write(result)
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--no-persist", action="store_true",
+        help="read-only audit: skip artifact registration and latest output files",
+    )
+    args = parser.parse_args()
+    result = audit(persist=not args.no_persist)
+    if not args.no_persist:
+        write(result)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     raise SystemExit(1 if result["verdict"] == "BLOCKED" else 0)

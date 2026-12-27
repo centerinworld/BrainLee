@@ -1,0 +1,5 @@
+[
+  {"stock_code":"000001","year":2025,"quarter":3,"report_type":"OFS","field":"revenue","source_path":"raw/OFS.json"},
+  {"stock_code":"900001","year":2025,"quarter":3,"report_type":"CFS","field":"revenue","source_path":"raw/CFS.json","is_foreign":true,"currency":"USD","rate":1400,"rate_source":"ECOS:731Y001"},
+  {"stock_code":"000002","year":2025,"quarter":3,"report_type":"OFS","field":"revenue"}
+]

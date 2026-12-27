@@ -103,7 +103,8 @@ def run_backtest_magic_formula(
              AND d.quarter=4 AND d.is_annual=1
             WHERE f.is_annual=1 AND f.year BETWEEN 2016 AND 2025 AND f.updated_at<=?
             ORDER BY f.stock_code, f.year,
-                     CASE f.report_type WHEN 'CFS' THEN 0 ELSE 1 END
+                     CASE f.report_type WHEN 'CFS' THEN 0 ELSE 1 END,
+                     f.updated_at DESC, f.id DESC
             """,
             (effective_data_asof_ts,),
         ).fetchall()

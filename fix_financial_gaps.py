@@ -246,14 +246,11 @@ def fix_depreciation(max_stocks: int = 9999):
         for year, amount in dep_vals.items():
             if amount <= 0:
                 continue  # 0 또는 음수는 건너뜀
-            # NULL 또는 0.0(DART 기본값) 모두 갱신
-            cur = _execute_with_retry(conn, """
-                UPDATE financial_data
-                SET depreciation_amortization = ?
-                WHERE stock_code = ? AND year = ? AND is_annual = 1
-                  AND (depreciation_amortization IS NULL OR depreciation_amortization = 0)
-            """, (amount, code, year))
-            updated += cur.rowcount
+            # Aggregate-only FnGuide values are not a phase-2 D&A write.  The
+            # old direct UPDATE is intentionally retired: promotion requires
+            # explicit C14 + intangible evidence and safe_update, so this
+            # legacy scraper remains observational until it can provide it.
+            logger.info("[Dep] %s/%s held: da_evidence components required", code, year)
 
         if updated:
             conn.commit()

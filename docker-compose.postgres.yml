@@ -7,7 +7,7 @@ services:
     environment:
       POSTGRES_DB: stock_dashboard
       POSTGRES_USER: stock_dashboard
-      POSTGRES_PASSWORD: stock_dashboard_local
+      POSTGRES_PASSWORD: REDACTED_DB_PASSWORD
       TZ: Asia/Seoul
     ports:
       - "5432:5432"

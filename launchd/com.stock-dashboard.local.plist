@@ -7,20 +7,15 @@
   <string>com.stock-dashboard.local</string>
   <key>ProgramArguments</key>
   <array>
+    <string>/bin/zsh</string>
     <string>/Volumes/Realtek_NVME/stock_dashboard/runtime/scripts/serve_foreground.sh</string>
   </array>
-  <key>WorkingDirectory</key>
-  <string>/Volumes/Realtek_NVME/stock_dashboard/runtime</string>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
   <true/>
   <key>ThrottleInterval</key>
   <integer>10</integer>
-  <key>StandardOutPath</key>
-  <string>/Volumes/Realtek_NVME/stock_dashboard/runtime/logs/launchd.out.log</string>
-  <key>StandardErrorPath</key>
-  <string>/Volumes/Realtek_NVME/stock_dashboard/runtime/logs/launchd.err.log</string>
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>

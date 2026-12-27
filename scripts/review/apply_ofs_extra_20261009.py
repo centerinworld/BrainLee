@@ -34,6 +34,7 @@ sys.path.insert(0, str(ROOT))
 from db_compat import connect_primary_db  # noqa: E402
 import fin_norm as fn  # noqa: E402 — 정규화 정의 한 곳(2026-10-10)
 from data_write_gate import gate_cashflow_row, gate_financial_row, upsert_canonical_cashflow, upsert_canonical_financial  # noqa: E402
+from scripts.review.verify_backlog_identity_20261004 import _backup_rows  # noqa: E402
 
 SRC = ROOT / "research_outputs" / "financial_rereview_20261002" / "dart_cf_ofs_extra.jsonl"
 TAG = "dart_ofs_extra_20261009"
@@ -176,8 +177,9 @@ def canonical_sync(conn, run_id, now, fd_ids, cf_ids):
             rows.append(grp[0])
         for r in rows:
             q = 0 if r["is_annual"] else r["quarter"]
-            conn.execute(f"INSERT INTO {bk} SELECT *, ? FROM {canon} WHERE stock_code=? AND year=? AND quarter=? AND is_annual=? AND report_type=?",
-                         (run_id, r["stock_code"], r["year"], q, 1 if r["is_annual"] else 0, r["report_type"]))
+            _backup_rows(conn, canon, bk,
+                         "stock_code=? AND year=? AND quarter=? AND is_annual=? AND report_type=?",
+                         (r["stock_code"], r["year"], q, 1 if r["is_annual"] else 0, r["report_type"]), run_id)
             payload = {k: r[k] for k in ("stock_code", "year", "is_annual", "report_type", "data_source") + cols}
             payload["quarter"] = q
             # 10-13 null-preserving: 정본이 '다른' 원장 행을 가리키는데 이 행이 일부 칸만 채운(sparse) 경우, 이 행이 NULL인 칸은 기존 정본 값을 유지한다
@@ -431,7 +433,7 @@ def main():
             ids = sorted({u[0] for u in ups})
             for i in range(0, len(ids), 1000):
                 part = ids[i:i + 1000]
-                conn.execute(f"INSERT INTO {bk} SELECT *, ? FROM {tbl} WHERE id IN ({','.join('?' * len(part))})", [run_id] + part)
+                _backup_rows(conn, tbl, bk, f"id IN ({','.join('?' * len(part))})", part, run_id)
             for rid, code, year, q, ia, col, old, new, rule in ups:
                 conn.execute(f"UPDATE {tbl} SET {col}=?, updated_at=? WHERE id=?", (new, now, rid))
             if ids:

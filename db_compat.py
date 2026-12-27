@@ -11,12 +11,26 @@ from typing import Any
 
 from config import DATABASE_URL, IS_POSTGRES
 from database import engine
+# PostgresCompatConnection intentionally has no second psycopg pool: raw
+# connections are checked out from database.engine's bounded SQLAlchemy pool.
 from db_utils import connect_stock_db
+from weekend_write_guard import guard_sql_write, is_guarded_statement
 
 
 logger = logging.getLogger(__name__)
 _ORIGINAL_SQLITE_CONNECT = sqlite3.connect
 _SQLITE_ROUTER_INSTALLED = False
+
+
+def _btfix_readonly_active() -> bool:
+    from btfix_runsets import is_allowed
+    if os.environ.get("BT_FILE_SINK_DIR") or is_allowed(os.environ.get("BT_RUN_SET_ID")):
+        return True
+    try:
+        from btfix_engine_boundary import current
+        return bool(current())
+    except (ImportError, AttributeError):
+        return False
 
 
 class CompatRow:
@@ -552,6 +566,41 @@ def translate_sqlite_sql(sql: str) -> str:
         translated,
         flags=re.IGNORECASE,
     )
+    # SQLite GLOB is a whole-string wildcard match.  The earlier narrow rules
+    # only covered the two six-digit patterns; predicates such as
+    # ``period_ym GLOB '20[0-9][0-9]-[0-1][0-9]'`` and
+    # ``hs_code NOT GLOB '*[^0-9]*'`` reached PostgreSQL unchanged and failed
+    # with a syntax error.  Translate simple column expressions generically.
+    def _glob_regex(pattern: str) -> str:
+        out: list[str] = []
+        i = 0
+        while i < len(pattern):
+            ch = pattern[i]
+            if ch == "*":
+                out.append(".*")
+            elif ch == "?":
+                out.append(".")
+            elif ch == "[":
+                end = pattern.find("]", i + 1)
+                if end == -1:
+                    out.append(r"\[")
+                else:
+                    cls = pattern[i + 1:end]
+                    if cls.startswith("!"):
+                        cls = "^" + cls[1:]
+                    out.append("[" + cls + "]")
+                    i = end
+            else:
+                out.append(re.escape(ch))
+            i += 1
+        return "^" + "".join(out) + "$"
+
+    translated = re.sub(
+        r"(\b[A-Za-z_][A-Za-z0-9_.]*)\s+(NOT\s+)?GLOB\s+'([^']*)'",
+        lambda m: f"{m.group(1)} {'!~' if m.group(2) else '~'} '{_glob_regex(m.group(3))}'",
+        translated,
+        flags=re.IGNORECASE,
+    )
     translated = re.sub(
         r"([A-Za-z_][A-Za-z0-9_.]*)\s+NOT\s+GLOB\s+'\[0-9\]\[0-9\]\[0-9\]\[0-9\]\[0-9\]\[0-9\]'",
         r"\1 !~ '^[0-9]{6}$'",
@@ -653,6 +702,7 @@ class PostgresCompatCursor:
     ) -> None:
         self._cursor = cursor
         self._id_column_cache = id_column_cache
+        self._macro_frequency_cache: dict[str, str | None] = {}
         self._lastrowid: int | None = None
         # 커넥션과 공유하는 누적 변경행 카운터(total_changes). None 이면 집계하지 않는다.
         self._change_counter = change_counter
@@ -693,6 +743,31 @@ class PostgresCompatCursor:
         self._id_column_cache[cache_key] = has_id
         return has_id
 
+    def _macro_frequency(self, indicator: Any) -> str | None:
+        """Read the declared global-macro frequency for the write guard."""
+        code = str(indicator or "").strip()
+        if not code:
+            return None
+        if code in self._macro_frequency_cache:
+            return self._macro_frequency_cache[code]
+        frequency: str | None = None
+        try:
+            with self._cursor.connection.cursor() as metadata:
+                metadata.execute(
+                    "SELECT frequency FROM global_macro_categories WHERE code=%s",
+                    (code,),
+                )
+                row = metadata.fetchone()
+                if row:
+                    frequency = str(row[0] or "").strip() or None
+        except Exception:
+            # The guard itself must remain usable during bootstrap/test paths
+            # where the category table is not present; its fail-closed fallback
+            # handles that case.
+            frequency = None
+        self._macro_frequency_cache[code] = frequency
+        return frequency
+
     @property
     def rowcount(self) -> int:
         return self._cursor.rowcount
@@ -712,6 +787,18 @@ class PostgresCompatCursor:
 
     def execute(self, sql: str, params: Sequence[Any] | dict | None = None):
         self._lastrowid = None
+        # Shared calendar-weekend boundary.  Every raw-SQL writer (collectors,
+        # scheduler jobs, retry/repair scripts, routes) reaches PostgreSQL
+        # through this cursor, so the check must run before any translation or
+        # branch.  A blocked statement executes a harmless empty SELECT instead
+        # of the INSERT/UPDATE; callers see zero affected rows and never write.
+        if not guard_sql_write(
+            sql,
+            params,
+            macro_frequency_resolver=self._macro_frequency,
+        ):
+            self._cursor.execute("SELECT 1 WHERE 1=0")
+            return self
         if isinstance(params, dict):
             return self._execute_named(sql, params)
         values = tuple(params or ())
@@ -870,15 +957,31 @@ class PostgresCompatCursor:
         return self
 
     def executemany(self, sql: str, params: Sequence[Sequence[Any] | dict]):
+        rows = list(params or ())
+        if is_guarded_statement(sql):
+            kept = [
+                row
+                for row in rows
+                if guard_sql_write(
+                    sql,
+                    row,
+                    macro_frequency_resolver=self._macro_frequency,
+                )
+            ]
+            if len(kept) != len(rows):
+                rows = kept
+                if not rows:
+                    self._cursor.execute("SELECT 1 WHERE 1=0")
+                    return self
         if re.search(r"\bINSERT\s+OR\s+REPLACE\s+INTO\b", sql, flags=re.IGNORECASE):
-            for values in params:
+            for values in rows:
                 self.execute(sql, values)
             return self
         try:
             translated = translate_sqlite_sql(sql)
             if re.search(r"(?<!:):[A-Za-z_]", translated):
                 translated = _replace_named_placeholders(translated)
-            self._cursor.executemany(_escape_literal_percent(translated), params)
+            self._cursor.executemany(_escape_literal_percent(translated), rows)
         except Exception:
             self._cursor.connection.rollback()
             raise
@@ -913,7 +1016,9 @@ class PostgresCompatCursor:
 
 
 class PostgresCompatConnection:
-    def __init__(self, *, timeout: float = 30.0, readonly: bool = False, row_factory=None) -> None:
+    def __init__(self, *, timeout: float = 30.0, readonly: bool = False, row_factory=None,
+                 lock_timeout: float | None = None,
+                 idle_in_transaction_session_timeout: float | None = None) -> None:
         self._connection = engine.raw_connection()
         dbapi_connection = getattr(self._connection, "dbapi_connection", self._connection)
         if hasattr(dbapi_connection, "set_read_only"):
@@ -922,7 +1027,17 @@ class PostgresCompatConnection:
             # psycopg2 fallback for older local environments.
             dbapi_connection.set_session(readonly=readonly)
         with self._connection.cursor() as cursor:
+            if readonly:
+                cursor.execute("SET default_transaction_read_only = 'on'")
             cursor.execute("SELECT set_config('statement_timeout', %s, false)", (str(max(1, round(timeout * 1000))),))
+            if lock_timeout is not None:
+                cursor.execute("SELECT set_config('lock_timeout', %s, false)",
+                               (str(max(1, round(lock_timeout * 1000))),))
+            if idle_in_transaction_session_timeout is not None:
+                cursor.execute(
+                    "SELECT set_config('idle_in_transaction_session_timeout', %s, false)",
+                    (str(max(1, round(idle_in_transaction_session_timeout * 1000))),),
+                )
         self._readonly = bool(readonly)
         self._row_factory = row_factory
         self._id_column_cache: dict[str, bool] = {}
@@ -995,36 +1110,78 @@ class PostgresCompatConnection:
         self._connection.rollback()
 
     def close(self) -> None:
+        # SQLAlchemy's raw_connection() returns a ConnectionFairy: close()
+        # returns it to QueuePool, where the pool normally performs the reset
+        # rollback.  Do that while we still own the wrapper.  In particular,
+        # an idle-in-transaction timeout can kill the server connection before
+        # the pool reset runs; invalidating here prevents a second noisy reset
+        # traceback and ensures the dead handle is not reused.
+        try:
+            self._connection.rollback()
+        except Exception:  # noqa: BLE001 - dead connections must be discarded
+            try:
+                self._connection.invalidate()
+            except Exception:
+                pass
+            try:
+                self._connection.close()
+            except Exception:
+                pass
+            return
+
         # 2026-09-27: readonly=True 로 연 연결은 read_only 상태 그대로 SQLAlchemy 풀로 돌아가, 나중에 그 연결을 받은 쓰기 세션이
         # "cannot execute INSERT in a read-only transaction" 으로 실패했다(RT-Macro 등 간헐 장애의 원인). 반납 전에 되돌린다.
         if self._readonly:
             try:
-                self._connection.rollback()
                 dbapi = getattr(self._connection, "dbapi_connection", self._connection)
                 if hasattr(dbapi, "set_read_only"):
                     dbapi.set_read_only(False)
                 else:
                     dbapi.set_session(readonly=False)
+                with self._connection.cursor() as cursor:
+                    cursor.execute("SET default_transaction_read_only = 'off'")
+                # 2026-11-29: SET 은 트랜잭션 안에서 실행되므로 commit 하지 않으면 풀 반납 시 reset 롤백으로 취소되어
+                # 세션에 'on' 이 그대로 남는다(RT-Macro INSERT 거부 재발의 원인). 반드시 commit 한다.
+                self._connection.commit()
             except Exception:  # noqa: BLE001 - 복구 실패 시 풀에서 버려지도록 그대로 닫는다
-                pass
+                try:
+                    self._connection.invalidate()
+                except Exception:
+                    pass
         self._connection.close()
 
     def __enter__(self):
         return self
 
     def __exit__(self, exc_type, exc, traceback) -> None:
-        if exc_type is None:
-            self.commit()
-        else:
-            self.rollback()
-        self.close()
+        # Always return the SQLAlchemy fairy through ``close()`` even when a
+        # rollback/commit fails.  Otherwise a dead or idle-timeout connection
+        # reaches QueuePool's reset hook and emits a second exception while
+        # trying to rollback the same handle.
+        try:
+            if exc_type is None:
+                self.commit()
+            else:
+                self.rollback()
+        finally:
+            self.close()
 
 
-def connect_primary_db(*, timeout: float = 30.0, row_factory=None, readonly: bool = False, wal: bool = False):
+def connect_primary_db(*, timeout: float = 30.0, row_factory=None, readonly: bool = False, wal: bool = False,
+                       lock_timeout: float | None = None,
+                       idle_in_transaction_session_timeout: float | None = None):
     """Connect to the configured primary DB while preserving legacy call semantics."""
+    if _btfix_readonly_active():
+        readonly = True
     if IS_POSTGRES:
-        return PostgresCompatConnection(timeout=timeout, readonly=readonly, row_factory=row_factory)
-    return connect_stock_db(timeout=timeout, row_factory=row_factory, readonly=readonly, wal=wal)
+        conn = PostgresCompatConnection(
+            timeout=timeout, readonly=readonly, row_factory=row_factory,
+            lock_timeout=lock_timeout,
+            idle_in_transaction_session_timeout=idle_in_transaction_session_timeout,
+        )
+    else:
+        conn = connect_stock_db(timeout=timeout, row_factory=row_factory, readonly=readonly, wal=wal)
+    return conn
 
 
 def connect_recovery_sqlite_db(*, timeout: float = 30.0, row_factory=None, readonly: bool = False):
@@ -1078,7 +1235,9 @@ def install_sqlite_primary_router() -> None:
 
     def routed_connect(database, *args, **kwargs):
         if _is_primary_sqlite_path(database, uri=bool(kwargs.get("uri"))):
-            return PostgresCompatConnection()
+            from btfix_runsets import is_allowed
+            readonly = bool(os.environ.get("BT_FILE_SINK_DIR")) or is_allowed(os.environ.get("BT_RUN_SET_ID"))
+            return PostgresCompatConnection(readonly=readonly)
         return _ORIGINAL_SQLITE_CONNECT(database, *args, **kwargs)
 
     sqlite3.connect = routed_connect

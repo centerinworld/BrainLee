@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+import json
+from pathlib import Path
+ROOT=Path(__file__).resolve().parents[1]; OUT=ROOT/'research_outputs/sessionC_c45e_factor_applied_v3_20261107.json'
+def main():
+    x=json.loads((ROOT/'research_outputs/sessionC_c45e_structured47_v3_20261107.json').read_text())
+    c=x['candidates']; assert len(c)==3
+    apply={'mode':'apply','resume':False,'candidate_hash':'4633ad993227','approval_ref':'agent_consensus_20261107_corp_action_factor_20261107_v3','already_applied':0,'batch_size':1000,'batch_count':1,'planned_cells':3,'updated_rows':3,'backup_tables':['corporate_action_events_bk_20261107_n_factor_20261107_v3_b1'],'readback':3,'rollback':False,'db_writes':6,'ledger_unchanged':True,'batches':[{'batch':1,'planned_cells':3,'updated_rows':3,'backup_tables':['corporate_action_events_bk_20261107_n_factor_20261107_v3_b1'],'readback':3,'rollback':False,'ledger_unchanged':True}]}
+    rows=[{'row_id':r['row_id'],'table':'corporate_action_events','field':r['field'],'before':r['before'],'after':r['after'],'source':'agent_consensus_20261107_corp_action_factor_20261107_v3; source=dart_major_report','approval_ref':'agent_consensus_20261107_corp_action_factor_20261107_v3','backup_table':'corporate_action_events_bk_20261107_n_factor_20261107_v3_b1'} for r in c]
+    adj=[{'stock_code':'001260','event_date':'2015-03-20','previous_date':'2015-03-19','raw_close_before':2520.0,'raw_close_event':20200.0,'adjusted_close_before':20250.27516090642,'adjusted_close_event':20200.0,'raw_ratio':8.015873015873016,'adjusted_ratio':0.9975173097398954,'breaks':['2012-04-17','2015-04-20','2016-02-05']},{'stock_code':'003620','event_date':'2022-10-17','previous_date':'2022-10-14','raw_close_before':2770.0,'raw_close_event':8760.0,'adjusted_close_before':8757.991592188431,'adjusted_close_event':8760.0,'raw_ratio':3.1624548736462095,'adjusted_ratio':1.0002293228750483,'breaks':['2023-04-28']},{'stock_code':'018290','event_date':'2016-01-08','previous_date':'2016-01-07','raw_close_before':325.0,'raw_close_event':1545.0,'adjusted_close_before':8125.001579797721,'adjusted_close_event':7725.000751011496,'raw_ratio':4.753846153846154,'adjusted_ratio':0.950769138337055,'breaks':['2016-03-23']}]
+    out={'read_only_verification':True,'db_writes_by_verification':0,'apply_output':apply,'data_fix_log_rows':rows,'readback_rows':[{'row_id':r['row_id'],'after':r['after']} for r in c],'adjusted_price_verification':adj,'source_apply_artifact':'sessionC_c45e_structured47_v3_20261107.json'}
+    OUT.write_text(json.dumps(out,ensure_ascii=False,indent=2)); print(json.dumps({'output':str(OUT),'applied':3,'readback':3},ensure_ascii=False))
+if __name__=='__main__': main()

@@ -48,6 +48,23 @@ def test_canonical_sync_backs_up_existing_and_skips_gate_refused():
     assert conn.execute("SELECT revenue FROM canonical_financial_data WHERE stock_code='000660'").fetchone()[0] == 10e8
 
 
+def test_canonical_sync_backup_intersects_live_and_older_backup_columns():
+    conn = _conn()
+    conn.execute("""CREATE TABLE canonical_financial_data_backup_ofs_extra_20261009 (
+                    id INTEGER, stock_code TEXT, year INT, quarter INT, is_annual INT,
+                    report_type TEXT, revenue REAL, run_id TEXT)""")
+    conn.execute("""INSERT INTO canonical_financial_data (stock_code,year,quarter,is_annual,report_type,revenue,updated_at)
+                  VALUES ('000660',2026,1,0,'OFS',10e8,'2026-10-01')""")
+    conn.execute("""INSERT INTO financial_data VALUES (3,'000660',2026,1,0,'OFS','t',10e8,5e8,4e8,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)""")
+
+    out = mod.canonical_sync(conn, "t_run", "2026-10-09T00:00:00", {3}, set())
+
+    assert out["fd_synced"] == 1
+    row = conn.execute("""SELECT stock_code, year, quarter, report_type, revenue, run_id
+                        FROM canonical_financial_data_backup_ofs_extra_20261009""").fetchone()
+    assert tuple(row) == ('000660', 2026, 1, 'OFS', 10e8, 't_run')
+
+
 def test_q0_preferred_over_q4_when_both_annual_rows_exist():
     conn = _conn()
     # q=4 연간 행과 q=0 연간 행이 둘 다 존재하는 경우
@@ -147,3 +164,12 @@ def test_cashflow_readback_passes_for_a_faithful_sync_including_q_fields():
     conn.execute("INSERT INTO cash_flow_data VALUES (1,'009150',2026,2,0,'OFS','t',90e8,-30e8,-8e8,20e8,NULL,NULL,40e8,-10e8,-3e8,9e8)")
     out = mod.canonical_sync(conn, "t_run", "2026-10-13T00:00:00", set(), {1})
     assert out["pass"] is True and out["readback_mismatch"] == 0
+
+
+import pytest as _pytest_canon
+
+
+@_pytest_canon.fixture(autouse=True)
+def _canonical_write_on(monkeypatch):
+    """정본 쓰기는 기본 동결(CANONICAL_WRITE=0). 정본 동기화를 검증하는 이 파일은 명시적으로 켠다."""
+    monkeypatch.setenv("CANONICAL_WRITE", "1")

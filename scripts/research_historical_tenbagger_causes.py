@@ -195,7 +195,7 @@ def _load_event_evidence(codes: list[str]) -> tuple[pd.DataFrame, pd.DataFrame, 
     dilution = _read_for_codes(
         """
         SELECT stock_code, disclosed_at, event_type, dilution_pct, issue_amount, rcept_no, report_nm
-        FROM dilution_events WHERE stock_code IN :codes
+        FROM dilution_events_current WHERE stock_code IN :codes
         """,
         codes,
     )

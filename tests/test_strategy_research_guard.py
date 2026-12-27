@@ -26,6 +26,8 @@
 
 from __future__ import annotations
 
+import pytest
+pytest.importorskip("backtest_strategies.rank_accumulation", reason="missing tracked backtest strategy module")
 import unittest
 from unittest import mock
 

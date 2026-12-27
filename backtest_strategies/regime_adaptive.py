@@ -208,8 +208,6 @@ def run_backtest_regime_adaptive(start_date: str, end_date: str,
         except Exception:
             pass
 
-        conn.close()
-
         def _check_sell_adaptive(i, prices, pos):
             curr = prices[i]
             peak = pos.get('peak_price', pos['entry_price'])
@@ -440,6 +438,10 @@ def run_backtest_regime_adaptive(start_date: str, end_date: str,
                 'exit_reason': final_reason,
                 'entry_regime': pos.get('regime', '?'),
             })
+        # 마지막 강제청산에서 delisting_outcomes를 조회할 때까지
+        # 공용 연결을 유지한다. 레짐 계산 직후 닫으면
+        # _final_liquidation_quote_for_code()가 닫힌 연결을 사용하게 된다.
+        conn.close()
         if last_day:
             terminal = {'date': last_day, 'equity': round(cash)}
             if equity_curve and equity_curve[-1].get('date') == last_day:

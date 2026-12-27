@@ -42,7 +42,7 @@ class ProvisionalReplaceOrderTest(unittest.TestCase):
         self.assertEqual(c.execute("SELECT COUNT(*) FROM price_provisional_rows WHERE stock_code=? AND date=?", (CODE, self.iso)).fetchone()[0], 1)
         c.execute("""INSERT INTO stock_price_daily(bas_dt,stock_code,stock_name,market,open_price,high_price,low_price,close_price,volume)
                      VALUES (?,?,?,?,?,?,?,?,?)""", (self.bas, CODE, "테스트", "TEST", 1000, 1100, 990, 1040, 480))
-        out = m.repair_provisional(c, [self.bas])
+        out = m.repair_provisional(c, [self.bas], "test_approval")
         self.assertGreaterEqual(out[self.iso][0], 1)
         row = tuple(c.execute("SELECT close, volume FROM price_history WHERE stock_code=? AND date=?", (CODE, self.iso)).fetchone())
         self.assertEqual(row, (1040.0, 480.0))

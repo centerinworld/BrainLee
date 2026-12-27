@@ -123,7 +123,9 @@ const EtfCheckView = () => {
   const separatorTh = { ...thStyle, width: '4px', padding: '0', borderLeft: '2px solid rgba(79,70,229,0.4)', borderRight: '2px solid rgba(79,70,229,0.4)' };
   const separatorTd = { ...tdStyle, width: '4px', padding: '0', borderLeft: '2px solid rgba(79,70,229,0.15)', borderRight: '2px solid rgba(79,70,229,0.15)' };
 
-  const formatNumber = (num) => num ? num.toLocaleString() : '-';
+  // ETF API contracts market_cap as integer 억원; round defensively for
+  // older payloads and always render thousands separators.
+  const formatNumber = (num) => num === null || num === undefined ? '-' : Math.round(Number(num)).toLocaleString('ko-KR');
   const formatRatio = (num) => num ? num.toFixed(2) + '%' : '-';
   const formatSignedNumber = (num) => {
     if (num === null || num === undefined) return '-';
@@ -169,6 +171,14 @@ const EtfCheckView = () => {
 
   const latestCollectedDate = data.tab1?.date || null;
   const staleInfo = (() => {
+    const direct = statusInfo?.direct_pipeline;
+    if (direct?.status === 'stale') {
+      return {
+        dataDate: direct.publication_trade_date || direct.publication?.trade_date || latestCollectedDate,
+        completedTradingDays: direct.completed_trading_days,
+        direct: true,
+      };
+    }
     if (!latestCollectedDate) return null;
     const latestMs = Date.parse(`${latestCollectedDate}T00:00:00`);
     if (Number.isNaN(latestMs)) return null;
@@ -176,7 +186,7 @@ const EtfCheckView = () => {
     const todayMs = Date.UTC(today.getFullYear(), today.getMonth(), today.getDate());
     const diffDays = Math.floor((todayMs - latestMs) / 86400000);
     if (diffDays < STALE_WARNING_DAYS) return null;
-    return { diffDays };
+    return { diffDays, dataDate: latestCollectedDate, direct: false };
   })();
 
   const DirToggle = ({ dir, onToggle }) => (
@@ -299,8 +309,12 @@ const EtfCheckView = () => {
           fontSize: '0.83rem',
           lineHeight: 1.5,
         }}>
-          ETF 데이터가 최근 {staleInfo.diffDays}일 동안 갱신되지 않았습니다.
-          현재 표시는 {latestCollectedDate} 기준이며, 자동수집 세션 만료나 원천 사이트 이슈를 점검해야 합니다.
+          ETF 데이터가 지연 상태입니다.
+          현재 표시는 {staleInfo.dataDate || latestCollectedDate} 기준
+          {staleInfo.direct && staleInfo.completedTradingDays != null
+            ? `이며, 이후 완료된 한국 거래일은 ${staleInfo.completedTradingDays}일입니다.`
+            : `이며, 달력 기준 ${staleInfo.diffDays}일 전입니다.`}
+          {' '}자동수집 세션 만료나 원천 사이트 이슈를 점검해야 합니다.
         </div>
       )}
 
@@ -346,7 +360,7 @@ const EtfCheckView = () => {
                 <div style={mobileMetaGridStyle}>
                   {renderMetric('현재가', formatNumber(row.current_price))}
                   {renderMetric('등락률', formatPct(row.price_change_pct))}
-                  {renderMetric('시가총액', `${formatNumber(row.market_cap)}억`)}
+                  {renderMetric('시가총액(억원)', `${formatNumber(row.market_cap)}억`)}
                   {renderMetric('시총대비', formatRatio(row.mktcap_ratio))}
                 </div>
               </div>
@@ -361,7 +375,7 @@ const EtfCheckView = () => {
                   <th style={thStyle}>현재가</th>
                   <th style={thStyle}>등락률</th>
                   <th style={separatorTh}></th>
-                  <th style={thStyle}>시가총액(억)</th>
+                  <th style={thStyle}>시가총액(억원)</th>
                   <th style={thStyle}>ETF 편입금액(억)</th>
                   <th style={thStyle}>시총대비 비중</th>
                 </tr>
@@ -531,7 +545,7 @@ const EtfCheckView = () => {
                   <div style={{ fontWeight:700 }}>{formatPct(row.ratio_increase)}</div>
                 </div>
                 <div style={mobileMetaGridStyle}>
-                  {renderMetric('시가총액', `${formatNumber(row.market_cap)}억`)}
+                  {renderMetric('시가총액(억원)', `${formatNumber(row.market_cap)}억`)}
                   {renderMetric('편입 증감액', `${row.amount_diff > 0 ? '+' : ''}${formatNumber(row.amount_diff)}억`)}
                 </div>
               </div>
@@ -543,7 +557,7 @@ const EtfCheckView = () => {
               <thead>
                 <tr>
                   <th style={{...thStyle, textAlign:'left', borderRight:'1px solid rgba(37,99,235,0.3)'}}>종목명</th>
-                  <th style={thStyle}>시가총액(억)</th>
+                  <th style={thStyle}>시가총액(억원)</th>
                   <th style={thStyle}>편입금액 증감액(억)</th>
                   <th style={thStyle}>편입 증감액 / 시총</th>
                 </tr>
@@ -598,7 +612,7 @@ const EtfCheckView = () => {
                 <div style={mobileMetaGridStyle}>
                   {renderMetric('현재가', formatNumber(row.current_price))}
                   {renderMetric('등락률', formatPct(row.price_change_pct))}
-                  {renderMetric('시가총액', `${formatNumber(row.market_cap)}억`)}
+                  {renderMetric('시가총액(억원)', `${formatNumber(row.market_cap)}억`)}
                   {renderMetric('ETF 편입금액', `${formatNumber(row.etf_amount)}억`)}
                 </div>
               </div>
@@ -613,7 +627,7 @@ const EtfCheckView = () => {
                   <th style={thStyle}>현재가</th>
                   <th style={thStyle}>등락률</th>
                   <th style={separatorTh}></th>
-                  <th style={thStyle}>시가총액(억)</th>
+                  <th style={thStyle}>시가총액(억원)</th>
                   <th style={thStyle}>ETF 편입금액(억)</th>
                   <th style={{...thStyle, color:'#2563eb'}}>시총대비 비중</th>
                 </tr>
@@ -696,7 +710,7 @@ const EtfCheckView = () => {
                 </div>
                 <div style={mobileMetaGridStyle}>
                   {renderMetric('주가', formatPriceCell(row.current_price, row.price_change_pct))}
-                  {renderMetric('시가총액', formatNumber(row.market_cap))}
+                  {renderMetric('시가총액(억원)', formatNumber(row.market_cap))}
                   {renderMetric('편입액', `${formatNumber(row.etf_amount)}억`, { ...mobileValueStyle, color:'#2563eb' })}
                   {renderMetric('5일 차이', formatSignedNumber(row.amount_diff))}
                 </div>
@@ -710,7 +724,7 @@ const EtfCheckView = () => {
                 <tr>
                   <th style={{...thStyle, textAlign:'left', borderRight:'1px solid rgba(37,99,235,0.3)'}}>종목명</th>
                   <th style={thStyle}>주가(%)</th>
-                  <th style={thStyle}>시가총액</th>
+                  <th style={thStyle}>시가총액(억원)</th>
                   <th style={thStyle}>편입액</th>
                   <th style={thStyle}>5일 전대비 차이</th>
                   <th style={{...thStyle, textAlign:'center'}}>편입 ETF</th>

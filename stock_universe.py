@@ -329,96 +329,25 @@ def _fval(v) -> float | None:
 
 def _scrape_naver_sise(sosok: int) -> list[dict]:
     """
-    네이버 금융 전종목 시세 스크래핑.
-    sosok=0: KOSPI, sosok=1: KOSDAQ
+    네이버 증권 전종목 시세 (모바일 JSON API marketValue). sosok=0: KOSPI, sosok=1: KOSDAQ.
+    2026-11: finance.naver.com/sise/sise_market_sum HTML 이 stock.naver.com 클라이언트 렌더링으로 바뀌어 API 로 교체.
 
-    반환: [{code, name, close, change_rate, volume, market_cap,
-             per, roe, trading_value}, ...]
+    반환: [{code, name, close, change_rate, volume, trading_value, market_cap, per, roe}, ...]
+    종목 존재(코드·이름) 확인용 폴백이다. 시세 필드는 전부 None — 공식 값(KRX/KIS)을 덮어쓰지 않도록 의도적으로 비운다.
     """
-    base_url = (
-        f"https://finance.naver.com/sise/sise_market_sum.naver"
-        f"?sosok={sosok}&page="
-    )
+    from collectors.naver_mobile_api import get_all_market_value
     market_name = "KOSPI" if sosok == 0 else "KOSDAQ"
     rows = []
-
-    # 1페이지로 총 페이지 수 확인
-    try:
-        resp = _req.get(base_url + "1", headers=_NAVER_HEADERS, timeout=15)
-        resp.encoding = "euc-kr"
-        soup = _BS(resp.text, "html.parser")
-
-        # 총 페이지 수
-        pager = soup.select("td.pgRR a")
-        last_page = 1
-        if pager:
-            import re
-            m = re.search(r"page=(\d+)", pager[0].get("href", ""))
-            if m:
-                last_page = int(m.group(1))
-
-        logger.info(f"[Naver] {market_name}: 총 {last_page}페이지")
-
-    except Exception as e:
-        logger.error(f"[Naver] {market_name} 1페이지 접근 실패: {e}")
-        return []
-
-    # 전체 페이지 순회
-    for page in range(1, last_page + 1):
-        try:
-            resp = _req.get(base_url + str(page), headers=_NAVER_HEADERS, timeout=15)
-            resp.encoding = "euc-kr"
-            soup = _BS(resp.text, "html.parser")
-
-            # 종목 테이블 파싱
-            table = soup.select_one("table.type_2")
-            if not table:
-                continue
-
-            for tr in table.select("tr"):
-                tds = tr.select("td")
-                if len(tds) < 10:
-                    continue
-
-                # 종목코드: 링크에서 추출
-                a_tag = tds[1].select_one("a")
-                if not a_tag:
-                    continue
-                href = a_tag.get("href", "")
-                import re
-                code_m = re.search(r"code=([0-9A-Z]{6})", href)
-                if not code_m:
-                    continue
-                code = code_m.group(1)
-                name = a_tag.get_text(strip=True)
-
-                def td_text(i):
-                    if i >= len(tds): return ""
-                    return tds[i].get_text(strip=True).replace(",", "").replace("%", "").replace("+", "")
-
-                # 네이버 sise_market_sum 실제 컬럼 (삼성전자 실측 확정):
-                # td[0]=순위  td[1]=종목명  td[2]=현재가  td[3]=전일비
-                # td[4]=등락률  td[5]=액면가  td[6]=거래량
-                # td[7]=거래대금(백만원)  td[8]=외국인비율(%)
-                # td[9]=외국인보유주식수(백주)  td[10]=PER  td[11]=ROE(%)
-                # ※ 시가총액은 이 페이지에 없음 → 엑셀 적재값 유지
-                rows.append({
-                    "code":          code,
-                    "name":          name,
-                    "close":         _fval(td_text(2)),   # 현재가(원)
-                    "change_rate":   _fval(td_text(4)),   # 등락률(%)
-                    "volume":        _fval(td_text(6)),   # 거래량(주)
-                    "trading_value": _fval(td_text(7)),   # 거래대금(백만원)
-                    "per":           _fval(td_text(10)),  # PER
-                    "roe":           _fval(td_text(11)),  # ROE(%)
-                })
-
-            time.sleep(0.12)   # 네이버 요청 간격
-
-        except Exception as e:
-            logger.warning(f"[Naver] {market_name} {page}페이지 실패: {e}")
-            continue
-
+    for r in get_all_market_value(market_name):       # 전 페이지가 totalCount 와 일치할 때만 값이 온다(부분 결과 거부)
+        # 가격·시총은 의도적으로 싣지 않는다: 이 API 는 시간외(NXT) 체결가를 현재가로 줄 수 있고 거래일·기준 메타가 없어
+        # 공식 종가/시총(KRX·KIS)을 덮어쓰면 안 된다. 거래대금·거래량·등락률만 보조값으로 준다(None 이면 기존값 유지).
+        if r.get("stop_type") not in (None, "NORMAL"):
+            continue                                   # 거래정지·관리 등 비정상 상태 종목은 폴백에서 제외
+        rows.append({
+            "code": r["code"], "name": r["name"], "close": None, "change_rate": None,
+            "volume": None, "trading_value": None, "market_cap": None,
+            "per": None, "roe": None,
+        })
     logger.info(f"[Naver] {market_name}: {len(rows)}종목 수집 완료")
     return rows
 

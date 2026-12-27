@@ -1,0 +1,1 @@
+ALTER TABLE valuation_history ADD COLUMN IF NOT EXISTS ttm_reason TEXT DEFAULT NULL;

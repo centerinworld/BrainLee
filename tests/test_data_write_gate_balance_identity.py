@@ -150,3 +150,37 @@ def test_rejects_completely_empty_financial_row():
     )
     assert ok is False
     assert reason == "EMPTY_FINANCIAL_ROW"
+
+
+def test_allows_cfs_deficit_non_controlling_interest():
+    # 016250 2026Q3 CFS: parent equity 3,550억 > total equity 3,256억 (NCI -294억)
+    conn = _conn()
+    ok, row, reason = gate_financial_row(
+        conn,
+        {"stock_code": "016250", "report_type": "CFS", "total_assets": 1_386_600_000_000,
+         "total_liabilities": 1_061_000_000_000, "total_equity": 355_000_000_000},
+    )
+    assert ok is True and reason == "OK"
+    assert row["total_liabilities"] == 1_061_000_000_000
+
+
+def test_rejects_cfs_negative_gap_larger_than_parent_equity():
+    conn = _conn()
+    ok, row, reason = gate_financial_row(
+        conn,
+        {"stock_code": "000001", "report_type": "CFS", "total_assets": 100_000_000_000,
+         "total_liabilities": 95_000_000_000, "total_equity": 30_000_000_000},
+    )
+    assert ok is False and reason == "BS_IDENTITY_AMBIGUOUS"
+
+
+def test_keeps_liabilities_close_to_assets_for_capital_impaired_cfs():
+    # 288980 2026Q3 CFS: liabilities 723억 vs assets 706억 (2.4%) must not be "repaired"
+    conn = _conn()
+    ok, row, reason = gate_financial_row(
+        conn,
+        {"stock_code": "288980", "report_type": "CFS", "total_assets": 70_607_232_480,
+         "total_liabilities": 72_322_237_511, "total_equity": -2_567_591_184},
+    )
+    assert ok is True and reason == "OK"
+    assert row["total_liabilities"] == 72_322_237_511

@@ -21,6 +21,7 @@ if str(ROOT) not in sys.path:
 from db_utils import connect_stock_db  # noqa: E402
 from config import IS_POSTGRES  # noqa: E402
 from database import engine  # noqa: E402
+from weekend_write_guard import keep_price_row  # noqa: E402
 from scripts.backfill_naver_ohlcv_2015_2018 import fetch  # noqa: E402
 
 AUDIT = ROOT / "research_outputs" / "selected_strategy_price_integrity_latest.json"
@@ -107,6 +108,10 @@ def _has_discontinuity(rows: list[tuple]) -> list[dict]:
 
 
 def _stage(conn, batch_id: str, rows: list[tuple]) -> None:
+    # The apply step copies this stage into price_history with INSERT ... SELECT,
+    # which the SQL cursor guard cannot classify by VALUES row.  Filter at the
+    # stage boundary so a weekend snapshot can never be selected into the table.
+    rows = [row for row in rows if keep_price_row(row[0], row[1])]
     conn.executemany(
         """INSERT INTO selected_price_repair_stage
              (batch_id,stock_code,date,open,high,low,close,volume,source_url,fetched_at)

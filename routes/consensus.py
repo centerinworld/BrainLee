@@ -166,6 +166,7 @@ def get_consensus(
             "stock_code": stock_code,
             "stock_name": "",
             "summary":    _empty_summary(),
+            "coverage":   False,
             "records":    [],
         }
 
@@ -183,6 +184,7 @@ def get_consensus(
         "stock_code": stock_code,
         "stock_name": stock_name,
         "summary":    summary,
+        "coverage":   True,
         "records":    records,
     }
 

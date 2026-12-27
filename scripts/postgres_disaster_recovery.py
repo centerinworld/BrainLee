@@ -158,19 +158,32 @@ def backup(output: Path | None) -> dict:
         temporary.unlink()
     url = DATABASE_URL.replace("postgresql+psycopg://", "postgresql://", 1)
     with psycopg.connect(url) as snapshot_conn:
+        # The exported-snapshot transaction stays open while pg_dump consumes
+        # it from another connection.  The database has an
+        # idle_in_transaction_session_timeout, so without this per-session
+        # override a sufficiently large dump is killed while the snapshot
+        # connection is idle; the failure then appears misleadingly at the
+        # context manager's implicit COMMIT (see 2026-11-29 run 91198).
+        snapshot_conn.execute("SET idle_in_transaction_session_timeout = 0")
         snapshot_conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         snapshot_id = str(snapshot_conn.execute("SELECT pg_export_snapshot()").fetchone()[0])
         metadata = source_metadata(snapshot_conn)
-        with temporary.open("wb") as sink:
-            postgres_command(
-                "pg_dump",
-                "-Fc",
-                "--no-owner",
-                "--no-acl",
-                f"--snapshot={snapshot_id}",
-                database=database,
-                stdout=sink,
-            )
+        try:
+            with temporary.open("wb") as sink:
+                postgres_command(
+                    "pg_dump",
+                    "-Fc",
+                    "--no-owner",
+                    "--no-acl",
+                    f"--snapshot={snapshot_id}",
+                    database=database,
+                    stdout=sink,
+                )
+        finally:
+            # psycopg's connection context manager commits on normal exit.
+            # End the exported-snapshot transaction explicitly so a completed
+            # dump never waits for (or attempts) a long-idle COMMIT.
+            snapshot_conn.rollback()
     temporary.replace(target)
     manifest = {
         "format_version": 1,

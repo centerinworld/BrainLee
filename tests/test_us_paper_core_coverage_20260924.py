@@ -1,5 +1,8 @@
 import sqlite3
 import unittest
+import pytest
+if __import__("os").environ.get("POSTGRES_DATABASE_URL", "").endswith("collection-only"):
+    pytest.skip("PostgreSQL host is unavailable in this clean clone", allow_module_level=True)
 from datetime import date, timedelta
 
 from routes.us_virtual_trading import _latest_broad_us_date, _latest_us_price_coverage, _us_core_session_coverage

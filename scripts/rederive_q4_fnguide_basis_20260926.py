@@ -12,37 +12,66 @@ from datetime import datetime
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from db_compat import connect_primary_db  # noqa: E402
-FLOW = ("revenue", "operating_profit", "net_income")
+FLOW = (
+    "revenue", "operating_profit", "gross_profit", "cost_of_sales",
+    "pretax_income", "tax_expense", "discontinued_ops_income",
+    "interest_expense", "net_income",
+)
 BS = ("total_assets", "total_equity")
 
+
+def derive_q4_values(annual, q1, q2, q3, q4):
+    """Return NULL-only Q4 fills for one report type and approved basis.
+
+    The caller groups rows by report_type and fiscal year, which is also the
+    boundary of the approved financial basis.  Every flow input must exist;
+    an existing Q4 value is never overwritten.
+    """
+    out = {}
+    for field in FLOW:
+        if q4.get(field) is not None:
+            continue
+        values = (annual.get(field), q1.get(field), q2.get(field), q3.get(field))
+        if all(value is not None for value in values):
+            out[field] = values[0] - values[1] - values[2] - values[3]
+    for field in BS:
+        if q4.get(field) is None and annual.get(field) is not None:
+            out[field] = annual[field]
+    return out
+
 def main(apply):
+    from db_compat import connect_primary_db
     conn = connect_primary_db(timeout=900, readonly=not apply)
     now = datetime.now().isoformat(timespec="seconds"); run_id = f"q4_fnguide_basis_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
     locked = {(r[0], r[1]) for r in conn.execute("SELECT stock_code,year FROM data_lock WHERE table_name='financial_data' AND is_locked=1").fetchall()}
-    rows = conn.execute("""SELECT id,stock_code,year,quarter,is_annual,report_type,revenue,operating_profit,net_income,total_assets,total_equity,COALESCE(updated_at,created_at,'')
+    rows = conn.execute("""SELECT id,stock_code,year,quarter,is_annual,report_type,revenue,operating_profit,gross_profit,cost_of_sales,pretax_income,tax_expense,discontinued_ops_income,interest_expense,net_income,total_assets,total_equity,COALESCE(updated_at,created_at,'')
                            FROM financial_data WHERE year BETWEEN 2016 AND 2025 AND stock_code ~ '^[0-9]{6}$'""").fetchall()
     g = defaultdict(lambda: defaultdict(list))
     for r in rows: g[(r[1], r[2], r[5])]["A" if r[4] else r[3]].append(r)
-    res = {"stock_years": 0, "flow_changed": 0, "bs_changed": 0, "unchanged": 0}; unlocked = set()
+    res = {"stock_years": 0, "flow_changed": 0, "bs_changed": 0, "unchanged": 0,
+           "planned_fills_by_field": {field: 0 for field in (*FLOW, *BS)}}; unlocked = set()
     for (code, y, rt), d in g.items():
         if rt == "OFS" and (code, y, "CFS") in g and g[(code, y, "CFS")].get("A"): continue
         if not d.get("A") or not d.get(4) or any(not d.get(q) for q in (1, 2, 3)): continue
-        pick = lambda lst: max(lst, key=lambda r: r[11])
+        pick = lambda lst: max(lst, key=lambda r: r[17])
         A, q1, q2, q3 = pick(d["A"]), pick(d[1]), pick(d[2]), pick(d[3])
         res["stock_years"] += 1
+        names = ("revenue", "operating_profit", "gross_profit", "cost_of_sales",
+                 "pretax_income", "tax_expense", "discontinued_ops_income",
+                 "interest_expense", "net_income", "total_assets", "total_equity")
+        annual_values = dict(zip(names, A[6:17]))
+        q1_values = dict(zip(names, q1[6:17]))
+        q2_values = dict(zip(names, q2[6:17]))
+        q3_values = dict(zip(names, q3[6:17]))
         for q4 in d[4]:
-            for f, i in (("revenue", 6), ("operating_profit", 7), ("net_income", 8), ("total_assets", 9), ("total_equity", 10)):
-                if f in FLOW:
-                    v = [A[i], q1[i], q2[i], q3[i]]
-                    if None in v: continue
-                    V = v[0] - v[1] - v[2] - v[3]
-                else:
-                    V = A[i]
-                    if V is None: continue
-                D = q4[i]
-                if f == "revenue" and V < 0: res["skipped_negative_revenue"] = res.get("skipped_negative_revenue", 0) + 1; continue  # annual < Q1+Q2+Q3: inputs inconsistent, needs source review
-                if D is not None and abs(D - V) <= max(1e8, abs(V) * 0.005): res["unchanged"] += 1; continue
+            q4_values = dict(zip(names, q4[6:17]))
+            fills = derive_q4_values(annual_values, q1_values, q2_values, q3_values, q4_values)
+            if fills.get("revenue", 0) < 0:
+                res["skipped_negative_revenue"] = res.get("skipped_negative_revenue", 0) + 1
+                fills.pop("revenue", None)
+            for f, V in fills.items():
+                D = q4_values[f]
+                res["planned_fills_by_field"][f] += 1
                 res["flow_changed" if f in FLOW else "bs_changed"] += 1
                 if not apply: continue
                 if (code, y) in locked and (code, y) not in unlocked:

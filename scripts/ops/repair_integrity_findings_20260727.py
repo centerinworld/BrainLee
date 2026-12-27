@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from db_compat import connect_primary_db
+from write_protection import safe_update
 import json
 import sqlite3
 from datetime import datetime, timedelta
@@ -13,8 +14,8 @@ DB = ROOT / "stock.db"
 OUT = ROOT / "research_outputs" / "integrity_repair_20260727"
 
 
-def connect() -> sqlite3.Connection:
-    conn = connect_primary_db(timeout=120)
+def connect(*, readonly: bool = True) -> sqlite3.Connection:
+    conn = connect_primary_db(timeout=120, readonly=readonly)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=120000")
     return conn
@@ -49,6 +50,19 @@ def log_repair(conn: sqlite3.Connection, run_id: str, table: str, repair: str, a
         """,
         (run_id, table, repair, affected, backup),
     )
+
+
+def guarded_updates(conn, table: str, ids: list[int], updates_by_id: dict[int, dict]) -> int:
+    """Apply each financial/CF cell through the common protection gate."""
+    changed = 0
+    for row_id in ids:
+        for field, value in updates_by_id.get(row_id, {}).items():
+            changed += int(bool(safe_update(
+                conn, table, int(row_id), {field: value},
+                writer="scripts.ops.repair_integrity_findings_20260727",
+                allow_null=True,
+            ).get("updated")))
+    return changed
 
 
 def backup(conn: sqlite3.Connection, name: str, sql: str) -> int:
@@ -231,14 +245,12 @@ def repair_quarter_revenue(conn: sqlite3.Connection, run_id: str) -> dict:
         """,
     )
     if affected:
-        conn.execute(
-            f"""
-            UPDATE financial_data
-            SET revenue=NULL,
-                data_source=COALESCE(data_source,'') || '_integrity_i4_revenue_null'
-            WHERE id IN (SELECT id FROM {table})
-            """
-        )
+        ids = [int(r[0]) for r in conn.execute(f"SELECT id FROM {table}").fetchall()]
+        source = {int(r[0]): {"revenue": None} for r in conn.execute(f"SELECT id FROM {table}").fetchall()}
+        for row_id in ids:
+            current = conn.execute("SELECT data_source FROM financial_data WHERE id=?", (row_id,)).fetchone()[0]
+            source[row_id]["data_source"] = (current or "") + "_integrity_i4_revenue_null"
+        affected = guarded_updates(conn, "financial_data", ids, source)
     log_repair(conn, run_id, "financial_data", "null_quarter_revenue_near_annual", affected, table)
     return {"affected": affected, "backup": table}
 
@@ -308,17 +320,15 @@ def repair_cashflow_extremes(conn: sqlite3.Connection, run_id: str) -> dict:
         """,
     )
     if affected:
-        conn.execute(
-            f"""
-            UPDATE cash_flow_data
-            SET capex=CASE WHEN (SELECT null_capex FROM {table} b WHERE b.id=cash_flow_data.id)=1 THEN NULL ELSE capex END,
-                capex_q=CASE WHEN (SELECT null_capex FROM {table} b WHERE b.id=cash_flow_data.id)=1 THEN NULL ELSE capex_q END,
-                operating_cf=CASE WHEN (SELECT null_operating_cf FROM {table} b WHERE b.id=cash_flow_data.id)=1 THEN NULL ELSE operating_cf END,
-                operating_cf_q=CASE WHEN (SELECT null_operating_cf FROM {table} b WHERE b.id=cash_flow_data.id)=1 THEN NULL ELSE operating_cf_q END,
-                data_source=COALESCE(data_source,'') || '_integrity_i5_i9_null'
-            WHERE id IN (SELECT id FROM {table})
-            """
-        )
+        updates = {}
+        for row in conn.execute(f"SELECT id, null_capex, null_operating_cf FROM {table}").fetchall():
+            row_id = int(row[0]); item = {}
+            if row[1] == 1: item.update(capex=None, capex_q=None)
+            if row[2] == 1: item.update(operating_cf=None, operating_cf_q=None)
+            current = conn.execute("SELECT data_source FROM cash_flow_data WHERE id=?", (row_id,)).fetchone()[0]
+            item["data_source"] = (current or "") + "_integrity_i5_i9_null"
+            updates[row_id] = item
+        affected = guarded_updates(conn, "cash_flow_data", list(updates), updates)
     log_repair(conn, run_id, "cash_flow_data", "null_capex_or_ocf_extreme_integrity_i5_i9", affected, table)
     return {"affected": affected, "backup": table}
 
@@ -358,14 +368,12 @@ def repair_equity_spikes(conn: sqlite3.Connection, run_id: str) -> dict:
         """,
     )
     if affected:
-        conn.execute(
-            f"""
-            UPDATE financial_data
-            SET total_equity=NULL,
-                data_source=COALESCE(data_source,'') || '_integrity_i10_equity_null'
-            WHERE id IN (SELECT id FROM {table})
-            """
-        )
+        ids = [int(r[0]) for r in conn.execute(f"SELECT id FROM {table}").fetchall()]
+        updates = {}
+        for row_id in ids:
+            current = conn.execute("SELECT data_source FROM financial_data WHERE id=?", (row_id,)).fetchone()[0]
+            updates[row_id] = {"total_equity": None, "data_source": (current or "") + "_integrity_i10_equity_null"}
+        affected = guarded_updates(conn, "financial_data", ids, updates)
     log_repair(conn, run_id, "financial_data", "null_unexplained_negative_equity_spike", affected, table)
     return {"affected": affected, "backup": table}
 
@@ -378,7 +386,10 @@ def main() -> int:
     apply = "--apply" in _sys.argv
     OUT.mkdir(parents=True, exist_ok=True)
     run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
-    conn = connect()
+    # The scheduler is report-only.  Keep this connection read-only unless a
+    # human explicitly requests --apply; this prevents accidental DDL/DML and
+    # makes the policy enforceable at the DB boundary.
+    conn = connect(readonly=not apply)
     try:
         before = count_issues(conn)
         repairs = {"mode": "report_only"}
@@ -394,7 +405,8 @@ def main() -> int:
                 "equity_spikes": repair_equity_spikes(conn, run_id),
             }
         after = count_issues(conn)
-        conn.commit()
+        if apply:
+            conn.commit()
     except Exception:
         conn.rollback()
         raise

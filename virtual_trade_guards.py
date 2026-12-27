@@ -209,7 +209,7 @@ def check_entry(conn, code: str, strategy: str, qty: int, price: float) -> dict:
     if EXPOSURE_LIMIT():
         try:
             n = conn.execute(
-                "SELECT COUNT(*) FROM peak_holding WHERE stock_code=? AND is_active=1 AND strategy NOT IN ('peak_mirror','momentum_mirror','value_mirror')", (code,)
+                "SELECT COUNT(*) FROM peak_holding WHERE stock_code=? AND is_active=1 AND strategy NOT IN ('peak_mirror','momentum_mirror','value_mirror','momentum_v2_mirror')", (code,)
             ).fetchone()[0]
             if n >= MAX_POS_PER_STOCK():
                 reasons.append(f"exposure_stock: {code} 이미 {n}개 전략이 보유 (상한 {MAX_POS_PER_STOCK()})")
@@ -219,7 +219,7 @@ def check_entry(conn, code: str, strategy: str, qty: int, price: float) -> dict:
                     "SELECT COALESCE(SUM(ph.buy_price*ph.quantity),0), "
                     "COALESCE(SUM(CASE WHEN su.sector_large=? THEN ph.buy_price*ph.quantity END),0) "
                     "FROM peak_holding ph LEFT JOIN stock_universe su ON su.stock_code=ph.stock_code "
-                    "WHERE ph.is_active=1 AND ph.strategy NOT IN ('peak_mirror','momentum_mirror','value_mirror')", (sector,)
+                    "WHERE ph.is_active=1 AND ph.strategy NOT IN ('peak_mirror','momentum_mirror','value_mirror','momentum_v2_mirror')", (sector,)
                 ).fetchone()
                 tot, in_sec = float(tot or 0), float(in_sec or 0)
                 new_amt = float(price) * int(qty)
@@ -240,7 +240,7 @@ def check_entry(conn, code: str, strategy: str, qty: int, price: float) -> dict:
             logger.warning(f"[가드] 시총 하한 판정 실패(fail-open): {e}")
     if REENTRY_COOLDOWN_DAYS() > 0:
         try:
-            r = conn.execute("SELECT MAX(sold_at) FROM peak_holding WHERE stock_code=? AND is_active=0 AND strategy NOT IN ('peak_mirror','momentum_mirror','value_mirror')", (code,)).fetchone()
+            r = conn.execute("SELECT MAX(sold_at) FROM peak_holding WHERE stock_code=? AND is_active=0 AND strategy NOT IN ('peak_mirror','momentum_mirror','value_mirror','momentum_v2_mirror')", (code,)).fetchone()
             if r and r[0]:
                 last = datetime.fromisoformat(str(r[0])[:19].replace("T", " "))
                 days = (datetime.now() - last).days

@@ -1,0 +1,56 @@
+{
+  "rule_version": "btfix-p1-7-v1",
+  "rule_sha256": "sha256:43a8c3be03cbba3c395ee5d7077236e9b2eda9e9eb07379470c4976aba3fd7af",
+  "declared_before_results": true,
+  "run_set_prefix": "rs_20261115_rebase",
+  "statuses": ["pass", "fail", "insufficient_data", "not_runnable"],
+  "required_benchmarks": ["KOSPI", "KOSDAQ", "equal_weight_pit"],
+  "benchmark_aliases": {"equal_weight": "equal_weight_pit"},
+  "thresholds": {
+    "min_dsr_probability": 0.95,
+    "max_pbo": 0.5,
+    "min_cagr_ci_lower": 0.0,
+    "min_sharpe_ci_lower": 0.0,
+    "min_mdd_ci_lower": -0.35,
+    "min_excess_ci_lower": 0.0,
+    "min_random_null_percentile": 95.0,
+    "min_trades": 10,
+    "min_coverage": 1.0,
+    "min_adv": 0.0,
+    "max_mdd_underperformance": 0.05
+  },
+  "decision_order": [
+    "not_runnable_hard_gate",
+    "insufficient_data_gate",
+    "performance_and_uncertainty_gates",
+    "benchmark_and_random_null_gates",
+    "liquidity_and_budget_gates"
+  ],
+  "interpretation": {
+    "pass": "All pre-registered gates pass for this strategy-period cell.",
+    "fail": "The cell is runnable and complete, but at least one evidence gate fails.",
+    "insufficient_data": "The cell is runnable but required evidence is missing or incomplete; no performance conclusion is made.",
+    "not_runnable": "The cell cannot be evaluated under the rebase-only contract; no performance conclusion is made.",
+    "active_median": "Descriptive context only; never a decision gate.",
+    "random_null_percentile_scale": "0_100",
+    "benchmark_schema": "P0-4 benchmark names; equal_weight_pit is canonical; each value must provide ci_lower or cagr_ci.lower",
+    "relative_mdd_scale": "decimal_drawdown",
+    "benchmark_mdd_domain": [-1.0, 0.0],
+    "relative_mdd_rule": "fail if strategy_mdd is more negative than any same-window benchmark MDD by over 0.05"
+  },
+  "strategy_aggregate": {
+    "confirmation_blocks": {
+      "block_1": ["20.3~21.11"],
+      "block_2": ["21.12~22.10"],
+      "block_3": ["22.11~23.10"],
+      "block_4": ["23.11~24.12"]
+    },
+    "forward_holdout_period": "25.6~26.3",
+    "retire_max_passing_blocks": 1,
+    "outcomes": {
+      "keep": "All four confirmation blocks pass and the forward holdout passes.",
+      "retire": "All four confirmation blocks are complete and at most one passes; the forward holdout is complete but does not rescue the falsified hypothesis.",
+      "reconsider": "Any confirmation block or the forward holdout lacks runnable, complete evidence, or the four-block evidence is mixed (two or three passing blocks)."
+    }
+  }
+}

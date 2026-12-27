@@ -12,6 +12,8 @@
  */
 import React from 'react';
 import { API } from '../utils';
+import { EvidenceBadge, MetricValue } from './EvidenceBadge';
+export { EvidenceBadge, MetricValue } from './EvidenceBadge';
 
 const FACTOR_LABEL = {
   mom_20d: '모멘텀 20일', mom_60d: '모멘텀 60일', mom_120d: '모멘텀 120일', mom_252d_ex_1m: '모멘텀 12-1개월',
@@ -26,7 +28,6 @@ const EVENT_LABEL = {
 };
 const KIND_LABEL = { raw: '원시', sector_neutral: '섹터중립' };
 
-const fmt = (v, d = 3) => (v == null || Number.isNaN(Number(v)) ? '-' : Number(v).toFixed(d));
 const tColor = (t) => (t == null ? 'inherit' : Math.abs(t) >= 2 ? (t > 0 ? '#047857' : '#dc2626') : 'rgba(15,23,42,0.55)');
 
 const th = { textAlign: 'right', padding: '0.35rem 0.5rem', fontWeight: 600, fontSize: '0.7rem', color: 'rgba(15,23,42,0.88)', whiteSpace: 'nowrap' };
@@ -57,6 +58,7 @@ export default function FactorValidationPanel() {
       <div style={{ fontSize: '0.75rem', color: 'rgba(15,23,42,0.88)', lineHeight: 1.6, marginBottom: '0.8rem' }}>
         {(data.notes || []).map((n, i) => <div key={i}>· {n}</div>)}
         <div>· |t| ≥ 2만 색으로 표시합니다. 학습과 검증의 부호가 다르면(부호 유지 ✗) 기간 특이 현상으로 봅니다.</div>
+        <div>· 상태 배지와 분모는 각 API 지표의 원래 표본을 따로 표시합니다. 서로 다른 분모의 KPI를 합산하지 않습니다.</div>
       </div>
 
       <div style={{ display: 'flex', gap: '0.4rem', marginBottom: '0.6rem' }}>
@@ -85,10 +87,10 @@ export default function FactorValidationPanel() {
               <tr key={`${f.factor}-${f.ic_kind}-${i}`} style={{ borderTop: '1px solid var(--glass-border)' }}>
                 <td style={{ ...td, textAlign: 'left' }}>{FACTOR_LABEL[f.factor] || f.factor}</td>
                 <td style={td}>{KIND_LABEL[f.ic_kind] || f.ic_kind}</td>
-                <td style={td}>{fmt(f.train_ic)}</td>
-                <td style={{ ...td, color: tColor(f.train_t) }}>{fmt(f.train_t, 2)}</td>
-                <td style={td}>{fmt(f.valid_ic)}</td>
-                <td style={{ ...td, color: tColor(f.valid_t) }}>{fmt(f.valid_t, 2)}</td>
+                <td style={td}><MetricValue row={f} metric="train_ic" value={f.train_ic} denominator={f.train_n ?? f.train_count} /></td>
+                <td style={{ ...td, color: tColor(f.train_t) }}><MetricValue row={f} metric="train_t" value={f.train_t} digits={2} denominator={f.train_n ?? f.train_count} /></td>
+                <td style={td}><MetricValue row={f} metric="valid_ic" value={f.valid_ic} denominator={f.valid_n ?? f.valid_count} /></td>
+                <td style={{ ...td, color: tColor(f.valid_t) }}><MetricValue row={f} metric="valid_t" value={f.valid_t} digits={2} denominator={f.valid_n ?? f.valid_count} /></td>
                 <td style={{ ...td, color: f.sign_kept ? '#047857' : '#dc2626' }}>{f.sign_kept ? '✓' : '✗'}</td>
               </tr>
             ))}
@@ -111,11 +113,11 @@ export default function FactorValidationPanel() {
             {events.map((e, i) => (
               <tr key={`${e.kind}-${e.horizon}-${i}`} style={{ borderTop: '1px solid var(--glass-border)' }}>
                 <td style={{ ...td, textAlign: 'left' }}>{EVENT_LABEL[e.kind] || e.kind}</td>
-                <td style={td}>{e.horizon}</td><td style={td}>{e.n}</td>
-                <td style={td}>{fmt(e.mean_excess_pct, 2)}</td><td style={td}>{fmt(e.median_excess_pct, 2)}</td>
-                <td style={{ ...td, color: tColor(e.t) }}>{fmt(e.t, 2)}</td>
-                <td style={td}>{e.valid_n ?? '-'}</td><td style={td}>{fmt(e.valid_excess_pct, 2)}</td>
-                <td style={{ ...td, color: tColor(e.valid_t) }}>{fmt(e.valid_t, 2)}</td>
+                <td style={td}>{e.horizon}</td><td style={td}><MetricValue row={e} metric="n" value={e.n} digits={0} denominator={e.n} /></td>
+                <td style={td}><MetricValue row={e} metric="mean_excess_pct" value={e.mean_excess_pct} digits={2} denominator={e.n} /></td><td style={td}><MetricValue row={e} metric="median_excess_pct" value={e.median_excess_pct} digits={2} denominator={e.n} /></td>
+                <td style={{ ...td, color: tColor(e.t) }}><MetricValue row={e} metric="t" value={e.t} digits={2} denominator={e.n} /></td>
+                <td style={td}><MetricValue row={e} metric="valid_n" value={e.valid_n} digits={0} denominator={e.valid_n} /></td><td style={td}><MetricValue row={e} metric="valid_excess_pct" value={e.valid_excess_pct} digits={2} denominator={e.valid_n} /></td>
+                <td style={{ ...td, color: tColor(e.valid_t) }}><MetricValue row={e} metric="valid_t" value={e.valid_t} digits={2} denominator={e.valid_n} /></td>
               </tr>
             ))}
           </tbody>
@@ -156,10 +158,10 @@ export function QuantStatsPanel() {
             {rows.map((r) => (
               <tr key={r.strategy} style={{ borderTop: '1px solid var(--glass-border)' }}>
                 <td style={{ ...td, textAlign: 'left' }}>{r.strategy}</td>
-                <td style={td}>{fmt(r.cagr_pct, 1)}</td><td style={td}>{fmt(r.sharpe, 2)}</td><td style={td}>{fmt(r.sortino, 2)}</td>
-                <td style={td}>{fmt(r.max_drawdown_pct, 1)}</td><td style={td}>{fmt(r.alpha_annual_pct, 1)}</td>
-                <td style={td}>{fmt(r.beta, 2)}</td>
-                <td style={{ ...td, color: (r.excess_cagr_pct ?? 0) >= 0 ? '#047857' : '#dc2626' }}>{fmt(r.excess_cagr_pct, 1)}</td>
+                <td style={td}><MetricValue row={r} metric="cagr_pct" value={r.cagr_pct} digits={1} denominator={r.periods ?? r.engine_periods} /></td><td style={td}><MetricValue row={r} metric="sharpe" value={r.sharpe} digits={2} denominator={r.periods ?? r.engine_periods} /></td><td style={td}><MetricValue row={r} metric="sortino" value={r.sortino} digits={2} denominator={r.periods ?? r.engine_periods} /></td>
+                <td style={td}><MetricValue row={r} metric="max_drawdown_pct" value={r.max_drawdown_pct} digits={1} denominator={r.periods ?? r.engine_periods} /></td><td style={td}><MetricValue row={r} metric="alpha_annual_pct" value={r.alpha_annual_pct} digits={1} denominator={r.periods ?? r.engine_periods} /></td>
+                <td style={td}><MetricValue row={r} metric="beta" value={r.beta} digits={2} denominator={r.periods ?? r.engine_periods} /></td>
+                <td style={{ ...td, color: (r.excess_cagr_pct ?? 0) >= 0 ? '#047857' : '#dc2626' }}><MetricValue row={r} metric="excess_cagr_pct" value={r.excess_cagr_pct} digits={1} denominator={r.periods ?? r.engine_periods} /></td>
                 <td style={{ ...td, color: r.engine_periods > 0 && !r.reconstructed_periods ? '#047857' : '#b45309' }}>
                   {r.engine_periods > 0 && !r.reconstructed_periods ? '엔진' : '근사'}
                 </td>

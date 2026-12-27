@@ -16,6 +16,9 @@ try:
 except ImportError:
     _USE_RL = False
 
+_PYKRX_SUPPLY_MISSING_WARNED = False
+
+
 class KISClient:
     """
     한국투자증권(KIS) API 클라이언트
@@ -36,6 +39,9 @@ class KISClient:
         }
         self.lock = threading.Lock()
         self.last_call_time = 0
+        # 토큰 발급 실패 후 재시도 쿨다운: KIS는 토큰 발급을 분당 1회로 제한하므로(EGW00133 등)
+        # 실패 직후 호출마다 다시 POST하면 장애가 길어지고 로그만 쌓인다(5,468회 관측).
+        self._token_retry_after = 0.0
         self._load_token_from_file()
 
     def _save_token(self, token, expiry):
@@ -62,6 +68,9 @@ class KISClient:
         if self._load_token_from_file():
             return True
 
+        if time.time() < self._token_retry_after:
+            return False   # 쿨다운 중 — 네트워크 호출 없이 실패로 응답
+
         url = f"{self.base_url}/oauth2/tokenP"
         payload = {
             "grant_type": "client_credentials",
@@ -69,7 +78,7 @@ class KISClient:
             "appsecret": self.app_secret
         }
         try:
-            res = requests.post(url, data=json.dumps(payload))
+            res = requests.post(url, data=json.dumps(payload), timeout=10)
             data = res.json()
             if "access_token" in data:
                 self.access_token = data["access_token"]
@@ -78,10 +87,12 @@ class KISClient:
                 logger.info("KIS Access Token 신규 발급 및 저장 성공")
                 return True
             else:
-                logger.error(f"KIS Token 발급 실패: {data}")
+                logger.error(f"KIS Token 발급 실패(60초간 재시도 중지): {data}")
+                self._token_retry_after = time.time() + 60
                 return False
         except Exception as e:
-            logger.error(f"KIS Token 발급 중 오류 발생: {e}")
+            logger.error(f"KIS Token 발급 중 오류 발생(60초간 재시도 중지): {e}")
+            self._token_retry_after = time.time() + 60
             return False
 
     def _issue_hashkey(self, payload: dict) -> str:
@@ -402,6 +413,13 @@ class KISClient:
             today_str = datetime.now().strftime("%Y%m%d")
             market    = "KOSPI" if index_code == "0001" else "KOSDAQ"
 
+            # pykrx 최신 버전에는 이 API가 없다(AttributeError가 매 호출 340회 경고로 쌓임) — 없으면 한 번만 알리고 None.
+            if not hasattr(_pykrx, "get_market_net_purchases_of_business_day"):
+                global _PYKRX_SUPPLY_MISSING_WARNED
+                if not _PYKRX_SUPPLY_MISSING_WARNED:
+                    _PYKRX_SUPPLY_MISSING_WARNED = True
+                    logger.warning("[pykrx수급] pykrx에 get_market_net_purchases_of_business_day가 없어 지수 수급 폴백을 건너뜀(이후 로그 생략)")
+                return None
             # get_market_net_purchases_of_business_day: 투자자별 순매수
             df = _pykrx.get_market_net_purchases_of_business_day(
                 today_str, today_str, market

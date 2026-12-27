@@ -19,6 +19,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from db_compat import connect_primary_db  # noqa: E402
+from scripts.review import da_evidence  # noqa: E402
+from write_protection import safe_update  # noqa: E402
 
 SRC = ROOT / "research_outputs" / "financial_rereview_20261002" / "xbrl_depreciation.jsonl"
 
@@ -107,7 +109,20 @@ def main():
         for i in range(0, len(ids), 1000):
             ch = ids[i:i + 1000]
             conn.execute(f"INSERT INTO {tbl}_backup_xbrl_dep_20261003 SELECT *, ? FROM {tbl} WHERE id IN ({','.join('?'*len(ch))})", [run_id] + ch)
-        conn.executemany(f"UPDATE {tbl} SET {col}=?, updated_at=? WHERE id=?", [(new, now, rid) for rid, *_, new in rows])
+        for rid, code, y, q, fs, old, new in rows:
+            if col == "depreciation_amortization":
+                cell = da_evidence.CellKey(str(code).zfill(6), int(y), int(q), str(fs), col)
+                components = [da_evidence.shadow_evidence_for_cell(cell, component,
+                              target_table=tbl, target_row_id=str(rid))
+                              for component in da_evidence.COMPONENTS]
+                checked = da_evidence.guarded_update(
+                    conn, tbl, rid, field=col, components=components,
+                    current_value=old, candidate_value=new, apply=True,
+                    writer=__name__)
+                if not checked.get("write", {}).get("updated"):
+                    raise RuntimeError(f"D&A write protected: {tbl}/{rid}")
+            else:
+                safe_update(conn, tbl, rid, {col: new}, writer=__name__)
         conn.execute(f"SELECT setval('{log}_id_seq', (SELECT COALESCE(MAX(id),1) FROM {log}))")
         conn.executemany(f"""INSERT INTO {log}(fixed_at,row_id,stock_code,year,quarter,is_annual,report_type,field_name,old_value,new_value,fix_rule,source,run_id)
                              VALUES (?,?,?,?,?,1,?,?,?,?,?,?,?)""",

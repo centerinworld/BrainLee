@@ -23,6 +23,17 @@ from virtual_cash_math import (  # noqa: F401  — 기존 `virtual_trading_ledge
     sizing_note,
 )
 
+# 종료 계좌(2026-12-27 사용자 결정): 새로 사지 않고 운용 합계에서 뺀다. 원장·보유·성과 기록은 그대로 두며,
+# 남은 보유는 공통 손절이 계속 관리한다. 다시 운용하려면 여기서 뺀다.
+CLOSED_ACCOUNTS = frozenset({
+    "combo_474", "combo_510", "combo_539", "combo_546", "combo_605",  # 자동 실행 없음(전략센터 상위5로 대체)
+    "turnover_100m",    # 자동 실행 없음, 마지막 매매 2026-06-08
+    "momentum_mirror",  # 2026-12-26 종료(peak_monitor.RETIRED_MIRRORS)
+})
+# 신규 매수만 멈춘 계좌 — 보유분 매도·평가는 계속한다(종료 계좌와 다름). 2026-12-27 사용자 결정:
+# 선정에서도 뺀 전략(golden_cross·contract_momentum)의 별도 계좌. 다시 사게 하려면 여기서 지운다.
+BUY_HALTED_ACCOUNTS = frozenset({"v_gc", "v_contract_momentum"})
+
 DDL = """
 CREATE TABLE IF NOT EXISTS virtual_cash_accounts (
  strategy TEXT PRIMARY KEY, initial_cash REAL NOT NULL, balance_krw REAL NOT NULL,
@@ -89,14 +100,14 @@ def available_cash(conn, strategy: str, initial_cash: float) -> float:
     return initialize_account(conn, strategy, initial_cash)
 
 
-def _has_matching_buy(conn, strategy: str, holding_id, stock_code: str) -> bool:
+def has_matching_buy(conn, strategy: str, holding_id, stock_code: str) -> bool:
     if holding_id is not None:
         if conn.execute("SELECT 1 FROM virtual_cash_ledger WHERE strategy=? AND event_type='buy' AND holding_id=? LIMIT 1",
                         (strategy, holding_id)).fetchone():
             return True
     if stock_code:
         net = conn.execute(
-            "SELECT COALESCE(SUM(CASE WHEN event_type='buy' THEN quantity ELSE -quantity END),0) FROM virtual_cash_ledger "
+            "SELECT COALESCE(SUM(CASE WHEN event_type='sell' THEN -quantity ELSE quantity END),0) FROM virtual_cash_ledger "
             "WHERE strategy=? AND stock_code=?", (strategy, stock_code)).fetchone()[0]
         return float(net or 0) > 0
     return False
@@ -135,7 +146,7 @@ def record_trade(
     if existing:
         return {"inserted": False, "balance_after": float(existing[0]), "realized_pnl_net": float(existing[1])}
 
-    if side == "sell" and not allow_unmatched_sell and not _has_matching_buy(conn, strategy, holding_id, stock_code):
+    if side == "sell" and not allow_unmatched_sell and not has_matching_buy(conn, strategy, holding_id, stock_code):
         return {"inserted": False, "skipped": "no_matching_buy", "balance_after": None, "realized_pnl_net": 0.0}
 
     balance = initialize_account(conn, strategy, initial_cash)
@@ -214,6 +225,41 @@ def record_trade(
         "inserted": True, "balance_after": balance_after, "fee": fee, "tax": tax,
         "slippage_cost": slippage, "realized_pnl_net": realized_net,
     }
+
+
+def cancel_sell(conn, ref_key: str, *, occurred_at: str) -> dict:
+    """잘못 기록된 매도를 `sell_cancel` 행으로 되돌린다. 원래 매도 행은 지우지 않는다(보정 전용, 두 번 실행해도 한 번만 반영)."""
+    ensure_schema(conn)  # 별도 연결로 돌므로 원장에 쓰기 전에 끝내야 한다(쓴 뒤면 자기 트랜잭션을 기다린다)
+    keys = ("strategy", "event_type", "stock_code", "stock_name", "holding_id", "quantity", "price", "gross_amount",
+            "fee", "tax", "slippage_cost", "cash_delta", "realized_pnl_gross", "realized_pnl_net")
+    row = conn.execute(f"SELECT {','.join(keys)} FROM virtual_cash_ledger WHERE ref_key=?", (ref_key,)).fetchone()
+    sell = dict(zip(keys, tuple(row))) if row else {}
+    if sell.get("event_type") != "sell":
+        raise ValueError(f"취소할 매도 원장 행이 아님: {ref_key}")
+    cancel_ref = f"cancel:{ref_key}"
+    if conn.execute("SELECT 1 FROM virtual_cash_ledger WHERE ref_key=?", (cancel_ref,)).fetchone():
+        return {"inserted": False}
+    now = datetime.now().isoformat(timespec="seconds")
+    reversed_ = {k: -float(sell[k] or 0) for k in keys[8:]}
+    conn.execute(
+        """UPDATE virtual_cash_accounts SET balance_krw=balance_krw+?,total_fees=total_fees+?,
+             total_taxes=total_taxes+?,total_slippage=total_slippage+?,
+             realized_pnl_gross=realized_pnl_gross+?,realized_pnl_net=realized_pnl_net+?,updated_at=?
+           WHERE strategy=?""",
+        (reversed_["cash_delta"], reversed_["fee"], reversed_["tax"], reversed_["slippage_cost"],
+         reversed_["realized_pnl_gross"], reversed_["realized_pnl_net"], now, sell["strategy"]),
+    )
+    balance_after = float(conn.execute(
+        "SELECT balance_krw FROM virtual_cash_accounts WHERE strategy=?", (sell["strategy"],)).fetchone()[0])
+    if balance_after < OVERDRAFT_TOLERANCE_KRW:
+        raise ValueError(f"취소하면 현금이 음수가 됨: {sell['strategy']} {balance_after:,.0f}원")
+    values = {**sell, **reversed_, "event_type": "sell_cancel", "balance_after": balance_after,
+              "ref_key": cancel_ref, "occurred_at": occurred_at, "created_at": now}
+    conn.execute(f"INSERT INTO virtual_cash_ledger({','.join(values)}) VALUES({','.join('?' * len(values))})",
+                 tuple(values.values()))
+    if sell["holding_id"] is not None:
+        conn.execute("UPDATE virtual_position_costs SET closed_at=NULL WHERE holding_id=?", (sell["holding_id"],))
+    return {"inserted": True, "balance_after": balance_after}
 
 
 def account_summary(conn, strategy: str) -> dict | None:

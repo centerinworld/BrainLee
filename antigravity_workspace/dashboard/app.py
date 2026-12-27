@@ -20,6 +20,9 @@ current_dir = os.path.dirname(os.path.abspath(__file__))
 workspace_root = os.path.dirname(current_dir)
 if workspace_root not in sys.path:
     sys.path.insert(0, workspace_root)
+runtime_root = os.path.dirname(workspace_root)
+if runtime_root not in sys.path:
+    sys.path.insert(0, runtime_root)
 
 try:
     from config.env_loader import LOADED_ENV_FILES
@@ -31,6 +34,7 @@ from agents.l1_pm_owner import L1PMOwner
 from agents.l2_workers.quant_trader import QuantTraderWorker
 from agents.l2_workers.defense_researcher import DefenseResearcherWorker
 from process_watchdog import get_system_status, clean_redundant_ports, get_local_ai_apps_status, get_recent_code_modifications
+from db_compat import connect_primary_db
 
 # Streamlit Page Config
 st.set_page_config(
@@ -336,14 +340,11 @@ tab1, tab2, tab3, tab4 = st.tabs([
 with tab1:
 
     # --- 📅 Gems 오늘(Today) 학습·분석 상세 피드 (최신 리포트 우선) ---
-    import sqlite3
     from datetime import date
     try:
-        conn_gems = sqlite3.connect("/Volumes/Realtek_NVME/stock_dashboard/stock.db")
-        conn_gems.row_factory = sqlite3.Row
-        cur_gems = conn_gems.cursor()
-        cur_gems.execute("SELECT * FROM gems_daily_learned_logs ORDER BY id DESC LIMIT 10")
-        learned_rows = [dict(r) for r in cur_gems.fetchall()]
+        conn_gems = connect_primary_db()
+        cur_gems = conn_gems.execute("SELECT * FROM gems_daily_learned_logs WHERE status='analyzed' ORDER BY id DESC LIMIT 10")  # v2 빈 기록(placeholder)·검증 안 된 예시 제외
+        learned_rows = [dict(zip(r.keys(), r)) for r in cur_gems.fetchall()]
         conn_gems.close()
     except Exception:
         learned_rows = []

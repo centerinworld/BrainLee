@@ -5,7 +5,7 @@
 /* light-theme-codemod-pass5-2026-09-27 */
 /* light-theme-codemod-pass6-2026-09-27 */
 /* light-theme-codemod-pass7-2026-09-27 */
-import { useState, useEffect, useCallback, Fragment } from 'react';
+import { useState, useEffect, useCallback, useRef, Fragment } from 'react';
 import { API } from '../utils';
 
 const PHASE_COLOR = {
@@ -37,12 +37,22 @@ const MARKETS = [
   { key: 'nasdaq', label: '🇺🇸 나스닥' },
 ];
 
+async function fetchJson(path) {
+  const response = await fetch(API(path));
+  const data = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(data?.detail || `HTTP ${response.status}`);
+  return data;
+}
+
 export default function SectorRotationView() {
   const [market, setMarket] = useState('kr'); // kr | sp500 | nasdaq
   const [leadership, setLeadership] = useState(null);
   const [scores, setScores] = useState(null);
   const [rotMap, setRotMap] = useState(null);
   const [history, setHistory] = useState(null);
+  const [historyError, setHistoryError] = useState(null);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [loadError, setLoadError] = useState(null);
   const [selSector, setSelSector] = useState(null);
   const [picks, setPicks] = useState({}); // sectorKey → picks array
   const [expandedSector, setExpandedSector] = useState(null);
@@ -50,29 +60,37 @@ export default function SectorRotationView() {
   const [tab, setTab] = useState('leadership'); // leadership | scores | rotation | history
   const [flowValidation, setFlowValidation] = useState(null); // ka10051 신호 검증 현황(2026-09-06)
   const [usLeadlag, setUsLeadlag] = useState(null); // 2026-09-27: 미국 선행 → 국내 후행 신호(국내 모드 전용)
+  const loadRequestRef = useRef(0);
+  const historyRequestRef = useRef(0);
   const isUS = market !== 'kr';
 
   const load = useCallback(async (mkt) => {
+    const requestId = ++loadRequestRef.current;
     setLoading(true);
+    setLoadError(null);
     try {
       if (mkt === 'kr') {
         const [l, s, r, ll] = await Promise.all([
-          fetch(API('/api/sector-rotation/leadership?months=36&top_n=3')).then(x => x.json()),
-          fetch(API('/api/sector-rotation/scores')).then(x => x.json()),
-          fetch(API('/api/sector-rotation/rotation-map')).then(x => x.json()),
-          fetch(API('/api/sector-rotation/us-leadlag?universe=sp500')).then(x => x.json()).catch(() => null),
+          fetchJson('/api/sector-rotation/leadership?months=36&top_n=3'),
+          fetchJson('/api/sector-rotation/scores'),
+          fetchJson('/api/sector-rotation/rotation-map'),
+          fetchJson('/api/sector-rotation/us-leadlag?universe=sp500').catch(() => null),
         ]);
+        if (requestId !== loadRequestRef.current) return;
         setLeadership(l); setScores(s); setRotMap(r); setUsLeadlag(ll);
       } else {
-        const l = await fetch(API(`/api/us-sector-rotation/leadership?universe=${mkt}`)).then(x => x.json());
+        const l = await fetchJson(`/api/us-sector-rotation/leadership?universe=${mkt}`);
+        if (l?.error) throw new Error(l.error);
+        if (requestId !== loadRequestRef.current) return;
         setLeadership(l);
         setScores({ meta: l.meta, sectors: [...l.sectors].sort((a, b) => b.score - a.score) });
         setRotMap({ meta: l.meta, sectors: l.sectors.map(s => ({ sector: s.sector, label: s.label, color: s.color, rs4w: s.rs4w, rs12w: s.rs12w, phase: s.phase })) });
       }
     } catch (e) {
       console.error(e);
+      if (requestId === loadRequestRef.current) setLoadError(e?.message || '데이터를 불러오지 못했습니다.');
     } finally {
-      setLoading(false);
+      if (requestId === loadRequestRef.current) setLoading(false);
     }
   }, []);
 
@@ -90,12 +108,22 @@ export default function SectorRotationView() {
 
   const loadHistory = useCallback(async (sectorKey) => {
     if (isUS) return; // 미국은 월별 히스토리 미제공(가격 데이터만으로 빠르게 응답하기 위한 범위 축소)
+    if (!sectorKey) return;
+    const requestId = ++historyRequestRef.current;
+    setHistoryError(null);
+    setHistory(null);
+    setHistoryLoading(true);
+    setSelSector(sectorKey);
+    setTab('history');
     try {
-      const r = await fetch(API(`/api/sector-rotation/history/${encodeURIComponent(sectorKey)}?months=36`)).then(x => x.json());
-      setHistory(r);
-      setSelSector(sectorKey);
-      setTab('history');
-    } catch (e) { console.error(e); }
+      const r = await fetchJson(`/api/sector-rotation/history/${encodeURIComponent(sectorKey)}?months=36`);
+      if (r?.error) throw new Error(r.error);
+      if (requestId === historyRequestRef.current) setHistory(r);
+    } catch (e) {
+      console.error(e);
+      if (requestId === historyRequestRef.current) setHistoryError(e?.message || 'RS 히스토리를 불러오지 못했습니다.');
+    }
+    finally { if (requestId === historyRequestRef.current) setHistoryLoading(false); }
   }, [isUS]);
 
   const loadTopPicks = useCallback(async (sectorKey) => {
@@ -107,7 +135,7 @@ export default function SectorRotationView() {
       const url = market === 'kr'
         ? `/api/sector-rotation/top-picks/${encodeURIComponent(sectorKey)}`
         : `/api/us-sector-rotation/top-picks/${encodeURIComponent(sectorKey)}?universe=${market}`;
-      const r = await fetch(API(url)).then(x => x.json());
+      const r = await fetchJson(url);
       setPicks(p => ({ ...p, [sectorKey]: r.picks || [] }));
       setExpandedSector(sectorKey);
     } catch (e) { console.error(e); }
@@ -119,6 +147,15 @@ export default function SectorRotationView() {
     load(market);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [market]);
+
+  // The history tab is also directly navigable, so it must bootstrap a valid
+  // Korean sector instead of waiting for a row-level "RS" button click.
+  useEffect(() => {
+    if (!isUS && tab === 'history' && !history && !historyError && !historyLoading) {
+      const firstSector = (leadership?.sectors || scores?.sectors || [])[0]?.sector || '2차전지';
+      loadHistory(firstSector);
+    }
+  }, [isUS, tab, history, historyError, historyLoading, leadership, scores, loadHistory]);
 
   // ka10051(업종별투자자순매수) 신호가 실제로 쓸모 있는지 매일 쌓이는 스냅샷으로
   // 누적 검증 중 — 2026-09-06: "몇 주 뒤 로그 확인" 방식은 사람이 잊어버리니
@@ -155,9 +192,9 @@ export default function SectorRotationView() {
               ? '외국인/기관 3개월 순매수 + 영업이익YoY 기반 선행 신호 · 실증: 화장품 BUY신호 2024-01 → 급등 2024-05 (4개월 선행)'
               : '가격·거래량 기반 RS 로테이션(수급·실적 데이터 없음)'}
           </p>
-          {meta && (
+          {(meta || (isUS && loading)) && (
             <p style={{ color: '#334155', fontSize: '0.75rem', margin: '0.35rem 0 0' }}>
-              {meta.market_status_label || '캐시 기준'} · 기준일 {meta.as_of || leadership?.as_of || '-'} · 마지막 계산 {meta.computed_at || '-'}
+              {loading && isUS ? '미국 리더종목 계산 중…' : (meta.market_status_label || '캐시 기준')} · 기준일 {meta?.as_of || leadership?.as_of || (loading && isUS ? '조회 중…' : '-')} · 마지막 계산 {meta?.computed_at || '-'}
             </p>
           )}
         </div>
@@ -177,6 +214,11 @@ export default function SectorRotationView() {
         </div>
       </div>
 
+      {loadError && <div style={{ ...card({ border: '1px solid #dc2626', color: '#dc2626' }), marginBottom: '1rem' }}>⚠ {loadError}</div>}
+      {!loading && leadership && (!leadership.sectors || leadership.sectors.length === 0) && (
+        <div style={{ ...card({ color: '#334155' }), marginBottom: '1rem' }}>표시할 섹터 데이터가 없습니다.</div>
+      )}
+
       {/* ⚠ 리더종목 판정 기준 차이 — 국내/미국 반대 방향. 탭·토글과 무관하게 항상 노출(가장 자주 오해하기 쉬운 지점). */}
       <div style={{ display: 'flex', gap: '0.6rem', marginBottom: '1rem', flexWrap: 'wrap' }}>
         <div style={{ flex: '1 1 260px', border: `2px solid ${!isUS ? '#dc2626' : 'rgba(51,65,85,0.25)'}`, background: !isUS ? 'rgba(220,38,38,0.06)' : 'rgba(248,250,252,0.4)', borderRadius: '0.6rem', padding: '0.55rem 0.8rem', opacity: !isUS ? 1 : 0.55 }}>
@@ -192,7 +234,13 @@ export default function SectorRotationView() {
       {/* 탭 — 미국은 월별 히스토리 미제공(가격만으로 즉시 응답하기 위해 범위 축소) */}
       <div style={{ display: 'flex', gap: '0.5rem', marginBottom: '1rem' }}>
         {[['leadership','🚦 주도섹터·진입'], ['scores','📊 섹터 스코어'], ['rotation','🗺 4분면 맵'], ...(isUS ? [] : [['history','📈 RS 히스토리']])].map(([k, lbl]) => (
-          <button key={k} onClick={() => setTab(k)}
+              <button key={k} onClick={() => {
+                setTab(k);
+                if (k === 'history' && !isUS) {
+                  const firstSector = (leadership?.sectors || scores?.sectors || [])[0]?.sector || '2차전지';
+                  loadHistory(selSector || firstSector);
+                }
+              }}
             style={{ background: tab === k ? 'rgba(79,70,229,0.3)' : 'rgba(248,250,252,0.6)', border: `1px solid ${tab === k ? '#4f46e5' : 'rgba(51,65,85,0.5)'}`, borderRadius: '0.5rem', padding: '0.4rem 0.9rem', color: tab === k ? '#4f46e5' : '#1e293b', cursor: 'pointer', fontSize: '0.82rem' }}>
             {lbl}
           </button>
@@ -223,7 +271,7 @@ export default function SectorRotationView() {
         <div style={{ background: 'rgba(37,99,235,0.06)', border: '1px solid rgba(37,99,235,0.3)', borderRadius: '0.6rem', padding: '0.7rem 0.9rem', marginBottom: '1rem', fontSize: '0.78rem' }}>
           <div style={{ color: '#1e40af', fontWeight: 800, marginBottom: '0.4rem' }}>🇺🇸→🇰🇷 미국 선행 신호 (국내 시장은 미국을 하루~한 주 늦게 따라가는 경향 — 과거 방향일치율로 판정)</div>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
-            {usLeadlag.sectors.filter(s => s.mapped).map(s => {
+          {(Array.isArray(usLeadlag?.sectors) ? usLeadlag.sectors : []).filter(s => s.mapped).map(s => {
               const bull = s.implied_direction === '상승 시사';
               const bear = s.implied_direction === '하락 시사';
               const tc = TIER_COLOR[s.tier];
@@ -244,7 +292,7 @@ export default function SectorRotationView() {
       )}
 
       {/* 탭 0: 주도섹터·진입 타이밍 */}
-      {tab === 'leadership' && leadership && (
+      {tab === 'leadership' && leadership && Array.isArray(leadership.sectors) && (
         <div>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4,1fr)', gap: '0.75rem', marginBottom: '1rem' }}>
             {[
@@ -397,7 +445,7 @@ export default function SectorRotationView() {
       )}
 
       {/* 탭 1: 섹터 스코어 */}
-      {tab === 'scores' && scores && (
+      {tab === 'scores' && scores && Array.isArray(scores.sectors) && (
         <div>
           {/* 상단 요약 카드 */}
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3,1fr)', gap: '0.75rem', marginBottom: '1.2rem' }}>
@@ -683,7 +731,7 @@ export default function SectorRotationView() {
       )}
 
       {/* 탭 2: 4분면 로테이션 맵 */}
-      {tab === 'rotation' && rotMap && (
+      {tab === 'rotation' && rotMap && Array.isArray(rotMap.sectors) && (
         <div style={card({ minHeight: 480 })}>
           <div style={{ marginBottom: '0.75rem', fontSize: '0.82rem', color: '#334155' }}>
             <b style={{ color: '#1e293b' }}>RS 4분면 맵</b> — X축: RS 12주(장기), Y축: RS 4주(단기) / {isUS ? (market === 'sp500' ? 'SPY' : 'QQQ') : 'KOSPI'} 초과수익 기준
@@ -721,11 +769,19 @@ export default function SectorRotationView() {
       )}
 
       {/* 탭 3: RS 히스토리 */}
-      {tab === 'history' && history && (
+      {tab === 'history' && (
         <div style={card()}>
-          <div style={{ fontWeight: 700, color: '#1e293b', marginBottom: '0.75rem' }}>
-            {history.label} — 월별 RS 추이 (36개월)
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap', marginBottom: '0.75rem' }}>
+            <div style={{ fontWeight: 700, color: '#1e293b' }}>📈 RS 히스토리</div>
+            <select value={selSector || ''} onChange={e => loadHistory(e.target.value)} style={{ padding: '0.3rem 0.5rem', borderRadius: '0.35rem', border: '1px solid rgba(51,65,85,0.5)' }}>
+              {(leadership?.sectors || scores?.sectors || []).map(s => <option key={s.sector} value={s.sector}>{s.label}</option>)}
+            </select>
           </div>
+          {historyError && <div style={{ color: '#dc2626', padding: '1rem 0' }}>⚠ {historyError}</div>}
+          {!history && !historyError && <div style={{ color: '#334155', padding: '1rem 0' }}>RS 히스토리를 불러오는 중…</div>}
+          {history && Array.isArray(history.history) && history.history.length === 0 && <div style={{ color: '#334155', padding: '1rem 0' }}>선택한 섹터의 히스토리 데이터가 없습니다.</div>}
+          {history && Array.isArray(history.history) && history.history.length > 0 && <>
+          <div style={{ fontWeight: 700, color: '#1e293b', marginBottom: '0.75rem' }}>{history.label} — 월별 RS 추이 (36개월)</div>
           <div style={{ overflowX: 'auto' }}>
             <div style={{ display: 'flex', gap: '3px', alignItems: 'flex-end', minWidth: 700, height: 180, padding: '0.5rem 0' }}>
               {history.history.map((m, i) => {
@@ -776,6 +832,7 @@ export default function SectorRotationView() {
           <button onClick={() => setTab('scores')} style={{ marginTop: '0.75rem', background: 'none', border: '1px solid rgba(51,65,85,0.5)', borderRadius: '0.4rem', padding: '0.3rem 0.7rem', color: '#1e293b', cursor: 'pointer', fontSize: '0.78rem' }}>
             ← 스코어 목록으로
           </button>
+          </>}
         </div>
       )}
     </div>

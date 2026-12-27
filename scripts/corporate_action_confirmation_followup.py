@@ -37,6 +37,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import psycopg
 import config
+from db_compat import connect_primary_db
+from price_factor_check import krx_check
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [ca_followup] %(message)s")
 log = logging.getLogger(__name__)
@@ -44,7 +46,12 @@ log = logging.getLogger(__name__)
 PG_URL = config.DATABASE_URL.replace("postgresql+psycopg://", "postgresql://", 1)
 
 
-def confirm_rights_issue_terp(conn) -> dict:
+def krx_confirms(krx_conn, code: str, event_date: str, factor: float) -> bool:
+    """그날 KRX 기준가 배율이 계수와 맞는가. 확인할 수 없으면(미래·원자료 결측) 확정하지 않는다(2026-12-27)."""
+    return krx_check(krx_conn, [(code, event_date, factor)])[0] is True
+
+
+def confirm_rights_issue_terp(conn, krx_conn) -> dict:
     cur = conn.cursor()
 
     cur.execute("SELECT COUNT(*) FROM corporate_action_events WHERE adjustment_status='review_required'")
@@ -55,7 +62,7 @@ def confirm_rights_issue_terp(conn) -> dict:
                d.conversion_price, d.disclosed_at,
                ABS(EXTRACT(EPOCH FROM (d.disclosed_at::timestamp - c.event_date::timestamp))) as diff_secs
         FROM corporate_action_events c
-        JOIN dilution_events d ON d.stock_code=c.stock_code
+        JOIN dilution_events_current d ON d.stock_code=c.stock_code
           AND ABS(EXTRACT(EPOCH FROM (d.disclosed_at::timestamp - c.event_date::timestamp))) < 86400*60
         WHERE c.adjustment_status='review_required' AND c.event_type IN ('rights_issue','rights_or_other_issue')
           AND d.conversion_price IS NOT NULL AND d.conversion_price > 0
@@ -68,7 +75,7 @@ def confirm_rights_issue_terp(conn) -> dict:
         if id_ not in best or diff < best[id_][-1]:
             best[id_] = (code, edate, old_sh, new_sh, conv_price, disc_at, diff)
 
-    fixed = skipped_bad_shares = skipped_no_price = 0
+    fixed = skipped_bad_shares = skipped_no_price = skipped_krx_unconfirmed = 0
     for id_, (code, edate, old_sh, new_sh, conv_price, disc_at, diff) in best.items():
         if old_sh is None or new_sh is None or old_sh < 100000 or new_sh <= old_sh:
             skipped_bad_shares += 1
@@ -95,6 +102,9 @@ def confirm_rights_issue_terp(conn) -> dict:
         if not (0.1 <= factor <= 1.0):
             skipped_bad_shares += 1
             continue
+        if not krx_confirms(krx_conn, code, edate, factor):  # 제3자배정 등 권리락이 없는 증자
+            skipped_krx_unconfirmed += 1
+            continue
         cur.execute("""
             UPDATE corporate_action_events SET
               backward_price_factor=%s, adjustment_status='factor_confirmed',
@@ -113,6 +123,7 @@ def confirm_rights_issue_terp(conn) -> dict:
         "newly_confirmed": fixed,
         "skipped_bad_shares": skipped_bad_shares,
         "skipped_no_price": skipped_no_price,
+        "skipped_krx_unconfirmed": skipped_krx_unconfirmed,
         "review_required_before": before_total,
         "review_required_after": after_total,
     }
@@ -120,12 +131,14 @@ def confirm_rights_issue_terp(conn) -> dict:
 
 def main():
     conn = psycopg.connect(PG_URL)
+    krx_conn = connect_primary_db(readonly=True)
     today = date.today().strftime("%Y%m%d")
     report = {"date": datetime.now().isoformat(timespec="seconds")}
     try:
-        report["rights_issue_terp"] = confirm_rights_issue_terp(conn)
+        report["rights_issue_terp"] = confirm_rights_issue_terp(conn, krx_conn)
         log.info("결과: %s", json.dumps(report, ensure_ascii=False))
     finally:
+        krx_conn.close()
         conn.close()
 
     out_dir = Path("/Volumes/Realtek_NVME/stock_dashboard/runtime/research_outputs/corporate_action_followup")

@@ -17,6 +17,7 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import text
+from weekend_write_guard import keep_price_row
 
 logger = logging.getLogger(__name__)
 
@@ -30,12 +31,20 @@ def replace_macro_window(db, symbol: str, prices: list, *, source: str = "yfinan
     if symbol not in REPAIRABLE or not prices:
         return {"ok": False, "reason": "not_repairable"}
     rows = {}
+    weekend_skipped = 0
     for p in prices:
         d = p.date.strftime("%Y-%m-%d") if hasattr(p.date, "strftime") else str(p.date)[:10]
+        if not keep_price_row(symbol, d):
+            weekend_skipped += 1
+            continue
         if p.close and p.close > 0:
             rows[d] = p
     if not rows:
-        return {"ok": False, "reason": "no_valid_rows"}
+        return {
+            "ok": False,
+            "reason": "calendar_weekend" if weekend_skipped else "no_valid_rows",
+            "weekend_skipped": weekend_skipped,
+        }
     lo = min(rows)
     existing = {r[0]: r for r in db.execute(
         text("SELECT date, open, high, low, close, volume FROM price_history WHERE stock_code=:s AND date>=:lo"),
@@ -76,8 +85,8 @@ def replace_macro_window(db, symbol: str, prices: list, *, source: str = "yfinan
                            {"s": symbol, "d": d, "o": p.open, "h": p.high, "l": p.low, "c": p.close, "v": p.volume})
                 inserted += 1
         db.execute(text(
-            "INSERT INTO data_fix_log(id,fixed_at,table_name,scope,row_count,fix_rule,old_value_summary,new_value_summary,source,run_id) "
-            "SELECT COALESCE(MAX(id),0)+1,:at,'price_history',:scope,:n,:rule,:old,:new,:src,:rid FROM data_fix_log"),
+            "INSERT INTO data_fix_log(fixed_at,table_name,scope,row_count,fix_rule,old_value_summary,new_value_summary,source,run_id) "
+            "VALUES(:at,'price_history',:scope,:n,:rule,:old,:new,:src,:rid)"),
             {"at": stamp, "scope": f"{symbol} {lo}~{max(rows)}", "n": replaced + inserted, "rule": "macro_window_replace",
              "old": f"replaced {replaced} rows (max overlap dev {worst:.2f}%)", "new": f"inserted {inserted} new rows; latest {max(rows)} close={rows[max(rows)].close}",
              "src": source, "rid": run_id})

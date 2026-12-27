@@ -16,9 +16,13 @@ import sqlite3 as _sl
 import subprocess
 import threading
 import logging
+import re
+from collections.abc import Mapping
 from datetime import date, timedelta
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
+import security_gate as _sg
+from endpoint_swr_cache import endpoint_swr_cache, swr_endpoint
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -26,6 +30,20 @@ router = APIRouter()
 DB_PATH    = "/Volumes/Realtek_NVME/stock_dashboard/runtime/stock.db"
 COLLECTOR  = "/Volumes/Realtek_NVME/stock_dashboard/runtime/telegram_collector.py"
 PYTHON     = "/Volumes/Realtek_NVME/stock_dashboard/runtime/venv/bin/python3"
+_READ_CACHE_VERSION = 0
+
+
+def _invalidate_read_cache() -> None:
+    global _READ_CACHE_VERSION
+    _READ_CACHE_VERSION += 1
+
+
+def _read_db():
+    """Read connection without per-request schema/index DDL."""
+    # Preserve the module's long-standing test seam when callers replace _db.
+    if _db is not _DEFAULT_DB:
+        return _db()
+    return connect_primary_db(timeout=30)
 
 
 def _db():
@@ -34,8 +52,114 @@ def _db():
     return conn
 
 
+_DEFAULT_DB = _db
+
+
 def _b(v) -> int:
     return 1 if v in (True, 1, "1", "true", "True") else 0
+
+
+_EMAIL = re.compile(r"(?i)(?<![\w.+-])([\w.+-]+)@([\w-]+(?:\.[\w-]+)+)(?![\w.-])")
+_PHONE = re.compile(r"(?<!\w)(?:\+?\d[\d\s().-]{7,}\d)(?!\w)")
+_URL_SECRET = re.compile(
+    r"(?i)([?&](?:access[_-]?token|api[_-]?key|auth|code|key|password|secret|session|sig(?:nature)?|token)="
+    r")[^&#\s]+"
+)
+_SECRET_ASSIGNMENT = re.compile(
+    r"(?i)(\b(?:authorization|bearer|password|passwd|api[_-]?key|access[_-]?token|session(?:[_-]?id)?|token|secret|key)\s*[=:]\s*)[^\s,;]+"
+)
+_LONG_TOKEN = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9_-]{32,}(?![A-Za-z0-9])")
+_KNOWN_TOKEN = re.compile(r"(?i)\b(?:sk|rk|ghp|github_pat|xox[baprs]-|AIza|eyJ)[A-Za-z0-9._~:/+-]{16,}")
+_LOCAL_PATH = re.compile(r"/(?:Volumes|Users|private|home)/[^\s]+")
+_SENSITIVE_KEY = re.compile(r"(?:secret|token|key|session|password|phone|email|client_secret|api[_-]?key)", re.I)
+_QUOTED_JSON_SECRET = re.compile(r'("(?P<key>[^"]+)"\s*:\s*")(?P<value>[^"]*)(")')
+
+
+def _mask_email(match: re.Match) -> str:
+    local, domain = match.group(1), match.group(2)
+    labels = domain.split(".")
+    return f"{local[:1]}***@{labels[0][:1]}***.{labels[-1]}"
+
+
+def _redact_phone(match: re.Match) -> str:
+    digits = re.sub(r"\D", "", match.group(0))
+    return "[phone redacted]" if 8 <= len(digits) <= 15 else match.group(0)
+
+
+def _redact_quoted_json_fields(text: str) -> str:
+    def replace(match: re.Match) -> str:
+        if not _SENSITIVE_KEY.search(match.group("key")):
+            return match.group(0)
+        return f'{match.group(1)}[redacted]{match.group(4)}'
+    return _QUOTED_JSON_SECRET.sub(replace, text)
+
+
+def redact_public_value(value):
+    if isinstance(value, Mapping):
+        return {key: redact_public_value(item) for key, item in value.items()
+                if not _SENSITIVE_KEY.search(str(key))}
+    if isinstance(value, list):
+        return [redact_public_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(redact_public_value(item) for item in value)
+    return redact_public_text(value)
+
+
+def redact_public_text(value):
+    """Redact secrets from public message text without hiding ordinary prose."""
+    if isinstance(value, (Mapping, list, tuple)):
+        return redact_public_value(value)
+    if value is None:
+        return None
+    text = str(value)
+    text = _redact_quoted_json_fields(text)
+    text = _URL_SECRET.sub(r"\1[redacted]", text)
+    text = _EMAIL.sub(_mask_email, text)
+    text = _PHONE.sub(_redact_phone, text)
+    text = _SECRET_ASSIGNMENT.sub(r"\1[redacted]", text)
+    text = _KNOWN_TOKEN.sub("[token redacted]", text)
+    text = _LONG_TOKEN.sub("[token redacted]", text)
+    return _LOCAL_PATH.sub("[path redacted]", text)
+
+
+# Compatibility name for older tests/callers. All public GET paths use the
+# stronger redactor above.
+_safe_text = redact_public_text
+
+
+def _is_public_channel(channel_id: str | None, entity_hint: str | None) -> bool:
+    return bool(re.fullmatch(r"@[A-Za-z0-9_]{3,}", str(channel_id or ""))
+                or re.fullmatch(r"@[A-Za-z0-9_]{3,}", str(entity_hint or "")))
+
+
+def _public_channel_name(channel_id: str | None, channel_name: str | None, entity_hint: str | None) -> str | None:
+    if not _is_public_channel(channel_id, entity_hint):
+        return None
+    label = str(channel_name or "").strip() or str(entity_hint or channel_id or "").strip()
+    return redact_public_text(label)
+
+
+def _resolve_channel_id(conn, value: str) -> str | None:
+    """Resolve a public display name for writes without exposing private IDs."""
+    value = str(value or "").strip()
+    if not value:
+        return None
+    exact = conn.execute("SELECT channel_id FROM telegram_channels WHERE channel_id=?", (value,)).fetchone()
+    if exact:
+        return exact[0]
+    public = conn.execute(
+        """SELECT channel_id FROM telegram_channels
+           WHERE (channel_id LIKE '@%' OR entity_hint LIKE '@%')
+             AND (channel_name=? OR channel_id=?)
+           LIMIT 1""",
+        (value, value),
+    ).fetchone()
+    return public[0] if public else None
+
+
+async def _require_owner(request: Request) -> None:
+    if not await _sg._owner_ok(request):
+        raise HTTPException(status_code=401, detail="admin authentication required for changes")
 
 
 # ── 채널 관리 ────────────────────────────────────────────────────
@@ -43,36 +167,42 @@ def _b(v) -> int:
 @router.get("/channels")
 def get_channels():
     """등록 채널 + 수집 옵션 + 수집 누적 건수(PDF/본문/사진)."""
-    conn = _db()
-    try:
-        rows = conn.execute(
-            "SELECT id,channel_id,channel_name,is_active,last_sync,collect_pdf,collect_text,collect_photo "
-            "FROM telegram_channels ORDER BY id"
-        ).fetchall()
-        pdf = dict(conn.execute("SELECT channel_id, COUNT(*) FROM report_files GROUP BY channel_id").fetchall())
-        post = {r[0]: (r[1], r[2], r[3]) for r in conn.execute(
-            "SELECT channel_id, COUNT(*), SUM(CASE WHEN photo_path <> '' THEN 1 ELSE 0 END), MAX(msg_date) "
-            "FROM telegram_channel_posts GROUP BY channel_id").fetchall()}
-    finally:
-        conn.close()
-    out = []
-    for r in rows:
-        p = post.get(r[1], (0, 0, None))
-        out.append({
-            "id": r[0], "channel_id": r[1], "channel_name": r[2],
-            "is_active": bool(r[3]), "last_sync": r[4],
-            "collect_pdf": bool(1 if r[5] is None else r[5]),
-            "collect_text": bool(1 if r[6] is None else r[6]),
-            "collect_photo": bool(r[7] or 0),
-            "pdf_count": pdf.get(r[1], 0), "post_count": p[0], "photo_count": int(p[1] or 0),
-            "last_post_date": p[2],
-        })
-    return out
+    def compute():
+        conn = _read_db()
+        try:
+            rows = conn.execute(
+                "SELECT channel_id,channel_name,entity_hint,is_active,last_sync,collect_pdf,collect_text,collect_photo "
+                "FROM telegram_channels ORDER BY id"
+            ).fetchall()
+            pdf = dict(conn.execute("SELECT channel_id, COUNT(*) FROM report_files GROUP BY channel_id").fetchall())
+            post = {r[0]: (r[1], r[2], r[3]) for r in conn.execute(
+                "SELECT channel_id, COUNT(*), SUM(CASE WHEN photo_path <> '' THEN 1 ELSE 0 END), MAX(msg_date) "
+                "FROM telegram_channel_posts GROUP BY channel_id").fetchall()}
+        finally:
+            conn.close()
+        out = []
+        for r in rows:
+            public_name = _public_channel_name(r[0], r[1], r[2])
+            if public_name is None:
+                continue
+            p = post.get(r[0], (0, 0, None))
+            out.append({
+                "channel_name": public_name, "is_public": True,
+                "is_active": bool(r[3]), "last_sync": r[4],
+                "collect_pdf": bool(1 if r[5] is None else r[5]),
+                "collect_text": bool(1 if r[6] is None else r[6]),
+                "collect_photo": bool(r[7] or 0),
+                "pdf_count": pdf.get(r[0], 0), "post_count": p[0], "photo_count": int(p[1] or 0),
+                "last_post_date": p[2],
+            })
+        return out
+    return endpoint_swr_cache.get(("telegram", "channels", _READ_CACHE_VERSION), compute, 180)
 
 
 @router.post("/channels")
-def add_channel(payload: dict):
+async def add_channel(payload: dict, request: Request):
     """채널 추가(이미 있으면 옵션 갱신 후 재활성화)."""
+    await _require_owner(request)
     ch_id = str(payload.get("channel_id", "")).strip()
     if not ch_id:
         raise HTTPException(status_code=400, detail="channel_id 필수")
@@ -96,14 +226,16 @@ def add_channel(payload: dict):
                  collect_photo=excluded.collect_photo, is_active=1""",
             (ch_id, name, hint, pdf, text, photo))
         conn.commit()
+        _invalidate_read_cache()
     finally:
         conn.close()
     return {"status": "ok", "channel_id": ch_id}
 
 
 @router.patch("/channels/{channel_id:path}")
-def update_channel(channel_id: str, payload: dict):
+async def update_channel(channel_id: str, payload: dict, request: Request):
     """수집 옵션/이름/활성 상태 수정."""
+    await _require_owner(request)
     sets, vals = [], []
     for k in ("collect_pdf", "collect_text", "collect_photo", "is_active"):
         if k in payload:
@@ -114,35 +246,51 @@ def update_channel(channel_id: str, payload: dict):
         raise HTTPException(status_code=400, detail="변경할 항목 없음")
     conn = _db()
     try:
-        cur = conn.execute(f"UPDATE telegram_channels SET {', '.join(sets)} WHERE channel_id=?", (*vals, channel_id))
+        resolved = _resolve_channel_id(conn, channel_id)
+        if not resolved:
+            raise HTTPException(status_code=404, detail="채널 없음")
+        cur = conn.execute(f"UPDATE telegram_channels SET {', '.join(sets)} WHERE channel_id=?", (*vals, resolved))
         conn.commit()
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="채널 없음")
+        _invalidate_read_cache()
     finally:
         conn.close()
     return {"status": "ok"}
 
 
 @router.delete("/channels/{channel_id:path}")
-def delete_channel(channel_id: str, hard: bool = True):
+async def delete_channel(channel_id: str, request: Request, hard: bool = True):
     """채널 삭제. 기본은 목록에서 완전 삭제(이미 수집한 PDF·본문·사진 데이터는 보존).
     hard=false 면 수집만 중단(비활성화)."""
+    await _require_owner(request)
     conn = _db()
     try:
+        resolved = _resolve_channel_id(conn, channel_id)
+        if not resolved:
+            raise HTTPException(status_code=404, detail="채널 없음")
         if hard:
-            conn.execute("DELETE FROM telegram_channels WHERE channel_id=?", (channel_id,))
+            conn.execute("DELETE FROM telegram_channels WHERE channel_id=?", (resolved,))
         else:
-            conn.execute("UPDATE telegram_channels SET is_active=0 WHERE channel_id=?", (channel_id,))
+            conn.execute("UPDATE telegram_channels SET is_active=0 WHERE channel_id=?", (resolved,))
         conn.commit()
+        _invalidate_read_cache()
     finally:
         conn.close()
     return {"status": "ok", "hard": hard}
 
 
 @router.post("/collect")
-def trigger_collect(payload: dict = {}):
+async def trigger_collect(request: Request, payload: dict = {}):
     """수집 즉시 실행. channel_id 생략 시 활성 채널 전체. days/limit 으로 과거분 backfill 가능."""
+    await _require_owner(request)
     channel = str(payload.get("channel_id", "") or "")
+    if channel:
+        conn = _db()
+        try:
+            channel = _resolve_channel_id(conn, channel) or channel
+        finally:
+            conn.close()
     cmd = [PYTHON, COLLECTOR]
     if channel:
         cmd += ["--channel", channel]
@@ -161,27 +309,47 @@ def trigger_collect(payload: dict = {}):
 
 
 @router.get("/posts")
-def get_posts(channel_id: str = "", q: str = "", limit: int = 50, offset: int = 0):
+def get_posts(channel_id: str = "", channel_name: str = "", q: str = "", limit: int = 50, offset: int = 0):
     """수집된 채팅 본문 조회(최신순). q 는 본문 부분일치."""
     limit = max(1, min(limit, 200)); offset = max(0, offset)
     where, params = [], []
-    if channel_id:
-        where.append("channel_id=?"); params.append(channel_id)
+    # Public GETs are restricted to channels whose public username is
+    # provable. A private numeric ID cannot reach private messages.
+    where.append("(c.channel_id LIKE '@%' OR c.entity_hint LIKE '@%')")
+    if channel_id or channel_name:
+        requested = channel_name or channel_id
+        where.append("(c.channel_id=? OR c.channel_name=?)"); params.extend([requested, requested])
     if q.strip():
         where.append("text LIKE ?"); params.append(f"%{q.strip()}%")
     w = ("WHERE " + " AND ".join(where)) if where else ""
-    conn = _db()
-    try:
-        total = conn.execute(f"SELECT COUNT(*) FROM telegram_channel_posts {w}", params).fetchone()[0]
-        rows = conn.execute(
-            f"SELECT channel_id,message_id,msg_date,text,has_photo,photo_path,has_document,file_name,views "
-            f"FROM telegram_channel_posts {w} ORDER BY msg_date DESC, message_id DESC LIMIT ? OFFSET ?",
-            (*params, limit, offset)).fetchall()
-    finally:
-        conn.close()
+    key = ("telegram", "posts", _READ_CACHE_VERSION, channel_id, channel_name, q, limit, offset)
+    def compute():
+        conn = _read_db()
+        try:
+            total = conn.execute(
+                f"SELECT COUNT(*) FROM telegram_channel_posts p JOIN telegram_channels c ON c.channel_id=p.channel_id {w}",
+                params,
+            ).fetchone()[0]
+            rows = conn.execute(
+                f"SELECT c.channel_id,c.channel_name,c.entity_hint,msg_date,text,has_photo,photo_path,has_document,file_name,views "
+                f"FROM telegram_channel_posts p JOIN telegram_channels c ON c.channel_id=p.channel_id {w} "
+                f"ORDER BY msg_date DESC, p.message_id DESC LIMIT ? OFFSET ?",
+                (*params, limit, offset)).fetchall()
+        finally:
+            conn.close()
+        return {"total": int(total or 0), "items": [
+            {"channel_name": _public_channel_name(r[0], r[1], r[2]), "msg_date": r[3],
+             "text": redact_public_text(r[4]), "has_photo": bool(r[5]), "has_saved_photo": bool(r[6]),
+             "has_document": bool(r[7]), "file_name": redact_public_text(r[8]), "views": r[9]}
+            for r in rows
+        ]}
+    return endpoint_swr_cache.get(key, compute, 180)
+
+
 @router.post("/rag/index")
-def trigger_rag_index(payload: dict = {}):
+async def trigger_rag_index(request: Request, payload: dict = {}):
     """수집된 텔레그램 메시지를 Brian_RAG(LanceDB bge-m3)로 배치 임베딩 적재 트리거."""
+    await _require_owner(request)
     limit = int(payload.get("limit", 1000))
     since = payload.get("since")
     rag_python = "/Volumes/Realtek_NVME/Brian_RAG/venv/bin/python3"
@@ -215,6 +383,7 @@ def search_telegram_rag(q: str, limit: int = 10):
 # ── 종목 언급 통계 ────────────────────────────────────────────────
 
 @router.get("/mentions/daily")
+@swr_endpoint(("telegram-mentions", "daily"), 300)
 def get_daily_mentions():
     import sqlite3 as _sl
     today = date.today()
@@ -254,6 +423,7 @@ def get_daily_mentions():
 
 
 @router.get("/mentions/weekly")
+@swr_endpoint(("telegram-mentions", "weekly"), 300)
 def get_weekly_mentions():
     import sqlite3 as _sl
     since = (date.today() - timedelta(days=5)).isoformat()
@@ -274,6 +444,7 @@ def get_weekly_mentions():
 
 
 @router.get("/mentions/monthly")
+@swr_endpoint(("telegram-mentions", "monthly"), 300)
 def get_monthly_mentions():
     import sqlite3 as _sl
     since = date.today().replace(day=1).isoformat()

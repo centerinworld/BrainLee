@@ -151,6 +151,14 @@ def run_backtest_minervini_trend_template(
     max_positions: int = 10,
     chart_confluence: bool = False,
     run_name: str = None, run_id: str = None,
+    data_asof_ts: str = None,
+    adjusted_prices: bool = None,
+    asof_mktcap: bool = True,
+    pit_financials: bool = False,
+    run_set_id: str = None,
+    run_set_member: dict = None,
+    pit_universe: bool = False,
+    survivorship_contract: bool = None,
 ) -> str:
     """Mark Minervini Trend Template 독립전략 (2026-09-19 신규, xang1234/stock-screener
     포팅 - 이 파일 최상단 docstring 참고)."""
@@ -184,6 +192,14 @@ def run_backtest_minervini_trend_template(
         # (peg.py 등 다른 전략은 run_id=None을 그대로 넘겨 매번 새 INSERT가
         # 되게 하는데, 이 파일만 실수로 항상 새 UUID를 채워 넣고 있었음).
         run_id=run_id,
+        data_asof_ts=data_asof_ts,
+        adjusted_prices=adjusted_prices,
+        asof_mktcap=asof_mktcap,
+        pit_financials=pit_financials,
+        run_set_id=run_set_id,
+        run_set_member=run_set_member,
+        pit_universe=pit_universe,
+        survivorship_contract=survivorship_contract,
         stop_loss=-0.12, take_profit=0.30,
         mktcap_min=500,
         max_new_per_month=10,

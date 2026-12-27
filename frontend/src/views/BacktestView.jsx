@@ -14,6 +14,7 @@
 import React from 'react';
 import { Activity } from 'lucide-react';
 import { API } from '../utils';
+import usePageVisiblePolling from '../hooks/usePageVisiblePolling.js';
 
 // ── BacktestView (module-level: App 재렌더와 무관하게 안정적인 컴포넌트 identity 유지) ──
   const BacktestView = ({ externalViewMode, defaultViewMode } = {}) => {
@@ -22,7 +23,10 @@ import { API } from '../utils';
     const [detail,     setDetail]     = React.useState(null);
     const [running,    setRunning]    = React.useState(false);
     const [runAllBusy, setRunAllBusy] = React.useState(false);
-    const [pollId,     setPollId]     = React.useState(null);
+    const mountedRef = React.useRef(true);
+    const runTokenRef = React.useRef(0);
+    const pollTokenRef = React.useRef(null);
+    const [pollRunId, setPollRunId] = React.useState(null);
     const [viewMode,   setViewMode]   = React.useState(externalViewMode || defaultViewMode || 'matrix'); // 'matrix'|'desc'|'list'
     React.useEffect(() => { if (externalViewMode) setViewMode(externalViewMode); }, [externalViewMode]);
     const [matrixData, setMatrixData] = React.useState(null);
@@ -38,7 +42,10 @@ import { API } from '../utils';
     const loadList = async () => {
       try {
         const r = await fetch(API('/api/backtest/list'));
-        if (r.ok) setList(await r.json());
+        if (r.ok) {
+          const nextList = await r.json();
+          if (mountedRef.current) setList(nextList);
+        }
       } catch(e) {}
     };
     const loadMatrix = async () => {
@@ -59,6 +66,34 @@ import { API } from '../utils';
       loadMatrix();
       loadCatalog();
     }, []);
+
+    React.useEffect(() => {
+      mountedRef.current = true;
+      return () => {
+        mountedRef.current = false;
+        runTokenRef.current += 1;
+      };
+    }, []);
+
+    // 완료될 때까지 폴링하되, 숨겨진 탭에서는 요청을 중지한다.
+    usePageVisiblePolling(async () => {
+      const run_id = pollRunId;
+      const pollToken = pollTokenRef.current;
+      if (!run_id || pollToken == null || !mountedRef.current) return;
+      await loadList();
+      if (!mountedRef.current || runTokenRef.current !== pollToken) return;
+      const r2 = await fetch(API(`/api/backtest/${run_id}`));
+      if (!mountedRef.current || runTokenRef.current !== pollToken || !r2.ok) return;
+      const d = await r2.json();
+      if (!mountedRef.current || runTokenRef.current !== pollToken) return;
+      if (d.status === 'done' || d.status === 'error') {
+        pollTokenRef.current = null;
+        setPollRunId(null);
+        setRunning(false);
+        setDetail(d);
+        loadList();
+      }
+    }, 3000, Boolean(pollRunId));
 
     // V1~V12 전략 정의 (13전략)
     const STRAT_DEFS = [
@@ -85,6 +120,9 @@ import { API } from '../utils';
     const strategyEndpoints = Object.fromEntries(STRAT_DEFS.map(s => [s.key, s.ep]));
 
     const startBacktest = async () => {
+      const runToken = ++runTokenRef.current;
+      pollTokenRef.current = null;
+      setPollRunId(null);
       setRunning(true);
       try {
         const endpoint = strategyEndpoints[form.strategy];
@@ -100,24 +138,15 @@ import { API } from '../utils';
             name:       form.name || `${stratLabel} ${form.start_date.slice(0,7)}~${form.end_date.slice(0,7)}`,
           }),
         });
+        if (!mountedRef.current || runTokenRef.current !== runToken) return;
         if (!r.ok) { setRunning(false); return; }
         const { run_id } = await r.json();
-        // 완료될 때까지 폴링
-        const iv = setInterval(async () => {
-          await loadList();
-          const r2 = await fetch(API(`/api/backtest/${run_id}`));
-          if (r2.ok) {
-            const d = await r2.json();
-            if (d.status === 'done' || d.status === 'error') {
-              clearInterval(iv);
-              setRunning(false);
-              setDetail(d);
-              loadList();
-            }
-          }
-        }, 3000);
-        setPollId(iv);
-      } catch(e) { setRunning(false); }
+        if (!mountedRef.current || runTokenRef.current !== runToken) return;
+        pollTokenRef.current = runToken;
+        setPollRunId(run_id);
+      } catch(e) {
+        if (mountedRef.current && runTokenRef.current === runToken) setRunning(false);
+      }
     };
 
     const loadDetail = async (run_id) => {
@@ -126,7 +155,13 @@ import { API } from '../utils';
     };
 
     const deleteRun = async (run_id) => {
-      await fetch(API(`/api/backtest/${run_id}`), { method: 'DELETE' });
+      try {
+        const r = await fetch(API(`/api/backtest/${run_id}`), { method: 'DELETE' });
+        if (!r.ok) { alert(`삭제 실패 (HTTP ${r.status})`); return; }
+      } catch (e) {
+        alert(`삭제 실패: ${e.message}`);
+        return;
+      }
       setList(prev => prev.filter(x => x.run_id !== run_id));
       if (detail && detail.run_id === run_id) setDetail(null);
     };
@@ -374,13 +409,13 @@ import { API } from '../utils';
           return (
             <div className="glass-panel" style={{overflow:'clip'}}>
               <div style={{padding:'0.7rem 1rem',borderBottom:'1px solid var(--glass-border)',fontWeight:700,fontSize:'0.88rem'}}>
-                📋 전략별 상세 설명 (V1~V12, 13전략)
+                📋 전략별 상세 설명 (전체 등록 전략)
               </div>
               <div style={{overflowX:'auto'}}>
                 <table style={{width:'100%',borderCollapse:'collapse',fontSize:'0.75rem'}}>
                   <thead>
                     <tr>
-                      {['전략','전략 설명','진입 조건','매도 조건','손절선','추가 필터','적합 장세','주의사항'].map(h => (
+                      {['전략','전략 설명','진입 조건','매도 조건','손절선','추가 필터','적합 장세','최근 재검증','주의사항'].map(h => (
                         <th key={h} style={colHdr}>{h}</th>
                       ))}
                     </tr>
@@ -398,6 +433,7 @@ import { API } from '../utils';
                         <td style={cellS({color:'#dc2626',textAlign:'center',fontWeight:700})}>{s.stop_loss||'-'}</td>
                         <td style={cellS({color:'rgba(15,23,42,0.88)',maxWidth:'150px'})}>{s.filter||'-'}</td>
                         <td style={cellS({color:'#047857',maxWidth:'140px'})}>{s.market_fit||'-'}</td>
+                        <td style={cellS({color:'#0f766e',maxWidth:'230px',fontWeight:s.recent_validation ? 700 : 400})}>{s.recent_validation||'-'}</td>
                         <td style={cellS({color:'rgba(217,119,6,0.9)',maxWidth:'160px'})}>{s.warning||'-'}</td>
                       </tr>
                     ))}

@@ -35,8 +35,53 @@ WORLD_BANK_INDICATORS = [
     ("CHN", "FP.CPI.TOTL.ZG",    "CN_CPI"),
     # ── 일본 ──────────────────────────────────────────────────
     ("JPN", "FP.CPI.TOTL.ZG",    "JP_CPI"),
+    # KIFIX3 country coverage expansion: keyless World Bank unemployment gaps.
+    ("DEU", "SL.UEM.TOTL.ZS",    "DE_UNEMPLOYMENT"),
+    ("FRA", "SL.UEM.TOTL.ZS",    "FR_UNEMPLOYMENT"),
+    ("GBR", "SL.UEM.TOTL.ZS",    "GB_UNEMPLOYMENT"),
+    ("IND", "SL.UEM.TOTL.ZS",    "IN_UNEMPLOYMENT"),
+    ("BRA", "SL.UEM.TOTL.ZS",    "BR_UNEMPLOYMENT"),
+    ("CAN", "SL.UEM.TOTL.ZS",    "CA_UNEMPLOYMENT"),
+    ("AUS", "SL.UEM.TOTL.ZS",    "AU_UNEMPLOYMENT"),
+    ("CHE", "SL.UEM.TOTL.ZS",    "CH_UNEMPLOYMENT"),
 ]
 
+# KIFIX6: keyless annual GDP and trade-balance coverage for the remaining
+# country-core candidates.  The generated rows are explicit mappings used by
+# the collector and by the recorded-fixture tests.
+KIFIX6_COUNTRIES = {
+    "DE": "DEU", "FR": "FRA", "GB": "GBR", "JP": "JPN", "CN": "CHN",
+    "IN": "IND", "BR": "BRA", "CA": "CAN", "AU": "AUS", "CH": "CHE", "KR": "KOR",
+}
+KIFIX6_WORLD_BANK_INDICATORS = tuple(
+    item
+    for cc, country in KIFIX6_COUNTRIES.items()
+    for item in (
+        (country, "NY.GDP.MKTP.KD.ZG", f"{cc}_GDP_GROWTH_WB"),
+        (country, "NE.RSB.GNFS.ZS", f"{cc}_TRADE_BALANCE"),
+    )
+)
+WORLD_BANK_INDICATORS.extend(KIFIX6_WORLD_BANK_INDICATORS)
+
+KIFIX6_WORLD_BANK_CATEGORIES = tuple(
+    (code, f"{cc} macro {kind}", f"{cc} {kind}", cc, "TRADE" if kind == "Trade Balance" else "GROWTH",
+     "%", "WORLD_BANK", indicator, "ANNUAL", 2)
+    for cc, country in KIFIX6_COUNTRIES.items()
+    for indicator, code, kind in (
+        ("NY.GDP.MKTP.KD.ZG", f"{cc}_GDP_GROWTH_WB", "GDP Growth"),
+        ("NE.RSB.GNFS.ZS", f"{cc}_TRADE_BALANCE", "Trade Balance"),
+    )
+)
+COUNTRY_EXPANSION_CATEGORIES = [
+    ("DE_UNEMPLOYMENT", "독일 실업률", "Germany Unemployment Rate", "DE", "LABOR", "%", "WORLD_BANK", "SL.UEM.TOTL.ZS", "ANNUAL", 2),
+    ("FR_UNEMPLOYMENT", "프랑스 실업률", "France Unemployment Rate", "FR", "LABOR", "%", "WORLD_BANK", "SL.UEM.TOTL.ZS", "ANNUAL", 2),
+    ("GB_UNEMPLOYMENT", "영국 실업률", "United Kingdom Unemployment Rate", "GB", "LABOR", "%", "WORLD_BANK", "SL.UEM.TOTL.ZS", "ANNUAL", 2),
+    ("IN_UNEMPLOYMENT", "인도 실업률", "India Unemployment Rate", "IN", "LABOR", "%", "WORLD_BANK", "SL.UEM.TOTL.ZS", "ANNUAL", 2),
+    ("BR_UNEMPLOYMENT", "브라질 실업률", "Brazil Unemployment Rate", "BR", "LABOR", "%", "WORLD_BANK", "SL.UEM.TOTL.ZS", "ANNUAL", 2),
+    ("CA_UNEMPLOYMENT", "캐나다 실업률", "Canada Unemployment Rate", "CA", "LABOR", "%", "WORLD_BANK", "SL.UEM.TOTL.ZS", "ANNUAL", 2),
+    ("AU_UNEMPLOYMENT", "호주 실업률", "Australia Unemployment Rate", "AU", "LABOR", "%", "WORLD_BANK", "SL.UEM.TOTL.ZS", "ANNUAL", 2),
+    ("CH_UNEMPLOYMENT", "스위스 실업률", "Switzerland Unemployment Rate", "CH", "LABOR", "%", "WORLD_BANK", "SL.UEM.TOTL.ZS", "ANNUAL", 2),
+]
 BASE_URL = "https://api.worldbank.org/v2"
 
 
@@ -65,6 +110,12 @@ def _upsert(conn: sqlite3.Connection, code: str, date: str, value: float | None)
 
 def collect_world_bank() -> int:
     conn = connect_primary_db()
+    conn.executemany(
+        """INSERT OR IGNORE INTO global_macro_categories
+        (code,name,name_en,category,subcategory,unit,source,source_code,frequency,importance)
+        VALUES (?,?,?,?,?,?,?,?,?,?)""",
+        COUNTRY_EXPANSION_CATEGORIES + list(KIFIX6_WORLD_BANK_CATEGORIES),
+    )
     conn.execute("""
         INSERT OR IGNORE INTO global_macro_categories
         (code,name,name_en,category,subcategory,unit,source,source_code,frequency,importance)

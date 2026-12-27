@@ -462,7 +462,7 @@ def run_backtest_recovery(
         dilution_map: Dict[str, list] = {}
         if avoid_dilution_risk is not None and sd:
             for r in conn.execute("""
-                SELECT stock_code, disclosed_at FROM dilution_events
+                SELECT stock_code, disclosed_at FROM dilution_events_current
                 WHERE event_type IN ('CB','BW','EB','RIGHTS') AND disclosed_at IS NOT NULL
                   AND (risk_event_bucket IS NULL OR risk_event_bucket != 'legacy_non_issuance_event')
                   AND stock_code IN ({})

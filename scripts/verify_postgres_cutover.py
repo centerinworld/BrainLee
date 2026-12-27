@@ -26,8 +26,10 @@ from scripts.migrate_operational_postgres import (  # noqa: E402
 from macro_data_quality import PLAUSIBLE_CLOSE_RANGES, RETIRED_MACRO_SYMBOLS  # noqa: E402
 
 REPORT_PATH = ROOT / "research_outputs" / "postgres_cutover" / "verification_latest.json"
-RECOVERY_MANIFEST_PATH = REPORT_PATH.parent / "disaster_recovery_latest.json"
-RESTORE_TEST_PATH = REPORT_PATH.parent / "restore_test_latest.json"
+# Keep all recovery evidence anchored to the runtime root, not the process CWD.
+# The scheduler invokes this script by absolute path from varying working dirs.
+RECOVERY_MANIFEST_PATH = ROOT / "research_outputs" / "postgres_cutover" / "disaster_recovery_latest.json"
+RESTORE_TEST_PATH = ROOT / "research_outputs" / "postgres_cutover" / "restore_test_latest.json"
 BACKUP_PATH = Path(
     "/Volumes/Realtek_NVME/stock_dashboard/postgres_public_pre_cutover_20260810.dump"
 )
@@ -64,10 +66,28 @@ POSTGRES_AUTHORITATIVE_SNAPSHOTS = {
 # doubling holdings such as 172670 (47,591 → 95,182 shares). Never heal these from SQLite.
 POSTGRES_USER_MANAGED_TABLES = {"portfolio", "portfolio_tx", "watchlist", "buy_candidates"}
 
+# These are SQLite-side recovery/audit artifacts, not operational datasets.
+# They must not be promoted to PostgreSQL parity requirements. In particular,
+# the 009440 rollback audit table is intentionally local to the recovery copy.
+SQLITE_ONLY_AUDIT_PREFIXES = ("audit_",)
+
+
+def is_cutover_source_table(table: str) -> bool:
+    return not any(str(table).startswith(prefix) for prefix in SQLITE_ONLY_AUDIT_PREFIXES)
+
 
 def sqlite_count(conn: sqlite3.Connection, table: str) -> int:
     quoted = '"' + table.replace('"', '""') + '"'
     return int(conn.execute(f"SELECT COUNT(*) FROM {quoted}").fetchone()[0])
+
+
+def connect_frozen_sqlite() -> sqlite3.Connection:
+    """Open the legacy snapshot without creating locks or journal files."""
+    return _ORIGINAL_SQLITE_CONNECT(
+        f"file:{SQLITE_DB}?immutable=1",
+        uri=True,
+        timeout=30,
+    )
 
 
 def main() -> None:
@@ -81,10 +101,10 @@ def main() -> None:
     # 냉동 SQLite 스냅샷" vs "Postgres"를 비교하는 게 목적이라 라우팅되면 자기자신과
     # 비교하는 꼴이 되어 델타가 전부 0으로 나오고 pg_stat_statements 확장 뷰가
     # sqlite_master 번역 경로에 섞여 "누락 테이블"로 오탐됨. 원본(패치 전) 함수로 명시 접속.
-    sqlite_conn = _ORIGINAL_SQLITE_CONNECT(str(SQLITE_DB), timeout=30)
+    sqlite_conn = connect_frozen_sqlite()
     pg_conn = psycopg.connect(POSTGRES_URL)
     try:
-        active_tables = table_names(sqlite_conn)
+        active_tables = [table for table in table_names(sqlite_conn) if is_cutover_source_table(table)]
         pg_tables = {
             row[0]
             for row in pg_conn.execute(

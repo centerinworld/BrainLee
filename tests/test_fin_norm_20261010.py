@@ -10,6 +10,14 @@ ROOT = Path(__file__).resolve().parents[1]
 HAS_RAW = (fn.RAW_DART / "008930").exists()
 
 
+def test_cfs_balance_identity_uses_parent_equity_and_nci():
+    assert fn.cfs_balance_identity_gap(
+        664_916_493_158, 351_794_206_105, 286_924_558_550,
+        26_197_728_503,
+    ) == 0
+    assert fn.cfs_balance_identity_gap(100, 40, 60) == 0
+
+
 def test_q4_and_three_month_formulas():
     assert fn.q4_flow(1356957532846, 1012931165519) == 344026367327   # 008930 2025 매출 Q4(D-6)
     assert fn.q4_flow(None, 1) is None and fn.q4_flow(1, None) is None   # 파생 안 함

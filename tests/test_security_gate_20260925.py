@@ -87,6 +87,11 @@ class SecurityGateTests(unittest.TestCase):
             self.assertEqual(sg.access_level(m, p), "owner", f"{m} {p}")
         for p in ("/api/portfolio", "/api/portfolio/transactions", "/api/buy-candidates", "/api/realtime/prices", "/api/kis-trading/account/summary", "/api/kis-trading/cash-ledger"):
             self.assertEqual(sg.access_level("GET", p), "viewer", p)
+        self.assertEqual(sg.access_level("GET", "/api/buy-candidates/short-sell/005930"), "public")
+        self.assertEqual(sg.access_level("GET", "/api/buy-candidates/short-sell/005930?x=1"), "viewer")
+        self.assertEqual(sg.access_level("POST", "/api/cash-conversion-signals/screen"), "public")
+        self.assertEqual(sg.access_level("POST", "/api/cash-conversion-signals/top"), "owner")
+        self.assertEqual(sg.access_level("GET", "/api/buy-candidates/short-sell/005930"), "public")
         # everything else a friend can browse stays public: watchlist/collect status, paper (virtual) trading, risk gates
         for p in ("/api/commands/watchlist", "/api/commands/collect-status/005930", "/api/kis-trading/paper/positions", "/api/kis-trading/paper/pnl",
                   "/api/kis-trading/paper/orders", "/api/kis-trading/risk-gates/recent", "/api/kis-trading/status", "/api/kis-trading/orders/lifecycle"):
@@ -162,13 +167,13 @@ class SecurityGateTests(unittest.TestCase):
             self.assertEqual(ok.status_code, 200)
             self.assertIn("sd_invest=", ok.headers["set-cookie"])
             self.assertIn("HttpOnly", ok.headers["set-cookie"])
-            # the client keeps the cookie: viewer pages open, but owner actions stay closed
+            # the client keeps both session cookies: viewer pages and owner actions open
             self.assertEqual(c.get("/api/portfolio", headers=TUNNEL).status_code, 200)
             self.assertEqual(c.get("/api/buy-candidates", headers=TUNNEL).status_code, 200)
             self.assertEqual(c.get("/api/realtime/prices", headers=TUNNEL).status_code, 200)
             self.assertEqual(c.get("/api/admin-auth/invest-status", headers=TUNNEL).json(), {"unlocked": True})
-            self.assertEqual(c.post("/api/thing", headers=TUNNEL).status_code, 401)
-            self.assertEqual(c.get("/api/dart-excel/download/1", headers=TUNNEL).status_code, 401)
+            self.assertEqual(c.post("/api/thing", headers=TUNNEL).status_code, 200)
+            self.assertEqual(c.get("/api/dart-excel/download/1", headers=TUNNEL).status_code, 200)
 
     def test_view_cookie_forgery_and_expiry(self):
         with mock.patch.dict(os.environ, {"API_WRITE_TOKEN": "s3cret"}):
@@ -182,19 +187,19 @@ class SecurityGateTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"API_WRITE_TOKEN": "other"}):
             self.assertFalse(sg.valid_view_cookie(good))                                       # signed with a different secret
 
-    def test_admin_token_opens_account_pages_without_password(self):
-        with mock.patch.dict(os.environ, {"API_WRITE_TOKEN": "s3cret"}):
-            self.assertEqual(_client().get("/api/portfolio", headers={**TUNNEL, "X-API-Token": "s3cret"}).status_code, 200)
+    def test_admin_token_does_not_open_account_pages_without_invest_cookie(self):
+        with mock.patch.dict(os.environ, {"API_WRITE_TOKEN": "s3cret", "ADMIN_PASSWORD": "pw-1234"}):
+            self.assertEqual(_client().get("/api/portfolio", headers={**TUNNEL, "X-API-Token": "s3cret"}).status_code, 401)
 
     def test_login_brute_force_is_limited(self):
-        import routes.portfolio_access as pa
-        pa._ATTEMPTS.clear()
-        with mock.patch.dict(os.environ, {"API_WRITE_TOKEN": "s3cret", "PORTFOLIO_VIEW_PASSWORD": "pw"}):
+        from routes import admin_auth as aa
+        aa._ATTEMPTS.clear()
+        with mock.patch.dict(os.environ, {"API_WRITE_TOKEN": "s3cret", "ADMIN_PASSWORD": "pw-1234567890"}):
             c = _client()
-            codes = [c.post("/api/portfolio-access/login", json={"password": "x"}, headers=TUNNEL).status_code for _ in range(10)]
-            self.assertEqual(codes[:8], [401] * 8)
-            self.assertEqual(codes[8:], [429, 429])
-        pa._ATTEMPTS.clear()
+            codes = [c.post("/api/admin-auth/login", json={"password": "x"}, headers=TUNNEL).status_code for _ in range(10)]
+            self.assertEqual(codes[:6], [401] * 6)
+            self.assertEqual(codes[6:], [429] * 4)
+        aa._ATTEMPTS.clear()
 
     def test_rate_limit_for_bulk_scraping(self):
         sg._HITS.clear()
@@ -239,13 +244,13 @@ class SecurityGateTests(unittest.TestCase):
         self.assertIsNone(sg.verify_access_jwt(make_jwt(type="app"), TEAM, AUD, keys=JWKS))
 
     def test_access_login_of_owner_email_replaces_token(self):
-        env = {"CF_ACCESS_TEAM_DOMAIN": TEAM, "CF_ACCESS_AUD": AUD, "CF_ACCESS_ALLOWED_EMAILS": "owner@example.com", "API_WRITE_TOKEN": "s3cret"}
+        env = {"CF_ACCESS_TEAM_DOMAIN": TEAM, "CF_ACCESS_AUD": AUD, "CF_ACCESS_ALLOWED_EMAILS": "owner@example.com", "API_WRITE_TOKEN": "s3cret", "ADMIN_PASSWORD": "pw-1234"}
         with mock.patch.dict(os.environ, env), mock.patch.object(sg, "_fetch_jwks", return_value=JWKS):
             c = _client()
             jwt = make_jwt()
             self.assertEqual(c.post("/api/thing", headers={**TUNNEL, "Cf-Access-Jwt-Assertion": jwt}).status_code, 200)
             self.assertEqual(c.get("/api/dart-excel/download/9", headers=TUNNEL, cookies={"CF_Authorization": jwt}).status_code, 200)
-            self.assertEqual(c.get("/api/portfolio", headers={**TUNNEL, "Cf-Access-Jwt-Assertion": jwt}).status_code, 200)
+            self.assertEqual(c.get("/api/portfolio", headers={**TUNNEL, "Cf-Access-Jwt-Assertion": jwt}).status_code, 401)
             # a friend who also passes Access is NOT an owner
             friend = make_jwt(email="friend@example.com")
             self.assertEqual(c.post("/api/thing", headers={**TUNNEL, "Cf-Access-Jwt-Assertion": friend}).status_code, 401)

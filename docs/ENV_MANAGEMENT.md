@@ -1,5 +1,13 @@
 # .env 관리 (2026-10-03 통합)
 
+## 주식 백엔드(8000) 재시작 절차 — 세션1 기준
+
+- `com.stock-dashboard.local`은 `KeepAlive` launchd가 `scripts/serve_foreground.sh`를 감독한다.
+- 재시작은 반드시 `launchctl kickstart -k gui/$(id -u)/com.stock-dashboard.local` 한 가지 경로만 사용한다. `uvicorn main:app` 직접 실행, `stop.sh` 후 수동 실행은 감독 스크립트와 충돌해 PID가 `SIGKILL`될 수 있으므로 금지한다.
+- 프론트엔드와 peak monitor도 이 launchd 경로의 재기동 범위에 포함된다. CEO Briefing(8011)은 별도 서비스라 건드리지 않는다.
+- 확인 순서: ① 감독 PID의 자식 `uvicorn`이 1개인지 확인 ② 60초 뒤 동일 PID인지 확인 ③ 8000 API와 5173 프론트 응답 확인 ④ 시작 로그의 오류 확인.
+- 되돌리기: 새 코드가 문제면 추가 재시작을 반복하지 말고 서비스 로그와 `launchctl print gui/$(id -u)/com.stock-dashboard.local` 상태를 보존한 뒤, 승인된 이전 커밋으로 작업 트리를 복구하고 동일한 `kickstart`만 다시 사용한다.
+
 ## 원칙
 - **기준 파일 하나**: `/Volumes/Realtek_NVME/stock_dashboard/runtime/.env` (권한 600, git 제외). 키 추가·수정은 **여기서만** 한다.
 - 다른 위치는 직접 고치지 않는다 — 자동으로 덮인다.

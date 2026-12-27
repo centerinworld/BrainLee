@@ -233,7 +233,14 @@ def verify_snapshots(
         db_row = conn.execute("""
             SELECT revenue, operating_profit, net_income
             FROM financial_data
-            WHERE stock_code=? AND year=? AND quarter=0 AND is_annual=1 AND report_type=?
+            WHERE id = (
+                SELECT id
+                FROM financial_data
+                WHERE stock_code=? AND year=? AND quarter IN (4,0)
+                  AND is_annual=1 AND report_type=?
+                ORDER BY CASE WHEN quarter=4 THEN 0 ELSE 1 END
+                LIMIT 1
+            )
         """, (code, yr, rt)).fetchone()
 
         db_mismatches: list[str] = []
@@ -283,9 +290,11 @@ def export_for_review(conn: sqlite3.Connection, limit: int) -> list[dict]:
                fd.net_income AS db_ni
         FROM financial_source_snapshot fss
         JOIN stock_universe su ON su.stock_code = fss.stock_code
-        LEFT JOIN financial_data fd ON fd.stock_code=fss.stock_code
-            AND fd.year=fss.year AND fd.quarter=0 AND fd.is_annual=1
-            AND fd.report_type=fss.report_type
+        LEFT JOIN financial_data fd ON fd.id = (SELECT annual.id FROM financial_data annual
+            WHERE annual.stock_code=fss.stock_code AND annual.year=fss.year
+              AND annual.quarter IN (4,0) AND annual.is_annual=1
+              AND annual.report_type=fss.report_type
+            ORDER BY CASE WHEN annual.quarter=4 THEN 0 ELSE 1 END LIMIT 1)
         WHERE fss.is_annual = 1
           AND fss.data_source = 'fnguide'
         ORDER BY fss.stock_code, fss.year DESC

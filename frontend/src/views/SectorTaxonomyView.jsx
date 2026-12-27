@@ -144,7 +144,7 @@ export default function SectorTaxonomyView() {
         <div style={{fontSize:'0.7rem', color:'var(--text-secondary)', margin:'4px 0 10px'}}>{group.description}</div>
         {group.members.map(member => <button key={member.stock_code} onClick={() => { setMode('taxonomy'); loadDetail(member.stock_code); }} style={{display:'flex', width:'100%', justifyContent:'space-between', alignItems:'center', background:'transparent', border:0, borderTop:'1px solid rgba(100,116,139,.1)', padding:'8px 2px', color:'var(--text-primary)', cursor:'pointer'}}>
           <span>{member.stock_name} <small style={{color:'var(--text-secondary)'}}>{member.stock_code}</small></span>
-          <span style={badgeStyle(member.status)}>{member.status === 'verified' ? '검증' : member.status}</span>
+          <span style={badgeStyle(member.status)}>{member.status === 'verified' ? (member.provisional ? '검증·잠정' : '검증') : member.status}</span>
         </button>)}
       </div>)}
     </div> : <>

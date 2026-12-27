@@ -50,7 +50,7 @@ DATABASE_URL = os.getenv(
     "POSTGRES_DATABASE_URL",
     os.getenv(
         "DATABASE_URL",
-        "postgresql+psycopg://stock_dashboard:stock_dashboard_local@127.0.0.1:5432/stock_dashboard",
+        "postgresql+psycopg://stock_dashboard:REDACTED_DB_PASSWORD@127.0.0.1:5432/stock_dashboard",
     ),
 )
 IS_POSTGRES = DATABASE_URL.startswith(("postgresql://", "postgresql+psycopg://"))

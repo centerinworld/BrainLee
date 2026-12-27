@@ -67,7 +67,7 @@ def main() -> None:
         cols={r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
         if "source_rcept_dt" not in cols:
             continue
-        for r in conn.execute(f"SELECT stock_code,fiscal_year year,fiscal_quarter quarter,source_rcept_dt FROM {table} WHERE source_rcept_dt IS NOT NULL"):
+        for r in conn.execute(f"SELECT stock_code,fiscal_year AS year,fiscal_quarter AS quarter,source_rcept_dt FROM {table} WHERE source_rcept_dt IS NOT NULL"):
             available=next_weekday(r["source_rcept_dt"])
             if available:
                 rows.append((dataset,r["stock_code"],f"{r['year']}Q{r['quarter']}",available,"exact_disclosure",r["source_rcept_dt"],"pit-v1",now))

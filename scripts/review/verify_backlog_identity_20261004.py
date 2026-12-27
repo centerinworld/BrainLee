@@ -31,6 +31,20 @@ NUM = re.compile(r"\(?-?\d{1,3}(?:,\d{3})+\)?|\(?-?\d+\)?|(?<![\d\w])-(?![\d\w])
 TOTAL = re.compile(r"(합\s*계|총\s*계|소\s*계|(?<![가-힣])계(?![가-힣]))")
 
 
+def _backup_rows(conn, source, backup, where_sql, params, run_id):
+    """Copy only columns shared by source and backup, plus the audit run id."""
+    source_cols = [d[0] for d in conn.execute(f"SELECT * FROM {source} WHERE false").description]
+    backup_cols = [d[0] for d in conn.execute(f"SELECT * FROM {backup} WHERE false").description]
+    data_cols = [c for c in source_cols if c in backup_cols and c != "run_id"]
+    if "run_id" not in backup_cols:
+        raise RuntimeError(f"backup table {backup} lacks run_id")
+    conn.execute(
+        f"INSERT INTO {backup} ({','.join(data_cols)},run_id) "
+        f"SELECT {','.join(data_cols)}, ? FROM {source} WHERE {where_sql}",
+        [run_id] + list(params),
+    )
+
+
 def nums(s):
     out = []
     for t in NUM.findall(s):
@@ -136,8 +150,9 @@ def main():
     now = datetime.now().isoformat(timespec="seconds")
     conn.execute("CREATE TABLE IF NOT EXISTS dart_backlog_quarterly_backup_identity_20261004 AS SELECT *, CAST(NULL AS TEXT) run_id FROM dart_backlog_quarterly WHERE false")
     for code, y, q, fs, old, new, kind in fix:
-        conn.execute("INSERT INTO dart_backlog_quarterly_backup_identity_20261004 SELECT *, ? FROM dart_backlog_quarterly WHERE stock_code=? AND fiscal_year=? AND fiscal_quarter=? AND report_type=?",
-                     (run_id, code, y, q, fs))
+        _backup_rows(conn, "dart_backlog_quarterly", "dart_backlog_quarterly_backup_identity_20261004",
+                     "stock_code=? AND fiscal_year=? AND fiscal_quarter=? AND report_type=?",
+                     (code, y, q, fs), run_id)
         conn.execute("UPDATE dart_backlog_quarterly SET backlog_amount_krw=?, backlog_confidence=0.95, parser_version='identity_v1', updated_at=? "
                      "WHERE stock_code=? AND fiscal_year=? AND fiscal_quarter=? AND report_type=?", (new, now, code, y, q, fs))
     conn.execute("SELECT setval('data_fix_log_id_seq',(SELECT MAX(id) FROM data_fix_log))")

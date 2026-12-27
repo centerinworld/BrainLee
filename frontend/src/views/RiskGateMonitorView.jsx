@@ -82,6 +82,14 @@ function GateTable({ gates }) {
   );
 }
 
+function LockedDataCard() {
+  return (
+    <div className="glass-panel" style={{ padding: '1rem', color: 'var(--text-secondary)', fontSize: '0.8rem' }}>
+      🔒 로그인 후 표시 (내 투자 연동 데이터)
+    </div>
+  );
+}
+
 // ── 개요 탭 ──────────────────────────────────────────────
 function OverviewTab() {
   const [status, setStatus] = useState(null);
@@ -97,10 +105,10 @@ function OverviewTab() {
         fetch(API('/api/kis-trading/status')).then(r => r.ok ? r.json() : null),
         fetch(API('/api/kis-trading/paper/positions')).then(r => r.ok ? r.json() : null),
         fetch(API('/api/kis-trading/paper/pnl')).then(r => r.ok ? r.json() : null),
-        fetch(API('/api/kis-trading/cash-ledger?limit=1')).then(r => r.ok ? r.json() : null),
+        fetch(API('/api/kis-trading/cash-ledger?limit=1')).then(r => (r.ok ? r.json() : (r.status === 401 ? { locked: true } : null))),
       ]);
       setStatus(s); setPositions(p); setPnl(n); setLedger(l);
-    } catch (e) { console.error(e); }
+    } catch (_) { /* 익명 조회 실패는 잠금 패널로 조용히 처리 */ }
     finally { setLoading(false); }
   }, []);
 
@@ -108,7 +116,7 @@ function OverviewTab() {
 
   const cards = [
     { label: '거래 모드', val: status?.mode || '-', color: status?.mode === 'LIVE' ? '#dc2626' : '#15803d' },
-    { label: '현금 잔고', val: fmtKrw(ledger?.current_balance), color: 'inherit' },
+    { label: '현금 잔고', val: ledger?.locked ? '🔒 내 투자 잠금' : fmtKrw(ledger?.current_balance), color: 'inherit' },
     { label: '보유 포지션', val: `${positions?.summary?.position_count ?? 0}종목`, color: 'inherit' },
     { label: '평가 손익', val: fmtKrw(positions?.summary?.total_unrealized_pnl), color: pnlColor(positions?.summary?.total_unrealized_pnl || 0) },
     { label: '금일 실현손익', val: fmtKrw(pnl?.daily_realized_pnl), color: pnlColor(pnl?.daily_realized_pnl || 0) },
@@ -135,6 +143,7 @@ function OverviewTab() {
         ))}
       </div>
       {loading && <div style={{ color: 'var(--text-secondary)', fontSize: '0.8rem' }}>로딩 중...</div>}
+      {!loading && ledger?.locked && <LockedDataCard />}
       {positions?.positions?.length > 0 && (
         <div className="glass-panel" style={{ overflow: 'clip' }}>
           <div style={{ padding: '0.6rem 1rem', borderBottom: '1px solid var(--glass-border)', fontWeight: 700, fontSize: '0.85rem' }}>
@@ -256,7 +265,7 @@ function HistoryTab() {
       if (decision) params.set('decision', decision);
       const r = await fetch(API(`/api/kis-trading/risk-gates/recent?${params.toString()}`));
       setRows(r.ok ? await r.json() : []);
-    } catch (e) { console.error(e); }
+    } catch (_) { /* 공개 이력의 일시적 조회 실패는 화면을 깨뜨리지 않음 */ }
     finally { setLoading(false); }
   }, [decision]);
 
@@ -330,7 +339,7 @@ function OrdersTab() {
     try {
       const r = await fetch(API('/api/kis-trading/orders/lifecycle?limit=150'));
       setRows(r.ok ? await r.json() : []);
-    } catch (e) { console.error(e); }
+    } catch (_) { /* 공개 주문 조회의 일시적 실패는 화면을 깨뜨리지 않음 */ }
     finally { setLoading(false); }
   }, []);
 
@@ -341,7 +350,7 @@ function OrdersTab() {
     try {
       const r = await fetch(API(`/api/kis-trading/orders/${orderId}`));
       setDetail(r.ok ? await r.json() : null);
-    } catch (e) { console.error(e); }
+    } catch (_) { /* 주문 상세 조회의 일시적 실패는 화면을 깨뜨리지 않음 */ }
     finally { setDetailLoading(false); }
   };
 
@@ -430,8 +439,8 @@ function LedgerTab() {
     setLoading(true);
     try {
       const r = await fetch(API('/api/kis-trading/cash-ledger?limit=200'));
-      setData(r.ok ? await r.json() : null);
-    } catch (e) { console.error(e); }
+      setData(r.ok ? await r.json() : (r.status === 401 ? { locked: true } : null));
+    } catch (_) { /* 보호 데이터는 로그인 후 표시 */ }
     finally { setLoading(false); }
   }, []);
 
@@ -440,7 +449,7 @@ function LedgerTab() {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '0.8rem' }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-        <div style={{ fontSize: '0.85rem' }}>현재 잔고: <strong style={{ color: 'var(--accent-purple)' }}>{fmtKrw(data?.current_balance)}</strong></div>
+        <div style={{ fontSize: '0.85rem' }}>현재 잔고: <strong style={{ color: 'var(--accent-purple)' }}>{data?.locked ? '🔒 「내 투자」 잠금 해제 후 표시' : fmtKrw(data?.current_balance)}</strong></div>
         <button onClick={load} style={{
           padding: '0.3rem 0.7rem', borderRadius: '6px', fontSize: '0.75rem', cursor: 'pointer',
           background: 'rgba(15,23,42,0.05)', border: '1px solid var(--glass-border)', color: 'var(--text-secondary)',
@@ -449,7 +458,7 @@ function LedgerTab() {
       {loading ? (
         <div style={{ color: 'var(--text-secondary)' }}>로딩 중...</div>
       ) : !data?.entries?.length ? (
-        <div className="glass-panel" style={{ padding: '2rem', textAlign: 'center', color: 'var(--text-secondary)' }}>원장 내역이 없습니다.</div>
+        <div className="glass-panel" style={{ padding: '2rem', textAlign: 'center', color: 'var(--text-secondary)' }}>{data?.locked ? '🔒 현금 원장은 「내 투자」 잠금 해제 후에만 볼 수 있습니다.' : '원장 내역이 없습니다.'}</div>
       ) : (
         <div className="glass-panel" style={{ overflow: 'clip' }}>
           <table className="premium-table">

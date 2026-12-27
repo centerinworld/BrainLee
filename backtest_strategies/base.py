@@ -41,7 +41,12 @@ def run_backtest(start_date: str, end_date: str,
                  take_profit: float = 0.25,
                  big_gate: float = None,
                  trail_big: float = -0.35,
-                 data_asof_ts: str = None) -> str:
+                 data_asof_ts: str = None,
+                 realism_off: bool = False,
+                 price_limit: bool = True, halt: bool = True,
+                 participation: bool = True, costs: bool = True,
+                 slippage_multiplier: float = 1.0,
+                 legacy_mode: bool = False) -> str:
     """
     run_id가 주어지면 해당 레코드(이미 DB에 존재)를 직접 업데이트.
     없으면 새 run_id를 생성하고 INSERT.
@@ -50,19 +55,14 @@ def run_backtest(start_date: str, end_date: str,
     effective_data_asof_ts = data_asof_ts or datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     run_name = run_name or f"백테스트 {start_date[:7]}~{end_date[:7]}"
 
-    if run_id is None:
-        run_id = str(uuid.uuid4())[:8]
-        conn = sqlite3.connect(DB_PATH, timeout=120)
-        conn.execute("""
-            INSERT INTO backtest_runs (run_id,name,strategy,start_date,end_date,per_stock,max_pos,status)
-            VALUES (?,?,'v4',?,?,?,?,'running')
-        """, (run_id, run_name, start_date, end_date, per_stock, max_positions))
-        conn.commit()
-    else:
-        # 이미 INSERT된 레코드 → 상태만 running으로 갱신
-        conn = sqlite3.connect(DB_PATH, timeout=120)
-        conn.execute("UPDATE backtest_runs SET status='running' WHERE run_id=?", (run_id,))
-        conn.commit()
+    run_id = run_id or str(uuid.uuid4())[:8]
+    conn = sqlite3.connect(DB_PATH, timeout=120)
+    conn.execute("""
+        INSERT INTO backtest_runs (run_id,name,strategy,start_date,end_date,per_stock,max_pos,status)
+        VALUES (?,?,'v4',?,?,?,?,'running')
+        ON CONFLICT (run_id) DO UPDATE SET status='running'
+    """, (run_id, run_name, start_date, end_date, per_stock, max_positions))
+    conn.commit()
 
     # 2026-07-18: 이 엔진은 run_spec 기록이 없어 trg_backtest_done_requires_spec에
     # 막혀 완료 불가였던 버그 수정. 최초에 "same_close 레거시"로 기록했으나 재검증 결과
@@ -355,6 +355,10 @@ def run_backtest(start_date: str, end_date: str,
             big_gate=big_gate, trail_big=trail_big,
             entry_blocked_dates=entry_blocked_dates,
             financial_provenance=financial_provenance,
+            realism_off=realism_off, price_limit=price_limit, halt=halt,
+            participation=participation, costs=costs,
+            slippage_multiplier=slippage_multiplier,
+            legacy_mode=legacy_mode,
         )
 
         # ── 종목명 매핑 ──────────────────────────────────────

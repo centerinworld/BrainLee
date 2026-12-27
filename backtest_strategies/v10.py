@@ -25,7 +25,7 @@ def run_backtest_v10(start_date: str, end_date: str,
                      max_positions: int = 10,
                      chart_confluence: bool = False,
                     run_name: str = None, run_id: str = None,
-                    data_asof_ts: str = None) -> str:
+                    data_asof_ts: str = None, legacy_mode: bool = False) -> str:
     return _run_generic_backtest(
         chart_confluence=chart_confluence,
         version='V10', signal_fn=_is_buy_v10,
@@ -38,6 +38,7 @@ def run_backtest_v10(start_date: str, end_date: str,
         max_new_per_month=999,       # 펀더멘탈 전략 — 월 한도 없음 (자연 필터)
         strategy_key='v10',
         data_asof_ts=data_asof_ts,
+        legacy_mode=legacy_mode,
         # sell_signal_fn=_sell_signal_v6,  # 피크반납 테스트: avg5 동일(7.2%), 기간별 분산 — 기본값 사용
     )
 

@@ -56,12 +56,22 @@ from backtest_strategies.v2 import run_backtest_v2
 from backtest_strategies.v5 import run_backtest_v5
 from backtest_strategies.v8 import run_backtest_v8
 from backtest_strategies.value import run_backtest_value
+from backtest_strategies.rank_accumulation import run_backtest_rank_accumulation
 
 
 # 확정 가격만(REVIEW_PLAN §25-2 ④): 재내보내는 전략 실행 함수 전부에 잠정 날짜 컷·요청 end 기록을 씌운다.
 from backtest_common import with_confirmed_end as _with_confirmed_end  # noqa: E402
+from btfix_engine_boundary import call as _btfix_call  # noqa: E402
 for _n in [n for n in list(globals()) if n.startswith("run_backtest")]:
-    globals()[_n] = _with_confirmed_end(globals()[_n])
+    _fn = _with_confirmed_end(globals()[_n])
+    def _make_btfix_wrapper(fn):
+        def _wrapped(*args, **kwargs):
+            return _btfix_call(fn, *args, **kwargs)
+        _wrapped.__name__ = getattr(fn, "__name__", "run_backtest")
+        _wrapped.__doc__ = getattr(fn, "__doc__", None)
+        _wrapped.__confirmed_end__ = getattr(fn, "__confirmed_end__", False)  # 바깥 래퍼가 표시를 지우지 않게
+        return _wrapped
+    globals()[_n] = _make_btfix_wrapper(_fn)
 del _n
 
 

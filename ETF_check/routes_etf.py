@@ -1,10 +1,13 @@
 import os
 import re
+import json
 import sqlite3
 import time
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from typing import Dict, Any, List
 from fastapi import APIRouter, HTTPException, Query
+
+from trading_calendar import is_kr_trading_day
 
 router = APIRouter(prefix="/api/etf-check", tags=["etf-check"])
 
@@ -24,6 +27,13 @@ def get_db_connection():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def _has_table(conn, table_name: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (table_name,),
+    ).fetchone() is not None
 
 
 def _safe_parse_dt(value: str | None) -> datetime | None:
@@ -51,8 +61,106 @@ def _tail_log_text(path: str, max_chars: int = 4000) -> str:
     except Exception:
         return ""
 
+
+def _completed_kr_trading_days_after(publication_date: date, as_of: date | None = None) -> int:
+    """Count completed KRX sessions after a late-evening publication.
+
+    The direct publication runs after the market close (22:05/03:05), so its
+    own trade date is never counted.  A session counts only from the next
+    calendar day: after ``publication_date`` and strictly before ``as_of``.
+    """
+    current = as_of or date.today()
+    if current <= publication_date:
+        return 0
+    cursor = publication_date + timedelta(days=1)
+    completed = 0
+    while cursor < current:
+        if is_kr_trading_day(cursor):
+            completed += 1
+        cursor += timedelta(days=1)
+    return completed
+
+
+def _direct_collection_status(conn, as_of: date | None = None) -> Dict[str, Any]:
+    """Return the health of the gated KRX/KIS pipeline.
+
+    ``collection_log`` belongs to the retired ETF Check collector and can
+    legitimately contain old errors after the direct pipeline has cut over.
+    Keep that history visible, but never let it override the current source.
+    """
+    try:
+        publication = conn.execute(
+            """
+            SELECT base_date, trade_date, status, universe_count,
+                   successful_etf_count, excepted_etf_count, scale_count,
+                   stock_count, positive_stock_count, price_count,
+                   market_cap_count, published_at
+            FROM etf_direct_stock_publication
+            ORDER BY base_date DESC
+            LIMIT 1
+            """
+        ).fetchone()
+        pdf = conn.execute(
+            """
+            SELECT base_date, status, universe_count, success_count,
+                   empty_count, error_count, is_complete, finished_at
+            FROM etf_pdf_full_run
+            WHERE is_complete=1
+            ORDER BY base_date DESC, run_id DESC
+            LIMIT 1
+            """
+        ).fetchone()
+        scale = conn.execute(
+            """
+            SELECT base_date, COUNT(*) AS row_count,
+                   SUM(CASE WHEN scale_factor > 0 AND nav > 0 THEN 1 ELSE 0 END) AS valid_count
+            FROM etf_scale_daily
+            GROUP BY base_date
+            ORDER BY base_date DESC
+            LIMIT 1
+            """
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return {"available": False, "status": "unavailable"}
+
+    publication_dt = _safe_parse_dt(publication[1]) if publication else None
+    publication_date = publication_dt.date() if publication_dt else None
+    completed_trading_days = (
+        _completed_kr_trading_days_after(publication_date, as_of)
+        if publication_date else None
+    )
+    publication_is_stale = (
+        publication is not None
+        and publication[2] == "published"
+        and completed_trading_days is not None
+        and completed_trading_days > 2
+    )
+    result = {
+        "available": bool(publication),
+        "status": (
+            "stale" if publication_is_stale
+            else "healthy" if publication and publication[2] == "published"
+            else "incomplete"
+        ),
+        "publication": dict(publication) if publication else None,
+        "pdf_run": dict(pdf) if pdf else None,
+        "scale_run": dict(scale) if scale else None,
+        "publication_trade_date": publication[1] if publication else None,
+        "completed_trading_days": completed_trading_days,
+    }
+    if publication:
+        result["base_date"] = publication[0]
+        result["coverage_ratio"] = round(
+            (publication[4] or 0) / max(publication[3] or 1, 1), 4
+        )
+    return result
+
 def format_row(r):
     d = dict(r)
+    if d.get('market_cap') is not None:
+        # etf_inclusion_daily.market_cap is stored in 억원; expose the screen
+        # contract as an integer so clients never render source decimals.
+        d['market_cap'] = int(round(float(d['market_cap'])))
     name = d.get('stock_name')
     if name:
         mapping = {
@@ -64,6 +172,33 @@ def format_row(r):
         if name in mapping:
             d['stock_name'] = mapping[name]
     return d
+
+
+def _price_change_sql(alias: str = "e", prior_alias: str = "prior", prior_column: str = "close") -> str:
+    """Calculate one-day change from canonical price history, schema-neutral."""
+    return f"""CASE
+        WHEN {alias}.current_price IS NOT NULL
+             AND {prior_alias}.{prior_column} IS NOT NULL AND {prior_alias}.{prior_column} > 0
+        THEN ROUND(({alias}.current_price - {prior_alias}.{prior_column}) * 100.0 / {prior_alias}.{prior_column}, 4)
+        ELSE NULL
+    END AS price_change_pct"""
+
+
+def _price_history_join(alias: str = "e") -> str:
+    return f"""LEFT JOIN price_history prior
+        ON prior.stock_code = {alias}.stock_code
+       AND prior.date = (
+           SELECT MAX(ph.date) FROM price_history ph
+           WHERE ph.stock_code = {alias}.stock_code
+             AND ph.date < {alias}.trade_date
+       )"""
+
+
+def _price_parts(conn) -> tuple[str, str]:
+    """(change_sql, price_join): ETF Check 의 독립 SQLite 사본에 price_history 가 없으면 등락률만 NULL 로 둔다."""
+    if _has_table(conn, "price_history"):
+        return _price_change_sql(), _price_history_join()
+    return "NULL AS price_change_pct", ""
 
 
 def _is_etf_change_anomaly(row: Dict[str, Any]) -> tuple[bool, str | None]:
@@ -210,6 +345,7 @@ def _find_comparable_previous_date(
     candidates: List[str],
     min_gap_days: int = 1,
     max_gap_days: int | None = None,
+    allow_last_available_gap: bool = False,
 ) -> tuple[str | None, Dict[str, Any] | None]:
     latest_profile = _daily_source_profile(conn, latest_date)
     if not latest_profile:
@@ -222,9 +358,13 @@ def _find_comparable_previous_date(
         prev_dt = _safe_parse_dt(prev_date)
         if latest_dt and prev_dt:
             gap_days = (latest_dt.date() - prev_dt.date()).days
-            if gap_days < min_gap_days or (max_gap_days is not None and gap_days > max_gap_days):
+            if gap_days < min_gap_days:
                 date_gap_rejected = True
                 continue
+            gap_over_limit = max_gap_days is not None and gap_days > max_gap_days
+        else:
+            gap_days = None
+            gap_over_limit = False
         prev_profile = _daily_source_profile(conn, prev_date)
         if not prev_profile:
             continue
@@ -256,7 +396,10 @@ def _find_comparable_previous_date(
             continue
         if overlap_ratio < MIN_COMPARISON_OVERLAP:
             continue
-        return prev_date, {
+        if gap_over_limit and not allow_last_available_gap:
+            date_gap_rejected = True
+            continue
+        quality = {
             "latest_profile": latest_profile,
             "previous_profile": prev_profile,
             "row_ratio": round(row_ratio, 3),
@@ -264,6 +407,13 @@ def _find_comparable_previous_date(
             "overlap_ratio": round(overlap_ratio, 3),
             "regime_break_detected": False,
         }
+        if gap_over_limit:
+            quality.update({
+                "date_gap_rejected": True,
+                "compare_with_last_available": True,
+                "gap_days": gap_days,
+            })
+        return prev_date, quality
     return None, {
         "latest_profile": latest_profile,
         "previous_profile": None,
@@ -278,8 +428,32 @@ def _find_comparable_previous_date(
 def get_etf_status() -> Dict[str, Any]:
     conn = get_db_connection()
     try:
+        secondary_status = None
+        try:
+            secondary_status = dict(conn.execute(
+                """SELECT collected_at, requested_base_date, source, attempted,
+                          succeeded, failed, partial, details_json
+                   FROM etf_secondary_run ORDER BY run_id DESC LIMIT 1"""
+            ).fetchone() or {})
+            if secondary_status.get("details_json"):
+                try:
+                    secondary_status["details"] = json.loads(secondary_status.pop("details_json"))
+                except (TypeError, ValueError):
+                    secondary_status["details"] = {"raw": secondary_status.pop("details_json")}
+            secondary_status["latest_snapshots"] = [dict(row) for row in conn.execute(
+                """SELECT source, status, COUNT(*) AS etf_count,
+                          MAX(reference_date) AS latest_reference_date,
+                          SUM(CASE WHEN coverage='full_candidate' THEN 1 ELSE 0 END) AS full_candidate_count
+                   FROM etf_secondary_snapshot
+                   WHERE observed_date=(SELECT MAX(observed_date) FROM etf_secondary_snapshot)
+                   GROUP BY source, status ORDER BY source, status"""
+            ).fetchall()]
+        except sqlite3.OperationalError:
+            # Older ETF sidecars do not have the advisory tables yet.
+            secondary_status = {"status": "not_initialized", "latest_snapshots": []}
         dates = get_available_dates(conn)
         latest_trade_date = dates[0] if dates else None
+        direct_status = _direct_collection_status(conn)
         latest_log = conn.execute(
             """
             SELECT run_date, started_at, finished_at, total_stocks, success, failed, status
@@ -333,7 +507,18 @@ def get_etf_status() -> Dict[str, Any]:
         issue_code = None
         issue_message = None
 
-        if "세션 만료" in scheduler_log or "세션 만료" in etf_log:
+        if direct_status.get("status") == "healthy":
+            # The legacy collection log may retain an old failure after the
+            # source cutover. It is historical context, not current health.
+            issue_code = None
+            issue_message = None
+        elif direct_status.get("status") == "stale":
+            issue_code = "stale_data"
+            issue_message = (
+                f"ETF 직접 파이프라인 최신 공개 기준일이 "
+                f"{direct_status.get('publication_trade_date')}로 오래되었습니다."
+            )
+        elif "세션 만료" in scheduler_log or "세션 만료" in etf_log:
             issue_code = "session_expired"
             issue_message = "ETF Check 로그인 세션이 만료되어 자동수집이 실패 중입니다."
         elif latest_run and latest_run.get("status") == "error":
@@ -355,6 +540,13 @@ def get_etf_status() -> Dict[str, Any]:
             "latest_run": latest_run,
             "latest_success_run": latest_success_run,
             "latest_snapshot": dict(latest_snapshot) if latest_snapshot else None,
+            "direct_pipeline": direct_status,
+            "secondary_sources": secondary_status,
+            "legacy_collection_log": {
+                "latest_run": latest_run,
+                "latest_success_run": latest_success_run,
+                "is_authoritative": False,
+            },
             "session_state": {
                 "exists": session_exists,
                 "updated_at": session_updated_at,
@@ -391,15 +583,22 @@ def get_tab1() -> Dict[str, Any]:
             return {"kospi": [], "kosdaq": [], "date": None}
 
         latest_date = dates[0]
+        # The ETF Check database is a standalone SQLite store.  Some deployed
+        # copies do not contain the primary application's price_history table;
+        # tab1 remains usable there, with its optional price-change field null.
+        has_price_history = _has_table(conn, "price_history")
+        change_sql = _price_change_sql() if has_price_history else "NULL AS price_change_pct"
+        price_join = _price_history_join() if has_price_history else ""
 
         def fetch_market(market_filter: str):
             query = f"""
                 SELECT e.stock_code, COALESCE(m.stock_name, e.stock_name) AS stock_name, e.etf_amount,
                        e.current_price,
                        e.market_cap, e.mktcap_ratio,
-                       NULL AS price_change_pct
+                       {change_sql}
                 FROM etf_inclusion_daily e
                 JOIN etf_stock_meta m ON e.stock_code = m.stock_code
+                {price_join}
                 WHERE e.trade_date = ?
                   AND {market_filter}
                 ORDER BY e.etf_amount DESC NULLS LAST
@@ -425,9 +624,15 @@ def get_tab2() -> Dict[str, Any]:
             return {"1d": [], "5d": [], "dates": dates}
         
         latest_date = dates[0]
+        change_sql, price_join = _price_parts(conn)
         date_1d, q1 = _find_comparable_previous_date(
             conn, latest_date, dates[1:2], max_gap_days=4
         )
+        if not date_1d and q1 and q1.get("date_gap_rejected"):
+            date_1d, q1 = _find_comparable_previous_date(
+                conn, latest_date, dates[1:2], max_gap_days=4,
+                allow_last_available_gap=True,
+            )
         date_5d, q5 = _find_comparable_previous_date(
             conn, latest_date, dates[5:6], min_gap_days=5, max_gap_days=12
         ) if len(dates) > 5 else (None, None)
@@ -440,7 +645,10 @@ def get_tab2() -> Dict[str, Any]:
                 "dates": {"latest": latest_date, "1d": None, "5d": None},
                 "quality": {
                     "issue": "comparison_unavailable",
-                    "message": "비교 가능한 직전 거래일 데이터가 없어 증감 비교를 중단했습니다.",
+                    "message": (
+                        f"직전 거래일({q1.get('previous_profile', {}).get('trade_date') if q1 else None})과 "
+                        f"최신 거래일({latest_date})의 데이터가 없거나 체계가 달라 비교를 중단했습니다."
+                    ),
                     "comparison_1d": q1,
                     "comparison_5d": q5,
                 },
@@ -519,6 +727,11 @@ def get_tab2() -> Dict[str, Any]:
                 "excluded_examples": (excluded_1d + excluded_5d)[:5],
                 "comparison_1d": q1,
                 "comparison_5d": q5,
+                "message": (
+                    f"최신 거래일 {latest_date}와 직전 사용 가능 거래일 {date_1d} 사이에 "
+                    f"{q1.get('gap_days')}일 공백이 있어 해당 거래일과 비교했습니다."
+                    if q1.get("compare_with_last_available") else None
+                ),
             },
         }
     finally:
@@ -603,15 +816,17 @@ def get_tab4() -> Dict[str, Any]:
             return {"top": [], "date": None}
         
         latest_date = dates[0]
+        change_sql, price_join = _price_parts(conn)
         
-        query = """
+        query = f"""
             SELECT e.stock_code, COALESCE(m.stock_name, e.stock_name) AS stock_name, e.etf_amount,
                    e.current_price,
                    e.market_cap,
                    (e.etf_amount / e.market_cap * 100) as calc_ratio,
-                   NULL AS price_change_pct
+                   {change_sql}
             FROM etf_inclusion_daily e
             LEFT JOIN etf_stock_meta m ON e.stock_code = m.stock_code
+            {price_join}
             WHERE e.trade_date = ?
               AND e.etf_amount IS NOT NULL AND e.market_cap IS NOT NULL AND e.market_cap > 0
               AND """ + ORDINARY_STOCK_FILTER + """
@@ -634,6 +849,7 @@ def search_stock_etf(q: str = Query(..., min_length=1, max_length=30)) -> Dict[s
             return {"rows": [], "date": None, "compare_date": None, "query": q.strip()}
 
         latest_date = dates[0]
+        change_sql, price_join = _price_parts(conn)
         compare_date = None
         if len(dates) > 5:
             compare_date, _ = _find_comparable_previous_date(
@@ -641,11 +857,11 @@ def search_stock_etf(q: str = Query(..., min_length=1, max_length=30)) -> Dict[s
             )
         needle = f"%{q.strip()}%"
 
-        query = """
+        query = f"""
             SELECT e.stock_code,
                    COALESCE(m.stock_name, e.stock_name) AS stock_name,
                    e.current_price,
-                   NULL AS price_change_pct,
+                   {change_sql},
                    e.market_cap,
                    e.etf_amount,
                    CASE
@@ -660,6 +876,7 @@ def search_stock_etf(q: str = Query(..., min_length=1, max_length=30)) -> Dict[s
                    END AS amount_diff
             FROM etf_inclusion_daily e
             JOIN etf_stock_meta m ON e.stock_code = m.stock_code
+            {price_join}
             LEFT JOIN etf_inclusion_daily prev
                    ON prev.stock_code = e.stock_code AND prev.trade_date = ?
                   AND COALESCE(prev.is_backfilled, 0)=0

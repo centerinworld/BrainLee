@@ -56,6 +56,7 @@ async def get_stock_bundle(code: str):
             stock_insight,
             estimated_performance,
             kiwoom_summary,
+            short_sell,
             disclosures,
             extra_signals,
             data_quality,
@@ -65,6 +66,7 @@ async def get_stock_bundle(code: str):
             revenue_mix,
             consensus_forecast,
             parent_vs_consolidated,
+            risk_signals,
         ) = await asyncio.gather(
             _fetch(client, f"{base}/api/dashboard/corporate-actions/{code}?days=730"),
             _fetch(client, f"{base}/api/extra-signals/chart/{code}"),
@@ -74,6 +76,7 @@ async def get_stock_bundle(code: str):
             _fetch(client, f"{base}/api/tenbagger/stock-insight/{code}"),
             _fetch(client, f"{base}/api/dashboard/estimated-performance/{code}"),
             _fetch(client, f"{base}/api/kiwoom/summary/{code}"),
+            _fetch(client, f"{base}/api/buy-candidates/short-sell/{code}"),
             _fetch(client, f"{base}/api/dashboard/disclosures/{code}"),
             _fetch(client, f"{base}/api/extra-signals/extra-signals/{code}"),
             _fetch(client, f"{base}/api/dashboard/data-quality/{code}"),
@@ -83,6 +86,7 @@ async def get_stock_bundle(code: str):
             _fetch(client, f"{base}/api/dashboard/revenue-mix/{code}"),
             _fetch(client, f"{base}/api/dashboard/consensus-forecast/{code}"),
             _fetch(client, f"{base}/api/dashboard/parent-vs-consolidated/{code}"),
+            _fetch(client, f"{base}/api/dashboard/risk-signals/{code}"),
         )
 
     return {
@@ -94,6 +98,7 @@ async def get_stock_bundle(code: str):
         "stock_insight":          stock_insight,
         "estimated_performance":  estimated_performance,
         "kiwoom_summary":         kiwoom_summary,
+        "short_sell":              short_sell,
         "disclosures":            disclosures,
         "extra_signals":          extra_signals,
         "data_quality":           data_quality,
@@ -103,6 +108,7 @@ async def get_stock_bundle(code: str):
         "revenue_mix":            revenue_mix,
         "consensus_forecast":     consensus_forecast,   # 예측치 전용 그룹 — 실제 재무표와 섞지 말 것(2026-10-10)
         "parent_vs_consolidated": parent_vs_consolidated,  # 연결 착시(본사 정체·자회사 성장) 구분(2026-10-11)
+        "risk_signals": risk_signals,
     }
 
 
@@ -262,7 +268,13 @@ def get_revenue_mix(code: str):
         extra_list = [{"year": y_, **{k: v for k, v in d.items()}} for y_, d in sorted(extra.items(), reverse=True)[:3]]
         div = [{"year": r[0], "dps": r[1], "total_bn": r[2], "yield_pct": r[3], "payout_pct": r[4]} for r in q(
             "SELECT fiscal_year, dps_krw, total_cash_div_bn, div_yield_pct, div_payout_pct FROM dart_dividends WHERE stock_code=? AND reprt_code='11011' AND fiscal_year>=2021 ORDER BY fiscal_year DESC", code)]
-        seg_y = q("SELECT MAX(fiscal_year) FROM biz_segment WHERE stock_code=? AND check_status IN ('ok','ok_gross','single_segment')", code)
+        # 실 부문(非[조정]) 중 음수 revenue 없는 연도만 표시 (내부거래 제거 행 오파싱 방지)
+        seg_y = q("""SELECT MAX(fiscal_year) FROM biz_segment
+                     WHERE stock_code=? AND check_status IN ('ok','ok_gross','single_segment')
+                       AND fiscal_year NOT IN (
+                           SELECT DISTINCT fiscal_year FROM biz_segment
+                           WHERE stock_code=? AND segment NOT LIKE '[조정]%%' AND revenue_krw < 0
+                       )""", code, code)
         segments = []
         if seg_y and seg_y[0][0]:
             segments = [{"segment": r[0], "revenue": r[1], "op_profit": r[2], "pct": r[3], "status": r[4], "report_type": r[5]} for r in q(

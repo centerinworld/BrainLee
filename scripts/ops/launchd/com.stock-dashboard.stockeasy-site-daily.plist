@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key><string>com.stock-dashboard.stockeasy-site-daily</string>
+	<key>ProcessType</key><string>Background</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/zsh</string>
+		<string>-c</string>
+		<string>cd /Volumes/Realtek_NVME/stock_dashboard/runtime &amp;&amp; PYTHONUNBUFFERED=1 PYTHONPATH=runtime_pg_bootstrap:. venv/bin/python3 -u scripts/research/stockeasy_site_daily.py &gt;&gt; logs/stockeasy_site_daily.log 2&gt;&amp;1</string>
+	</array>
+	<key>RunAtLoad</key><false/>
+	<key>StandardErrorPath</key><string>/tmp/launchd_stockeasy_site_daily.err</string>
+	<key>StartCalendarInterval</key>
+	<array>
+		<dict><key>Weekday</key><integer>1</integer><key>Hour</key><integer>16</integer><key>Minute</key><integer>50</integer></dict>
+		<dict><key>Weekday</key><integer>2</integer><key>Hour</key><integer>16</integer><key>Minute</key><integer>50</integer></dict>
+		<dict><key>Weekday</key><integer>3</integer><key>Hour</key><integer>16</integer><key>Minute</key><integer>50</integer></dict>
+		<dict><key>Weekday</key><integer>4</integer><key>Hour</key><integer>16</integer><key>Minute</key><integer>50</integer></dict>
+		<dict><key>Weekday</key><integer>5</integer><key>Hour</key><integer>16</integer><key>Minute</key><integer>50</integer></dict>
+	</array>
+</dict>
+</plist>

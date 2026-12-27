@@ -56,6 +56,21 @@ _CREATE_INDEXES = """
 CREATE INDEX IF NOT EXISTS idx_ph_code_date_close ON price_history(stock_code, date DESC, close);
 CREATE INDEX IF NOT EXISTS idx_su_code_base ON stock_universe(stock_code, base_date DESC, market_cap);
 """
+_BUY_CANDIDATES_SCHEMA_READY = False
+_BUY_CANDIDATES_SCHEMA_LOCK = threading.Lock()
+
+
+def _ensure_buy_candidates_schema(conn):
+    global _BUY_CANDIDATES_SCHEMA_READY
+    if _BUY_CANDIDATES_SCHEMA_READY:
+        return
+    with _BUY_CANDIDATES_SCHEMA_LOCK:
+        if _BUY_CANDIDATES_SCHEMA_READY:
+            return
+        conn.execute(_CREATE_TABLE)
+        conn.executescript(_CREATE_INDEXES)
+        conn.commit()
+        _BUY_CANDIDATES_SCHEMA_READY = True
 
 
 def _db():
@@ -277,6 +292,8 @@ def _build_auto_board() -> dict:
             item["why_buy_now"] = (intel.get("bull_points") or [None])[0] or (analyst_view.get("positive_themes") or [None])[0] or "후보 논리 보강 중"
             item["analysis_link_ready"] = True
             item["analysis_as_of"] = intel.get("analysis_as_of") or intel.get("price_date")
+            from price_freshness import annotate_candidate
+            item = annotate_candidate(conn, item)
             items.append(item)
 
         items.sort(
@@ -305,9 +322,7 @@ def _build_auto_board() -> dict:
 @router.get("")
 def get_buy_candidates():
     conn  = _db()
-    conn.execute(_CREATE_TABLE)
-    conn.executescript(_CREATE_INDEXES)
-    conn.commit()
+    _ensure_buy_candidates_schema(conn)
 
     rows = conn.execute(
         "SELECT id,stock_code,stock_name,mktcap,target_price,"
@@ -320,22 +335,23 @@ def get_buy_candidates():
         return []
 
     codes = [r[1] for r in rows if r[1]]
-    ph = ",".join("?" for _ in codes)
 
     # 현재가/직전가 배치 조회 (휴장일에도 최신 거래일 기준으로 계산 가능)
     price_map = {}
     if codes:
         q_price = f"""
-            WITH ranked AS (
-                SELECT stock_code, close,
-                       ROW_NUMBER() OVER (PARTITION BY stock_code ORDER BY date DESC) AS rn
+            WITH requested(stock_code) AS (VALUES {','.join('(?)' for _ in codes)})
+            SELECT requested.stock_code, latest.close, latest.rn
+            FROM requested
+            CROSS JOIN LATERAL (
+                SELECT close,
+                       ROW_NUMBER() OVER (ORDER BY date DESC) AS rn
                 FROM price_history
-                WHERE stock_code IN ({ph}) AND close > 0
-            )
-            SELECT stock_code, close, rn
-            FROM ranked
-            WHERE rn <= 2
-            ORDER BY stock_code, rn
+                WHERE stock_code = requested.stock_code AND close > 0
+                ORDER BY date DESC
+                LIMIT 2
+            ) AS latest
+            ORDER BY requested.stock_code, latest.rn
         """
         for sc, close, rn in conn.execute(q_price, codes).fetchall():
             slot = price_map.setdefault(sc, {"curr": 0.0, "prev": 0.0})
@@ -351,13 +367,16 @@ def get_buy_candidates():
     mktcap_map = {}
     if codes:
         q_mkt = f"""
-            WITH ranked AS (
-                SELECT stock_code, market_cap,
-                       ROW_NUMBER() OVER (PARTITION BY stock_code ORDER BY base_date DESC) AS rn
+            WITH requested(stock_code) AS (VALUES {','.join('(?)' for _ in codes)})
+            SELECT requested.stock_code, latest.market_cap
+            FROM requested
+            CROSS JOIN LATERAL (
+                SELECT market_cap
                 FROM stock_universe
-                WHERE stock_code IN ({ph}) AND market_cap > 0
-            )
-            SELECT stock_code, market_cap FROM ranked WHERE rn=1
+                WHERE stock_code = requested.stock_code AND market_cap > 0
+                ORDER BY base_date DESC
+                LIMIT 1
+            ) AS latest
         """
         for sc, mc in conn.execute(q_mkt, codes).fetchall():
             mktcap_map[sc] = mc
@@ -366,16 +385,18 @@ def get_buy_candidates():
     hist_map = {}
     if codes:
         q_hist = f"""
-            WITH ranked AS (
-                SELECT stock_code, close, volume, inst_net_buy, frn_net_buy, date,
-                       ROW_NUMBER() OVER (PARTITION BY stock_code ORDER BY date DESC) AS rn
+            WITH requested(stock_code) AS (VALUES {','.join('(?)' for _ in codes)})
+            SELECT requested.stock_code, latest.close, latest.volume,
+                   latest.inst_net_buy, latest.frn_net_buy, latest.date
+            FROM requested
+            CROSS JOIN LATERAL (
+                SELECT close, volume, inst_net_buy, frn_net_buy, date
                 FROM price_history
-                WHERE stock_code IN ({ph}) AND close > 0
-            )
-            SELECT stock_code, close, volume, inst_net_buy, frn_net_buy, date
-            FROM ranked
-            WHERE rn <= 270
-            ORDER BY stock_code, rn
+                WHERE stock_code = requested.stock_code AND close > 0
+                ORDER BY date DESC
+                LIMIT 270
+            ) AS latest
+            ORDER BY requested.stock_code, latest.date DESC
         """
         for row in conn.execute(q_hist, codes).fetchall():
             sc = row[0]
@@ -517,6 +538,9 @@ def delete_buy_candidate(stock_code: str):
 
 
 # ── GET /api/short-sell/{stock_code} ───────────────────────────
+# Market-data read only; the exact public gate is
+# /api/buy-candidates/short-sell/{stock_code}. The parent buy-candidates list
+# remains viewer-protected because it contains personal candidates.
 @router.get("/short-sell/{stock_code}")
 def get_short_sell(stock_code: str):
     conn = _db()

@@ -51,10 +51,24 @@ from typing import Any
 import db_compat
 from env_utils import BASE_DIR
 from fastapi import APIRouter, Query
+from signal_data_gate import read_series_preferred
 
 router = APIRouter()
 
 CACHE_PATH = BASE_DIR / "scratch" / "cherry_screener_cache.json"
+
+
+def _dilution_relation(conn: sqlite3.Connection) -> str:
+    """Use the current view when present, otherwise read the base ledger."""
+    try:
+        conn.execute("SELECT 1 FROM dilution_events_current LIMIT 1").fetchone()
+        return "dilution_events_current"
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return "dilution_events"
 
 
 def _avail_date(year: int, quarter: int) -> str:
@@ -121,9 +135,17 @@ def _build_quarterly_panel(conn: sqlite3.Connection) -> tuple[dict[str, list[tup
         by_quarter.setdefault(key, {})[r[3]] = r
     panel: dict[str, list] = {}
     for (code, y, q), variants in by_quarter.items():
-        pref = overrides.get(code, "CFS")
-        r_ni = variants.get(pref) or next(iter(variants.values()))
-        r_rev = variants.get("CFS") or r_ni
+        pref = str(overrides.get(code) or "CFS").upper()
+        if pref == "OFS":
+            # Explicit/configured OFS is authoritative: never borrow CFS NI.
+            r_ni = variants.get("OFS")
+        else:
+            r_ni = variants.get("CFS") or variants.get(None) or variants.get("OFS")
+        if r_ni is None:
+            continue
+        # Revenue is intentionally CFS-first for holding companies; OFS is used
+        # only when the period has no CFS row (the documented fallback order).
+        r_rev = variants.get("CFS") or variants.get(None) or r_ni
         ni = r_ni[4]
         rev = r_rev[5]
         # ⚠️ financial_data.cash에 음수값 다수 확인(2,484종목/16,730행, 2026-08-09) — 일부
@@ -147,23 +169,18 @@ def _find_stock_name(conn: sqlite3.Connection, stock_code: str) -> str:
 
 
 def _load_recent_financials(conn: sqlite3.Connection, stock_code: str) -> list[dict[str, Any]]:
-    rows = conn.execute(
-        """
-        SELECT year, quarter, revenue, operating_profit, net_income
-        FROM financial_data
-        WHERE stock_code=? AND is_annual=0 AND report_type='CFS'
-        ORDER BY year DESC, quarter DESC
-        LIMIT 6
-        """,
-        (stock_code,),
-    ).fetchall()
+    basis, rows = read_series_preferred(
+        conn, stock_code, is_annual=False, limit=6,
+        columns=("revenue", "operating_profit", "net_income"),
+    )
     return [
         {
-            "year": int(r[0]),
-            "quarter": int(r[1]),
-            "revenue_억": _safe_eok(r[2]),
-            "operating_profit_억": _safe_eok(r[3]),
-            "net_income_억": _safe_eok(r[4]),
+            "year": int(r["year"]),
+            "quarter": int(r["quarter"]),
+            "revenue_억": _safe_eok(r["revenue"]),
+            "operating_profit_억": _safe_eok(r["operating_profit"]),
+            "net_income_억": _safe_eok(r["net_income"]),
+            "report_basis": r["basis_used"],
         }
         for r in rows
     ]
@@ -235,10 +252,11 @@ def _load_recent_rd_signals(conn: sqlite3.Connection, stock_code: str) -> list[d
 
 
 def _load_recent_dilution_events(conn: sqlite3.Connection, stock_code: str) -> list[dict[str, Any]]:
+    relation = _dilution_relation(conn)
     rows = conn.execute(
-        """
+        f"""
         SELECT disclosed_at, event_type, dilution_pct, issue_amount, report_nm
-        FROM dilution_events
+        FROM {relation}
         WHERE stock_code=?
         ORDER BY disclosed_at DESC, id DESC
         LIMIT 6
@@ -663,8 +681,9 @@ def _compute_cherry_screener(min_mktcap: float = 300.0, max_mktcap: float = 3000
 
         # 희석위험 (turnaround-watch와 동일 쿼리 재사용)
         dilution_map: dict[str, list[str]] = {}
-        for r in conn.execute("""
-            SELECT stock_code, disclosed_at FROM dilution_events
+        dilution_relation = _dilution_relation(conn)
+        for r in conn.execute(f"""
+            SELECT stock_code, disclosed_at FROM {dilution_relation}
             WHERE event_type IN ('CB','BW','EB','RIGHTS')
               AND COALESCE(risk_amount_status, 'amount_confirmed') != 'not_amount_applicable'
         """):

@@ -30,6 +30,7 @@ import json
 import logging
 import re
 import sqlite3
+import fin_truth
 import sys
 import time
 from datetime import datetime, timezone
@@ -43,8 +44,30 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from api_rate_limiter import api_limiter
 from financial_profiles import append_pending_mismatch, get_profile
+from write_protection import safe_collector_update
+from scripts.review import da_evidence
 
 logger = logging.getLogger(__name__)
+
+
+def _db_is_annual_bool(value: int | bool) -> bool:
+    """Bind BOOLEAN ledger flags as Python bool for PostgreSQL."""
+    return bool(value)
+
+
+def _db_is_annual_numeric(value: int | bool) -> int:
+    """Bind NUMERIC snapshot flags as integer 0/1 for PostgreSQL."""
+    return 1 if bool(value) else 0
+
+
+def _remember_error(stats: dict, code: str, report_type: str, exc: BaseException, limit: int = 12) -> None:
+    """Keep a bounded, queryable summary of per-stock failures for the job ledger."""
+    types = stats.setdefault("error_types", {})
+    name = type(exc).__name__
+    types[name] = types.get(name, 0) + 1
+    samples = stats.setdefault("error_samples", [])
+    if len(samples) < limit:
+        samples.append({"code": str(code), "type": report_type, "error": f"{name}: {str(exc)[:160]}"})
 DB_PATH = Path(__file__).resolve().parent.parent / "stock.db"
 
 TOLERANCE_PCT = 0.03
@@ -65,6 +88,26 @@ REPORT_TYPE_PARAMS = {
     "OFS": "P",  # 별도재무제표
 }
 WCOMP_BASE = "https://wcomp.fnguide.com"
+FNGUIDE_PROVENANCE_VERSION = "wcomp_parser_v2_parent_preferred"
+_FX_REPORTING_CODES: set[str] = set()
+
+
+def _guard_collected_fx(code, year, quarter, report_type, field, value):
+    """Return value to write; only a confirmed raw-currency ValueError skips it."""
+    if str(code) not in _FX_REPORTING_CODES:
+        return value
+    try:
+        # Keep source_currency (and all raw/rate I/O it triggers) inside the guard boundary.
+        if fin_truth.source_currency(code, year, quarter, report_type) in (None, "KRW"):
+            return value
+        fin_truth.guard_fx_write(code, year, quarter, report_type, field, value, mode="raw_only", logger=logger)
+        return value
+    except ValueError as exc:
+        logger.warning("FX guard blocked cell; skipping value: %s", exc)
+        return None
+    except Exception as exc:  # guard infrastructure failure must not stop collection
+        logger.exception("FX guard error, value kept as collected: %s", exc)
+        return value
 
 
 # ─────────────────────────────────────────────────────────
@@ -208,7 +251,7 @@ def _get_dart_client():
         return _dart_client_cache
     try:
         from dart_key_manager import RotatingOpenDartReader
-        _dart_client_cache = RotatingOpenDartReader()
+        _dart_client_cache = RotatingOpenDartReader(quota_keys=["KEY1"])
     except Exception as e:
         logger.warning(f"[교차검증] DART 클라이언트 초기화 실패: {e}")
         return None
@@ -220,7 +263,7 @@ def _fetch_dart_annual(stock_code: str, report_type: str, year: int) -> Optional
     반환: {revenue, operating_profit, net_income, total_assets, total_equity} (원 단위)
     None: DART 실패 또는 쿼터 소진.
     """
-    if not api_limiter.wait("DART"):
+    if not api_limiter.wait("DART", quota_key="KEY1", caller="fnguide_financial_collector"):
         return None
 
     dart = _get_dart_client()
@@ -440,11 +483,12 @@ def compute_and_upsert_q4(
     annual_data: dict,
     quarterly_data: dict,  # {1: {...}, 2: {...}, 3: {...}}
 ) -> str:
-    """Q4 증분 = Annual - Q1 - Q2 - Q3 계산 후 DB UPSERT.
-    FnGuide 페이지의 Q4 컬럼은 누적/증분 혼용이 있으므로 직접 계산.
-    반환: 'inserted' | 'updated' | 'skipped'
-    """
-    q4_data: dict = {}
+    """D-6 Q4 writer; shared fin_truth policy, never annual-minus-Q1-Q2-Q3."""
+    from q4_d6_writer import build_q4
+    result = build_q4(conn, stock_code, year, report_type, raw_guard=True)
+    if result['status'] == 'updated': return 'updated'
+    if result['reason'] in ('Q3_RAW_MISSING', 'ANNUAL_OR_Q3_RAW_MISSING'): return 'skipped'
+    return 'skipped'
     for f in _Q4_FIELDS:
         ann_v = annual_data.get(f)
         q1_v  = quarterly_data.get(1, {}).get(f)
@@ -616,11 +660,30 @@ def _fnguide_val(row: Optional[dict], col: str) -> Optional[float]:
     return _parse_val(row.get(col))
 
 
+def _snapshot_annual_columns(header: list[dict]) -> dict[int, str]:
+    """Return one confirmed annual column per year.
+
+    Snapshot can contain the same annual label twice: the first column is the
+    historical annual actual and a later column is a restated/current-period
+    companion.  Overwriting by year silently selected the later column.
+    Keep the first non-estimate annual column deterministically.
+    """
+    out: dict[int, str] = {}
+    for h in header:
+        raw = str(h.get("YYMM", "")).strip()
+        if not re.fullmatch(r"20\d{2}/\d{2}", raw) or h.get("EP_CHK") == "E":
+            continue
+        year = int(raw[:4])
+        if year not in out:
+            out[year] = h["CD"]
+    return out
+
+
 def fetch_fnguide_eps_bps(stock_code: str) -> dict[int, dict[str, float]]:
     """
     wcomp.fnguide.com/CompanyInfo/Snapshot 임베디드 snpFinancial JSON에서 연도별 EPS/BPS 추출.
     (2026-08-09: 구 SVD_Main.asp 폐지로 신규 사이트 대응 재작성)
-    반환: {year: {"eps": float, "bps": float}}
+    반환: {year: {"eps": float, "bps": float, "roe": float}}
     단위: 원/주
     """
     url = f"{WCOMP_BASE}/CompanyInfo/Snapshot?cmp_cd={stock_code}"
@@ -638,16 +701,11 @@ def fetch_fnguide_eps_bps(stock_code: str) -> dict[int, dict[str, float]]:
 
     header = snp.get("header") or []
     data = snp.get("data") or []
-    ann_cols = {}
-    for h in header:
-        raw = str(h.get("YYMM", "")).strip()
-        # 2026-08-09 수정: "/12"만 인정하면 12월 결산이 아닌 회사가 전부 누락됨(위
-        # _fnguide_annual_cols와 동일 버그) — EP_CHK="E"(추정치)만으로 걸러내면 충분.
-        if re.fullmatch(r"20\d{2}/\d{2}", raw) and h.get("EP_CHK") != "E":
-            ann_cols[int(raw[:4])] = h["CD"]
+    ann_cols = _snapshot_annual_columns(header)
 
     eps_row = _fnguide_find_row(data, ["EPS"])
     bps_row = _fnguide_find_row(data, ["BPS"])
+    roe_row = _fnguide_find_row(data, ["ROE"])
 
     result: dict[int, dict[str, float]] = {}
     for y, col in ann_cols.items():
@@ -658,6 +716,9 @@ def fetch_fnguide_eps_bps(stock_code: str) -> dict[int, dict[str, float]]:
         v = _fnguide_val(bps_row, col)
         if v is not None:
             yvals["bps"] = v
+        v = _fnguide_val(roe_row, col)
+        if v is not None:
+            yvals["roe"] = v
         if yvals:
             result[y] = yvals
     return result
@@ -673,7 +734,8 @@ def fetch_fnguide_all(stock_code: str, report_type: str, annual_only: bool = Fal
     report_type: 'CFS'(연결) or 'OFS'(별도)
     반환 형태는 구버전과 동일하게 유지(save_snapshot/upsert_financial 등 하위 호환):
     {
-      'annual':   {year: {revenue, operating_profit, net_income, total_assets, total_equity,
+      'annual':   {year: {revenue, operating_profit, net_income, gross_profit, cost_of_sales,
+                          pretax_income, tax_expense, total_assets, total_equity,
                           cash, operating_cf, investing_cf, financing_cf, capex, cash_end,
                           depreciation}},
       'quarterly':{year: {quarter: {...}}},
@@ -690,6 +752,11 @@ def fetch_fnguide_all(stock_code: str, report_type: str, annual_only: bool = Fal
                "도급공사수익", "건설수익", "운임수익", "운송수익",
                "이자수익", "순이자이익", "수수료수익"]
     _OP_KW  = [*prof.get("op_profit_keywords", []), "영업이익(발표기준)", "영업이익"]
+    _GROSS_KW = ["매출총이익"]
+    _COST_KW = ["매출원가"]
+    _PRETAX_KW = ["법인세비용차감전계속사업이익", "법인세비용차감전순이익"]
+    _TAX_KW = ["법인세비용"]
+    _TAX_EXCL = ["차감전"]
     # 지배주주지분 순이익을 최우선(연결 전사 합계 "당기순이익"보다 먼저 매칭되도록
     # 키워드 우선순위로 강제 — 데이터 행 순서에 의존하지 않음, 2026-08-09 설계).
     _NI_KW  = [*prof.get("net_income_keywords", []),
@@ -732,6 +799,10 @@ def fetch_fnguide_all(stock_code: str, report_type: str, annual_only: bool = Fal
 
     rev_row = _fnguide_find_row(inc_d_y, _REV_KW)
     op_row  = _fnguide_find_row(inc_d_y, _OP_KW)
+    gross_row = _fnguide_find_row(inc_d_y, _GROSS_KW)
+    cost_row = _fnguide_find_row(inc_d_y, _COST_KW)
+    pretax_row = _fnguide_find_row(inc_d_y, _PRETAX_KW)
+    tax_row = _fnguide_find_row(inc_d_y, _TAX_KW, _TAX_EXCL)
     # 2026-08-09: DART측과 동일하게 "지배"+"순이익" AND매칭(비지배 제외)을 우선 시도 —
     # 순수 우선순위 키워드 목록만으로는 회사마다 다른 phrasing(예: LG화학 "지배주주에
     # 귀속되는 순이익"에는 "당기"가 없음)을 전부 나열하기 어려워, 놓치면 총계 "당기순이익"
@@ -759,6 +830,10 @@ def fetch_fnguide_all(stock_code: str, report_type: str, annual_only: bool = Fal
             ("revenue", _fnguide_val(rev_row, col)),
             ("operating_profit", _fnguide_val(op_row, col)),
             ("net_income", _fnguide_val(ni_row, col)),
+            ("gross_profit", _fnguide_val(gross_row, col)),
+            ("cost_of_sales", _fnguide_val(cost_row, col)),
+            ("pretax_income", _fnguide_val(pretax_row, col)),
+            ("tax_expense", _fnguide_val(tax_row, col)),
         ]:
             if v is not None:
                 ydata[key] = v * 1e8
@@ -788,7 +863,22 @@ def fetch_fnguide_all(stock_code: str, report_type: str, annual_only: bool = Fal
     # 다를 수 있어 별도로 찾음) ────────────────────────────────────────────────
     rev_row_q = _fnguide_find_row(inc_d_q, _REV_KW)
     op_row_q  = _fnguide_find_row(inc_d_q, _OP_KW)
-    ni_row_q  = _fnguide_find_row(inc_d_q, _NI_KW, _NI_EXCL)
+    gross_row_q = _fnguide_find_row(inc_d_q, _GROSS_KW)
+    cost_row_q = _fnguide_find_row(inc_d_q, _COST_KW)
+    pretax_row_q = _fnguide_find_row(inc_d_q, _PRETAX_KW)
+    tax_row_q = _fnguide_find_row(inc_d_q, _TAX_KW, _TAX_EXCL)
+    asset_row_q = _fnguide_find_row(bal_d_q, _ASSET_KW)
+    eq_row_q = _fnguide_find_row(bal_d_q, _EQ_KW, _EQ_EXCL)
+    # 분기 경로도 연간과 동일하게 지배주주 귀속 순이익을 우선 선택한다.
+    # 예전 분기 경로는 단순 키워드 순서에 의존해 전체 연결 순이익을
+    # 고를 수 있었고, 그 값은 TTM 입력으로 확정해서는 안 된다.
+    ni_row_q = next(
+        (r for r in inc_d_q
+         if "지배" in str(r.get("NAME") or "").replace(" ", "")
+         and "순이익" in str(r.get("NAME") or "").replace(" ", "")
+         and "비지배" not in str(r.get("NAME") or "").replace(" ", "")),
+        None,
+    ) or _fnguide_find_row(inc_d_q, _NI_KW, _NI_EXCL)
     op_cf_row_q  = _fnguide_find_row(cf_d_q, _OP_CF_KW)
     inv_cf_row_q = _fnguide_find_row(cf_d_q, _INV_CF_KW)
     fin_cf_row_q = _fnguide_find_row(cf_d_q, _FIN_CF_KW)
@@ -804,7 +894,19 @@ def fetch_fnguide_all(stock_code: str, report_type: str, annual_only: bool = Fal
             ("revenue", _fnguide_val(rev_row_q, col)),
             ("operating_profit", _fnguide_val(op_row_q, col)),
             ("net_income", _fnguide_val(ni_row_q, col)),
+            ("gross_profit", _fnguide_val(gross_row_q, col)),
+            ("cost_of_sales", _fnguide_val(cost_row_q, col)),
+            ("pretax_income", _fnguide_val(pretax_row_q, col)),
+            ("tax_expense", _fnguide_val(tax_row_q, col)),
         ]:
+            if v is not None:
+                qdata[key] = v * 1e8
+    for (yr, q), col in _fnguide_qtr_cols(bal_h_q).items():
+        if q == 4:
+            continue
+        qdata = quarterly.setdefault(yr, {}).setdefault(q, {})
+        for key, v in [("total_assets", _fnguide_val(asset_row_q, col)),
+                       ("total_equity", _fnguide_val(eq_row_q, col))]:
             if v is not None:
                 qdata[key] = v * 1e8
     for (yr, q), col in _fnguide_qtr_cols(cf_h_q).items():
@@ -821,6 +923,18 @@ def fetch_fnguide_all(stock_code: str, report_type: str, annual_only: bool = Fal
         ]:
             if v is not None:
                 qdata[key] = v * 1e8
+
+    # 숫자만 저장된 과거 스냅샷으로는 순이익 귀속 기준을 사후 판별할 수
+    # 없으므로, 새 스냅샷에는 파서 기준을 함께 보존한다.
+    provenance = {
+        "parser_version": FNGUIDE_PROVENANCE_VERSION,
+        "net_income_basis": "parent_preferred",
+    }
+    for ydata in annual.values():
+        ydata["_provenance"] = provenance
+    for ydata in quarterly.values():
+        for qdata in ydata.values():
+            qdata["_provenance"] = provenance
 
     _learned_names = {
         k: v["NAME"].strip() for k, v in [
@@ -849,6 +963,7 @@ def save_snapshot(
     fetched_at: str,
 ) -> int:
     """스냅샷 저장 후 row ID 반환 (교차검증에 사용)."""
+    is_annual = _db_is_annual_numeric(is_annual)
     raw_json = json.dumps(data, ensure_ascii=False)
     cur = conn.execute("""
         INSERT INTO financial_source_snapshot
@@ -860,12 +975,19 @@ def save_snapshot(
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'unverified',?)
         ON CONFLICT(stock_code, year, quarter, is_annual, report_type, data_source, fetched_at)
         DO UPDATE SET
-            revenue=excluded.revenue, operating_profit=excluded.operating_profit,
-            net_income=excluded.net_income, total_assets=excluded.total_assets,
-            total_equity=excluded.total_equity, cash=excluded.cash,
-            operating_cf=excluded.operating_cf, investing_cf=excluded.investing_cf,
-            financing_cf=excluded.financing_cf, capex=excluded.capex,
-            raw_data_json=excluded.raw_data_json
+            revenue=COALESCE(financial_source_snapshot.revenue, excluded.revenue),
+            operating_profit=COALESCE(financial_source_snapshot.operating_profit, excluded.operating_profit),
+            net_income=COALESCE(financial_source_snapshot.net_income, excluded.net_income),
+            eps=COALESCE(financial_source_snapshot.eps, excluded.eps),
+            bps=COALESCE(financial_source_snapshot.bps, excluded.bps),
+            total_assets=COALESCE(financial_source_snapshot.total_assets, excluded.total_assets),
+            total_equity=COALESCE(financial_source_snapshot.total_equity, excluded.total_equity),
+            cash=COALESCE(financial_source_snapshot.cash, excluded.cash),
+            operating_cf=COALESCE(financial_source_snapshot.operating_cf, excluded.operating_cf),
+            investing_cf=COALESCE(financial_source_snapshot.investing_cf, excluded.investing_cf),
+            financing_cf=COALESCE(financial_source_snapshot.financing_cf, excluded.financing_cf),
+            capex=COALESCE(financial_source_snapshot.capex, excluded.capex),
+            raw_data_json=COALESCE(financial_source_snapshot.raw_data_json, excluded.raw_data_json)
     """, (
         stock_code, year, quarter, is_annual, report_type, "fnguide", source_url,
         fetched_at,
@@ -905,6 +1027,10 @@ def upsert_financial(
     'inserted': 신규 삽입
     'skipped': 변경없음
     """
+    is_annual = _db_is_annual_bool(is_annual)
+    # Annual financial_data rows use the canonical DART convention quarter=4.
+    if is_annual:
+        quarter = 4
     # 2026-10-04: FnGuide 분기 열은 달력 분기 표기라 비12월 결산사의 DB 회계 키(fiscal_period)와 다르다 → 분기 행은 쓰지 않음
     try:
         import fiscal_period as _fp
@@ -915,6 +1041,19 @@ def upsert_financial(
     # FnGuide 표 행 오매칭 시 자산총계 대신 소액 구성항목이 들어오는 사례를 차단한다.
     # 원본 snapshot은 보존하되 운영 financial_data에는 명백히 모순된 BS 값을 쓰지 않는다.
     data = dict(data)
+    source_label = "fnguide"
+    if __import__("data_write_gate").fnguide_gate_enabled():
+        gate = __import__("data_write_gate")
+        ok, fixed, reason = gate.gate_financial_row(
+            conn, {"stock_code": stock_code, "year": year, "quarter": quarter,
+                   "is_annual": is_annual, "report_type": report_type,
+                   "data_source": "fnguide", "source_unit": "억원", **data}, enforce_fnguide=True)
+        if not ok:
+            gate.record_fnguide_reject("collectors/fnguide_financial_collector.py", {"stock_code": stock_code, "year": year, "quarter": quarter, "report_type": report_type, **data}, "row", None, reason, row_values=data)
+            logger.warning("FnGuide gate rejected %s/%sQ%s: %s", stock_code, year, quarter, reason)
+            return "skipped"
+        if fixed.get("data_source", "").endswith("+fnguide_eok"):
+            source_label = fixed["data_source"]
     assets = data.get("total_assets")
     equity = data.get("total_equity")
     if isinstance(assets, (int, float)) and isinstance(equity, (int, float)):
@@ -923,12 +1062,29 @@ def upsert_financial(
         if assets > 0 and abs(equity) > assets * 2:
             data["total_equity"] = None
 
-    existing = conn.execute("""
+    # Annual data historically exists as quarter=0 in many DART rows.  Prefer
+    # the canonical q4 row when both are present, but fill the q0 row rather
+    # than creating a duplicate when q4 is absent. Quarterly rows must retain
+    # their exact quarter; including q4 in this lookup would overwrite an
+    # annual row when a quarterly row is being collected.
+    lookup_sql = """
         SELECT id, revenue, operating_profit, net_income, eps, bps,
-               total_assets, total_equity
+               total_assets, total_equity, data_source
+        FROM financial_data
+        WHERE stock_code=? AND year=? AND quarter IN (4, 0) AND is_annual=? AND report_type=?
+        ORDER BY CASE WHEN quarter=4 THEN 0 ELSE 1 END
+        LIMIT 1
+    """ if is_annual else """
+        SELECT id, revenue, operating_profit, net_income, eps, bps,
+               total_assets, total_equity, data_source
         FROM financial_data
         WHERE stock_code=? AND year=? AND quarter=? AND is_annual=? AND report_type=?
-    """, (stock_code, year, quarter, is_annual, report_type)).fetchone()
+        LIMIT 1
+    """
+    lookup_params = (stock_code, year, is_annual, report_type) if is_annual else (
+        stock_code, year, quarter, is_annual, report_type
+    )
+    existing = conn.execute(lookup_sql, lookup_params).fetchone()
 
     fields = ["revenue", "operating_profit", "net_income", "eps", "bps",
               "total_assets", "total_equity"]
@@ -940,12 +1096,12 @@ def upsert_financial(
                 (stock_code, year, quarter, is_annual, report_type,
                  revenue, operating_profit, net_income, eps, bps,
                  total_assets, total_equity, data_source, created_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'fnguide',datetime('now'))
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'))
         """, (
             stock_code, year, quarter, is_annual, report_type,
             data.get("revenue"), data.get("operating_profit"), data.get("net_income"),
             data.get("eps"), data.get("bps"),
-            data.get("total_assets"), data.get("total_equity"),
+            data.get("total_assets"), data.get("total_equity"), source_label,
         ))
         return "inserted"
 
@@ -955,26 +1111,84 @@ def upsert_financial(
         if ext_val is None:
             continue
         db_val = existing[f]
-        if db_val is None or db_val == 0:
-            updates[f] = ext_val
-        elif override and not _close_match(db_val, ext_val):
+        if db_val is None:
             updates[f] = ext_val
 
     if updates:
-        updates["data_source"] = "fnguide"
-        sets = ", ".join(f"{k}=?" for k in updates)
-        vals = list(updates.values()) + [existing["id"]]
-        conn.execute(f"UPDATE financial_data SET {sets} WHERE id=?", vals)
-        return "overridden" if override else "fill_only"
+        result = safe_collector_update(conn, "financial_data", existing["id"], updates)
+        if not result.get("protected_fields"):
+            current_source = existing["data_source"]
+            provenance = source_label if str(current_source or "").startswith("fnguide") else (
+                f"{current_source}+fnguide_fill" if current_source and "+fnguide_fill" not in current_source else current_source
+            )
+            if result.get("updated") and provenance and provenance != current_source:
+                safe_collector_update(conn, "financial_data", existing["id"], {"data_source": provenance})
+        if result.get("protected_fields"):
+            return "protected_skipped"
+        return "fill_only" if result.get("updated") else "skipped"
 
-    # 값 변경 없어도 data_source는 fnguide로 마킹
-    conn.execute("UPDATE financial_data SET data_source='fnguide' WHERE id=?", (existing["id"],))
     return "skipped"
 
 
 # ─────────────────────────────────────────────────────────
 # cash_flow_data UPSERT
 # ─────────────────────────────────────────────────────────
+def _fnguide_allowed_cashflow_updates(updates: dict) -> dict:
+    """FnGuide validates CapEx; it must not write CapEx into the DART ledger."""
+    return {k: v for k, v in updates.items() if k not in {"capex", "capex_q"}}
+
+
+def _fnguide_fill_provenance(current_source, source_label: str = "fnguide"):
+    """Return the row provenance after a confirmed FnGuide cell fill."""
+    if str(current_source or "").startswith("fnguide"):
+        return source_label
+    if current_source and "+fnguide_fill" not in current_source:
+        return f"{current_source}+fnguide_fill"
+    return current_source
+
+
+def _guard_da_update(conn, row_id, stock_code, year, quarter, report_type,
+                     current_value, candidate_value, components=None, *, apply=False):
+    """FnGuide cannot promote an aggregate D&A value without components."""
+    if candidate_value is None or not components:
+        return {"updated": False, "reason": "da_evidence_required"}
+    cell = da_evidence.CellKey(str(stock_code).zfill(6), int(year), int(quarter),
+                               str(report_type), "depreciation_amortization")
+    result = da_evidence.guarded_update(
+        conn, "financial_data", row_id, field=cell.field, components=components,
+        current_value=current_value, candidate_value=candidate_value,
+        apply=apply, writer=__name__)
+    return result.get("write", result)
+
+
+def _fnguide_insert_cashflow_data(data: dict) -> dict:
+    """Apply the same CapEx write policy to new-row inserts."""
+    return _fnguide_allowed_cashflow_updates(dict(data))
+
+
+def _fnguide_standalone_cashflow_data(qdata: dict, quarter: int, qmap: dict) -> dict | None:
+    """Convert FnGuide YTD cash-flow fields only at the ledger write boundary.
+
+    FnGuide's quarterly cash-flow response is cumulative YTD.  Snapshots must
+    retain that raw payload because readers use it as their provenance.  The
+    canonical cash_flow_data row, however, stores standalone quarters.  A
+    delta is safe only when the immediately preceding quarter is present.
+    """
+    result = dict(qdata)
+    if quarter == 1:
+        return result
+    previous = qmap.get(quarter - 1)
+    if not previous:
+        logger.warning("FnGuide cash-flow quarter skipped: missing contiguous Q%s before Q%s", quarter - 1, quarter)
+        return None
+    for field in ("operating_cf", "investing_cf", "financing_cf", "capex", "depreciation"):
+        current_value = qdata.get(field)
+        previous_value = previous.get(field)
+        if current_value is not None and previous_value is not None:
+            result[field] = current_value - previous_value
+    return result
+
+
 def upsert_cashflow(
     conn: sqlite3.Connection,
     stock_code: str,
@@ -985,6 +1199,9 @@ def upsert_cashflow(
     data: dict,
     override: bool,
 ) -> str:
+    is_annual = _db_is_annual_bool(is_annual)
+    # cash_flow_data retains its established mixed annual convention; the live
+    # distribution is measured in DUPANN2 evidence before changing this writer.
     # 2026-10-04: FnGuide 분기 열은 달력 분기 표기라 비12월 결산사의 DB 회계 키(fiscal_period)와 다르다 → 분기 행은 쓰지 않음
     try:
         import fiscal_period as _fp
@@ -993,15 +1210,38 @@ def upsert_cashflow(
     except Exception:
         pass
     existing = conn.execute("""
-        SELECT id, operating_cf, investing_cf, financing_cf, capex, cash_end, depreciation
+        SELECT id, operating_cf, investing_cf, financing_cf, capex, cash_end, depreciation, data_source
         FROM cash_flow_data
         WHERE stock_code=? AND year=? AND quarter=? AND is_annual=? AND report_type=?
     """, (stock_code, year, quarter, is_annual, report_type)).fetchone()
 
     cf_fields = ["operating_cf", "investing_cf", "financing_cf", "capex", "cash_end", "depreciation"]
 
+    if __import__("data_write_gate").fnguide_gate_enabled():
+        gate = __import__("data_write_gate")
+        gate_payload = {
+            "stock_code": stock_code, "year": year, "quarter": quarter,
+            "is_annual": is_annual, "report_type": report_type,
+            "data_source": "fnguide", "source_unit": "억원", **data,
+        }
+        if existing is not None:
+            gate_payload["existing_data_source"] = existing["data_source"]
+        ok, fixed, reason = gate.gate_cashflow_row(conn, gate_payload, enforce_fnguide=True)
+        if not ok:
+            gate.record_fnguide_reject(
+                "collectors/fnguide_financial_collector.py", gate_payload,
+                "row", None, reason, row_values=data,
+            )
+            logger.warning("FnGuide cash-flow gate rejected %s/%sQ%s: %s", stock_code, year, quarter, reason)
+            return "skipped"
+        data = {k: fixed.get(k, v) for k, v in data.items()}
+
     if existing is None:
         if any(data.get(f) is not None for f in cf_fields):
+            safe_data = _fnguide_insert_cashflow_data(data)
+            for f in cf_fields:
+                if data.get(f) is not None and str(stock_code) in _FX_REPORTING_CODES:
+                    safe_data[f] = _guard_collected_fx(stock_code, year, quarter, report_type, f, data[f])
             conn.execute("""
                 INSERT INTO cash_flow_data
                     (stock_code, year, quarter, is_annual, report_type,
@@ -1011,9 +1251,9 @@ def upsert_cashflow(
                 VALUES (?,?,?,?,?,?,?,?,?,?,?,'fnguide',datetime('now'))
             """, (
                 stock_code, year, quarter, is_annual, report_type,
-                data.get("operating_cf"), data.get("investing_cf"),
-                data.get("financing_cf"), data.get("capex"),
-                data.get("cash_end"), data.get("depreciation"),
+                safe_data.get("operating_cf"), safe_data.get("investing_cf"),
+                safe_data.get("financing_cf"), safe_data.get("capex"),
+                safe_data.get("cash_end"), safe_data.get("depreciation"),
             ))
             return "inserted"
         return "skipped"
@@ -1024,20 +1264,27 @@ def upsert_cashflow(
         if ext_val is None:
             continue
         db_val = existing[f]
-        if db_val is None or db_val == 0:
-            updates[f] = ext_val
-        elif override and not _close_match(db_val, ext_val):
+        if db_val is None:
             updates[f] = ext_val
 
+    updates = _fnguide_allowed_cashflow_updates(updates)
     if updates:
-        updates["data_source"] = "fnguide"
-        sets = ", ".join(f"{k}=?" for k in updates)
-        vals = list(updates.values()) + [existing["id"]]
-        conn.execute(f"UPDATE cash_flow_data SET {sets} WHERE id=?", vals)
-        return "overridden" if override else "fill_only"
+        if str(stock_code) in _FX_REPORTING_CODES:
+            for f, value in list(updates.items()):
+                if f in cf_fields:
+                    checked = _guard_collected_fx(stock_code, year, quarter, report_type, f, value)
+                    if checked is None:
+                        updates.pop(f, None)
+        result = safe_collector_update(conn, "cash_flow_data", existing["id"], updates)
+        if result.get("updated") and not result.get("protected_fields"):
+            current_source = existing["data_source"]
+            provenance = _fnguide_fill_provenance(current_source)
+            if provenance and provenance != current_source:
+                safe_collector_update(conn, "cash_flow_data", existing["id"], {"data_source": provenance})
+        if result.get("protected_fields"):
+            return "protected_skipped"
+        return "fill_only" if result.get("updated") else "skipped"
 
-    # 값 변경 없어도 data_source는 fnguide로 마킹
-    conn.execute("UPDATE cash_flow_data SET data_source='fnguide' WHERE id=?", (existing["id"],))
     return "skipped"
 
 
@@ -1054,6 +1301,15 @@ def run(
     cross_validate: bool = True,
 ) -> dict:
     conn = _conn()
+    global _FX_REPORTING_CODES
+    try:
+        _FX_REPORTING_CODES = {str(r[0]) for r in conn.execute(
+            "SELECT stock_code FROM stock_collection_config WHERE config_key='fs_quirk:reporting_currency'"
+        ).fetchall()}
+        logger.info("Loaded %d FX reporting codes for collector guard", len(_FX_REPORTING_CODES))
+    except Exception as exc:
+        _FX_REPORTING_CODES = set()
+        logger.warning("Could not load FX reporting codes; continuing without FX guard: %s", exc)
 
     # 코스피·코스닥 보통주 (ETF/ETN 제외)
     # 우선순위: ① FnGuide 스냅샷이 없는 종목 → ② stale_days 초과된 종목 → ③ 나머지
@@ -1080,13 +1336,15 @@ def run(
               AND COALESCE(su.stock_type,'보통주') = '보통주'
               AND COALESCE(su.stock_name,'') NOT LIKE '%ETF%'
               AND COALESCE(su.stock_name,'') NOT LIKE '%ETN%'
-              AND su.stock_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'
+              AND LENGTH(su.stock_code)=6
             GROUP BY su.stock_code
             {having_sql}
             ORDER BY has_snapshot DESC, last_fetched ASC NULLS LAST, su.stock_code
             LIMIT ?
         """, having_params + (limit,)).fetchall()
     ]
+    codes = [str(code).upper() for code in codes
+             if re.fullmatch(r"[0-9A-Z]{6}", str(code or "").upper())]
 
     # 2026-09-26 (사용자 결정): FnGuide 값으로 기존 값을 덮어쓰는 --override는 금융업 종목에만 적용(비금융은 DART 기준 유지, 빈 값 채움만).
     fin_codes = {r[0] for r in conn.execute(
@@ -1104,6 +1362,7 @@ def run(
         "q4_computed": 0,
         "eps_bps_updated": 0,
         "errors": 0,
+        "protected_skipped": 0,
     }
 
     for i, code in enumerate(codes, 1):
@@ -1130,6 +1389,8 @@ def run(
                     # financial_data UPSERT
                     fs_res = upsert_financial(conn, code, yr, 0, 1, rt, ydata, override)
                     cf_res = upsert_cashflow(conn, code, yr, 0, 1, rt, ydata, override)
+                    if fs_res == "protected_skipped" or cf_res == "protected_skipped":
+                        stats["protected_skipped"] += 1
 
                     if fs_res == "inserted":
                         stats["annual_inserted"] += 1
@@ -1154,8 +1415,13 @@ def run(
                         if not qdata or q == 4:
                             continue  # Q4는 직접 계산으로 처리
                         save_snapshot(conn, code, yr, q, 0, rt, source_url, qdata, fetched_at)
-                        upsert_financial(conn, code, yr, q, 0, rt, qdata, override)
-                        upsert_cashflow(conn, code, yr, q, 0, rt, qdata, override)
+                        fs_q_res = upsert_financial(conn, code, yr, q, 0, rt, qdata, override)
+                        cf_data = _fnguide_standalone_cashflow_data(qdata, q, qmap)
+                        if cf_data is None:
+                            continue
+                        cf_q_res = upsert_cashflow(conn, code, yr, q, 0, rt, cf_data, override)
+                        if fs_q_res == "protected_skipped" or cf_q_res == "protected_skipped":
+                            stats["protected_skipped"] += 1
 
                     # Q4 재계산: Annual이 있고 Q1~Q3가 모두 있을 때
                     for yr, ydata in annual_data.items():
@@ -1169,8 +1435,13 @@ def run(
             except Exception as e:
                 logger.warning(f"{code} {rt}: {e}")
                 stats["errors"] += 1
+                # 12-03: exit_code=1 만 원장에 남고 예외 내용은 경고 로그로 사라져
+                # 'FnGuide재무 failed'(12-01~03 매일)의 원인을 알 수 없었다.
+                _remember_error(stats, code, rt, e)
 
-        # EPS/BPS: SVD_Main.asp에서 종목당 1회 수집 (CFS 연간 레코드에만 적용)
+        # EPS/BPS: Snapshot에서 종목당 1회 수집 (CFS 연간 레코드에만 적용).
+        # Snapshot의 ROE도 반환되지만, 원장 자동 덮어쓰기는 하지 않고
+        # read-only reconciliation에서만 외부 비교값으로 사용한다.
         try:
             conn.commit()
             eps_bps = fetch_fnguide_eps_bps(code)
@@ -1196,6 +1467,18 @@ def run(
 
     conn.commit()
     conn.close()
+    try:
+        from collection_health import record_collection_outcome
+        record_collection_outcome(
+            "FnGuide재무", attempted=len(codes), inserted=stats["annual_inserted"],
+            status="success" if stats["errors"] == 0 else "failed",
+            details={"updated": stats["annual_updated"], "protected_skipped": stats["protected_skipped"],
+                     "errors": stats["errors"], "error_samples": stats.get("error_samples", []),
+                     "error_types": stats.get("error_types", {})},
+            exit_code=0 if stats["errors"] == 0 else 1,
+        )
+    except Exception as exc:
+        logger.warning("collection health recording failed: %s", exc)
     return stats
 
 

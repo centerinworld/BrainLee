@@ -5,7 +5,7 @@
       조정 항목은 주석의 '영업에서 창출된 현금흐름' 표(조정 항목 나열)에 있다. 원천: data_raw/dart_doc/<code>/<FY>_<rcept>.zip (2021~2025).
 표 식별: '감가상각비' 행이 있고 법인세비용·이자/금융 행이 함께 있는 조정 항목 표(현금흐름표 본체 또는 주석), 손익 표·판관비 명세는 배제.
   (10-13 대조 시험: 조정 특징 행만으로 식별했더니 판관비 명세가 있는 손익 표를 잡아 확정 값의 39%가 fnltt 원문과 달랐다 → 배제 조건 추가. 정확도는 fnltt 현금흐름표 행이 있는 칸으로 대조한다.)
-감가상각 값 = 표 안에서 이름에 '감가상각'이 들어가는 행들의 합(무형·대손·상각후원가 제외) — FnGuide 2023~24 대조 78.2%(한 행은 후보 있는 칸 기준 57.7%)로 정한 정의. 본문 표 값은 76.5%(861칸) — verify_depreciation_definition_20261013.py 참조.
+감가상각 값 = C14 공통 계정 규칙에 맞는 행들의 합(자산군 상각 포함, 무형·대손·상각후원가 등 제외) — verify_depreciation_definition_20261013.py 참조.
 연결/별도: 한 보고서에 연결 주석과 별도 주석이 순서대로 있다 — 표가 둘 이상이면 첫 번째=연결, 마지막=별도, 하나뿐이면 연결 회사는 연결, 별도 전용 회사는 별도.
 확정 조건: 같은 회사의 다음 해 보고서 전기 열 값과 일치(두 보고서 일치) — 일치하지 않으면 후보로만 둔다.
 """
@@ -28,6 +28,12 @@ sys.path.insert(0, str(ROOT / "collectors"))
 from db_compat import connect_primary_db  # noqa: E402
 import fin_norm as fn  # noqa: E402
 from dart_product_mix_collector import parse_html_table_grid  # noqa: E402
+from reporting_currency_guard import (  # noqa: E402
+    decisions_from_connection,
+    depreciation_held_codes,
+    summary_line,
+)
+from depreciation_rules import is_depreciation_account  # noqa: E402
 
 RAW = Path("/Volumes/Realtek_NVME/stock_dashboard/data_raw/dart_doc")
 OUT = ROOT / "research_outputs" / "financial_rereview_20261002"
@@ -58,12 +64,17 @@ def load_main(path):
     return z.read(max(z.namelist(), key=lambda n: z.getinfo(n).file_size)).decode("utf-8", "ignore")
 
 
+def _is_dep_label(lab):
+    """2026-10-21: '감가상각' 문자열만 보면 '사용권자산상각비' 등 '감가'가 빠진 표기를 놓친다(align_depreciation_annual_20261013.py와 동일 규칙)."""
+    return is_depreciation_account(lab)
+
+
 def dep_rows(text):
     """조정 항목 표에서 (당기, 전기) 감가상각비 후보 리스트(문서 순서). 단위는 원으로 환산."""
     out = []
     for m in re.finditer(r"<TABLE.*?</TABLE>", text, re.S | re.I):
         tb = m.group()
-        if "감가상각비" not in tb:
+        if not any(_is_dep_label(lab) for lab in re.findall(r"<TD[^>]*>(.*?)</TD>", tb, re.S | re.I)):
             continue
         grid = [r for r in parse_html_table_grid(tb) if r]
         labs = [re.sub(r"\s", "", r[0]) for r in grid if r]
@@ -81,7 +92,7 @@ def dep_rows(text):
         cur = prior = None
         for r in grid:
             lab = re.sub(r"\s", "", r[0])
-            if "감가상각" in lab and not re.search(r"무형|대손|상각후원가", lab):
+            if _is_dep_label(lab):
                 vals = [v for v in (num(c) for c in r[1:]) if v is not None]
                 if vals:
                     cur = (cur or 0) + abs(vals[0]) * u
@@ -106,16 +117,28 @@ def pick(rows, fs, report_type):
     return rows[0] if fs == "CFS" else rows[-1]
 
 
+def fx_held(conn):
+    """Return every dynamically configured foreign-reporting stock that must be held."""
+    return depreciation_held_codes(decisions_from_connection(conn))
+
+
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("--limit", type=int, default=0); ap.add_argument("--years", default="2021-2022")
     ap.add_argument("--emit-reviewed", action="store_true", help="두 보고서 일치 + DB와 다른 칸을 apply_reviewed_cells 입력 CSV로")
     a = ap.parse_args()
     y0, y1 = map(int, a.years.split("-"))
     conn = connect_primary_db(timeout=300, readonly=True)
+    decisions = decisions_from_connection(conn)
+    held = depreciation_held_codes(decisions)
+    print(summary_line(decisions))
+    print(f"보고통화 보류 {len(held)}종목 — 본문 파싱 대상에서 제외")
     cells = conn.execute("SELECT stock_code, year, report_type, depreciation FROM cash_flow_data WHERE is_annual AND quarter IN (0,4) AND depreciation IS NOT NULL AND year BETWEEN ? AND ? GROUP BY 1,2,3,4", (y0, y1)).fetchall()
     cache, st, out = {}, collections.Counter(), []
     n = 0
     for code, y, fs, v in cells:
+        if code in held:
+            st["보고통화 보류"] += 1
+            continue
         rfs = fn.effective_fs(code, y, fs)
         if fn._extract(code, y, 0, rfs, "thstrm_amount").get("depreciation") is not None or fn._extract(code, y + 1, 0, rfs, "frmtrm_amount").get("depreciation") is not None:
             continue

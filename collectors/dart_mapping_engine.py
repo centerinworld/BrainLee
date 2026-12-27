@@ -65,6 +65,7 @@ DEFAULT_ACCOUNT_ID_MAP = {
     "ifrs-full_PurchaseOfPropertyPlantAndEquipment":             "capex",
     "ifrs-full_PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities": "capex",
     "dart_PurchaseOfOtherPropertyPlantAndEquipment":             "capex",  # KT/비표준 PP&E
+    "dart_PurchaseOfFinanceLeaseAssets":                         "capex",  # separately disclosed lease asset acquisition
     "ifrs-full_PurchaseOfIntangibleAssets":                      "capex",
     "ifrs-full_PurchaseOfIntangibleAssetsClassifiedAsInvestingActivities": "capex",
 

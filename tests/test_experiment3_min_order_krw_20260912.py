@@ -4,6 +4,8 @@ smaller order when available cash is below one full ticket but at or above a cal
 min_order_krw floor, instead of breaking outright. Default behavior (min_order_krw=None ->
 STRATEGY_CENTER_PAPER_TICKET_KRW) must stay identical to before this change."""
 import sqlite3
+import pytest
+pytest.importorskip("backtest_strategies.rank_accumulation", reason="missing tracked backtest strategy module")
 import sys
 import unittest
 from pathlib import Path

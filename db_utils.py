@@ -27,6 +27,18 @@ def connect_stock_db(
     WAL, and file-lock options remain available only for fallback deployments.
     """
     from config import IS_POSTGRES
+    # BT-FIX replays are file-sink/run-set isolated.  Every primary connection
+    # must be read-only even when a legacy caller omitted readonly=True.
+    from btfix_runsets import is_allowed
+    btfix_active = bool(os.environ.get("BT_FILE_SINK_DIR")) or is_allowed(os.environ.get("BT_RUN_SET_ID"))
+    if not btfix_active:
+        try:
+            from btfix_engine_boundary import current
+            btfix_active = bool(current())
+        except (ImportError, AttributeError):
+            btfix_active = False
+    if btfix_active:
+        readonly = True
 
     if IS_POSTGRES:
         # Lazy import avoids the db_compat -> db_utils fallback import cycle.

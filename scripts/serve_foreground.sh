@@ -21,6 +21,8 @@ mkdir -p "$LOG_DIR"
 # collectors) routes only the canonical stock.db path to PostgreSQL. Separate
 # application databases such as employment.db and hs_trade_lab.db stay SQLite.
 export PYTHONPATH="$PG_BOOTSTRAP${PYTHONPATH:+:$PYTHONPATH}"
+# Approved fail-closed guard for all backend/scheduler FnGuide callers.
+export FNGUIDE_WRITE_GATE=1
 
 cleanup() {
   trap - INT TERM EXIT

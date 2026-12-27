@@ -78,6 +78,49 @@ class IntegrityTests(unittest.TestCase):
     def test_ingestion_checks_right_seam(self):
         self.add('2026-01-05',100)
         self.assertFalse(gate_price_batch(self.c,'005930',[('2026-01-02',20,20,20,20,10)],'test',today='2026-01-06'))
+
+    def test_liquidation_trading_allows_official_limit_break(self):
+        self.c.execute('''CREATE TABLE security_status_interval(
+            stock_code TEXT,start_date TEXT,end_date TEXT,status TEXT)''')
+        self.c.execute("INSERT INTO security_status_interval(stock_code,start_date,end_date,status) VALUES(?,?,?,?)",
+                       ('004415','2026-01-05',None,'LIQUIDATION_TRADING'))
+        self.add('2026-01-02',100,code='004415')
+        self.assertTrue(gate_price_batch(self.c,'004415',
+            [('2026-01-02',100,100,100,100,100),
+             ('2026-01-05',40,40,40,40,100)],'krx',today='2026-01-06'))
+
+    def test_liquidation_trading_allows_historical_fill_without_overlap(self):
+        self.c.execute('''CREATE TABLE security_status_interval(
+            stock_code TEXT,start_date TEXT,end_date TEXT,status TEXT)''')
+        self.c.execute("INSERT INTO security_status_interval VALUES(?,?,?,?)",
+                       ('279060','2026-01-05','2026-01-05','LIQUIDATION_TRADING'))
+        self.add('2026-01-02',100,code='279060')
+        self.assertTrue(gate_price_batch(self.c,'279060',
+            [('2026-01-05',7,7,3,3,100)],'krx',today='2026-01-06'))
+
+    def test_unexplained_limit_break_remains_blocked(self):
+        self.add('2026-01-02',100)
+        self.assertFalse(gate_price_batch(self.c,'005930',
+            [('2026-01-05',40,40,40,40,100)],'krx',today='2026-01-06'))
+
+    def test_confirmed_base_price_reset_allows_limit_break(self):
+        self.c.execute('''CREATE TABLE security_status_interval(
+            stock_code TEXT,start_date TEXT,end_date TEXT,status TEXT)''')
+        self.c.execute("INSERT INTO security_status_interval VALUES(?,?,?,?)",
+                       ('005930','2026-01-05','2026-01-05','BASE_PRICE_RESET',))
+        self.add('2026-01-02',100)
+        self.assertTrue(gate_price_batch(self.c,'005930',
+            [('2026-01-02',100,100,100,100,10),
+             ('2026-01-05',40,40,40,40,100)],'krx',today='2026-01-06'))
+
+    def test_base_price_reset_is_point_in_time(self):
+        self.c.execute('''CREATE TABLE security_status_interval(
+            stock_code TEXT,start_date TEXT,end_date TEXT,status TEXT)''')
+        self.c.execute("INSERT INTO security_status_interval VALUES(?,?,?,?)",
+                       ('005930','2026-01-05','2026-01-05','BASE_PRICE_RESET',))
+        self.add('2026-01-02',100)
+        self.assertFalse(gate_price_batch(self.c,'005930',
+            [('2026-01-06',40,40,40,40,100)],'krx',today='2026-01-07'))
     def test_ingestion_matching_overlap_allowed(self):
         self.add('2026-01-02',100)
         self.assertTrue(gate_price_batch(self.c,'005930',[('2026-01-02',100,100,100,100,10),('2026-01-05',102,102,102,102,10)],'test',today='2026-01-06'))

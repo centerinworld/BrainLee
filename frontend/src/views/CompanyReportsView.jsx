@@ -167,13 +167,26 @@ function SectorSpecificSection({ content, templateKind }) {
         )}
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
           {content.peer_members.map((p) => (
-            <span key={p.stock_code} style={{
-              fontSize: '12px', padding: '2px 8px', borderRadius: '999px',
-              background: p.stock_code === content._self_code ? 'var(--primary-soft)' : 'var(--surface-2)',
-              color: 'var(--text)', border: '1px solid var(--line)',
-            }}>{p.stock_name}{p.status === 'inferred' ? ' (추정)' : ''}</span>
+            <span
+              key={p.stock_code}
+              title={p.evidence_source || undefined}
+              style={{
+                fontSize: '12px', padding: '2px 8px', borderRadius: '999px',
+                background: p.stock_code === content._self_code ? 'var(--primary-soft)' : 'var(--surface-2)',
+                color: 'var(--text)', border: '1px solid var(--line)',
+              }}
+            >
+              {p.stock_name}
+              {p.status === 'inferred' ? ' (추정)' : p.provisional ? ' (리포트 근거·잠정)' : ''}
+            </span>
           ))}
         </div>
+        {content.peer_members.some((p) => p.provisional) && (
+          <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '0.4rem' }}>
+            "(리포트 근거·잠정)" 표시 종목은 DART 제품명이 아니라 애널리스트 리포트 본문
+            서술로 분류됐다 — 사용자 재확인 전까지 잠정이다.
+          </div>
+        )}
       </SectionCard>
     );
   }

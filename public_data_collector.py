@@ -64,6 +64,7 @@ DB_PATH = Path("/Volumes/Realtek_NVME/stock_dashboard/runtime/stock.db")
 # ── API 설정 ──────────────────────────────────────────────────────
 BASE_URL    = "https://apis.data.go.kr/1160100/service/GetStockSecuritiesInfoService"
 KRX_BASE    = "https://apis.data.go.kr/1160100/service/GetKrxListedInfoService"
+KRX_OPENAPI_BASE = "https://data-dbg.krx.co.kr/svc/apis"
 DART_BASE   = "https://opendart.fss.or.kr/api"
 LEND_BASE   = "https://apis.data.go.kr/1160100/service/GetStocLendBorrInfoService"
 
@@ -458,37 +459,50 @@ def collect_listed_company(conn, bas_dt: str) -> int:
     것을 실측 확인(listed_company_info는 애초에 0행) — 매주 월요일 07:00마다
     헛되이 API 왕복만 반복 중이었음. 서비스가 복구되면 아래 return 0 줄만 지우면 됨.
     """
-    logger.debug(f"[기업정보] {bas_dt} 스킵(GetKrxListedInfoService 죽은 API, 실측 0행 확인)")
-    return 0
-
     logger.info(f"[기업정보] {bas_dt} 수집 시작")
     items = _api_call(
         f"{KRX_BASE}/getItemInfo",
         {"basDt": bas_dt},
     )
     if not items:
+        import config as _config
+        items = []
+        for path in ("sto/stk_isu_base_info", "sto/ksq_isu_base_info"):
+            try:
+                response = requests.get(
+                    f"{KRX_OPENAPI_BASE}/{path}", params={"basDd": bas_dt},
+                    headers={"AUTH_KEY": getattr(_config, "KRX_API_KEY", "")}, timeout=30,
+                )
+                response.raise_for_status()
+                items.extend(response.json().get("OutBlock_1", []))
+            except Exception as exc:
+                logger.warning(f"[기업정보] KRX fallback {path} 오류: {exc}")
+        logger.info(f"[기업정보] KRX OpenAPI fallback 응답: {len(items)}건")
+    if not items:
         logger.warning(f"[기업정보] {bas_dt} 데이터 없음")
         return 0
 
     saved = 0
     for it in items:
-        code = str(it.get("srtnCd", "")).strip().zfill(6)
+        code = str(it.get("srtnCd") or it.get("ISU_SRT_CD") or "").strip().upper()
+        if code.isdigit():
+            code = code.zfill(6)
         if not code or not _valid_code(code):
             continue
         try:
-            sector = it.get("induty", "") or it.get("bizr", "")
+            sector = it.get("induty", "") or it.get("bizr", "") or it.get("SECT_TP_NM", "")
             conn.execute("""
                 INSERT OR REPLACE INTO listed_company_info
                 (bas_dt, stock_code, stock_name, market, sector, listing_dt, shares, face_val)
                 VALUES (?,?,?,?,?,?,?,?)
             """, (
                 bas_dt, code,
-                it.get("itmsNm", ""),
-                it.get("mrktCtg", ""),
+                it.get("itmsNm") or it.get("ISU_ABBRV") or it.get("ISU_NM", ""),
+                it.get("mrktCtg") or it.get("MKT_TP_NM", ""),
                 sector,
-                it.get("lstgDt", ""),
-                _fval(it.get("lstgStCnt")),
-                _fval(it.get("parval")),
+                it.get("lstgDt") or it.get("LIST_DD", ""),
+                _fval(it.get("lstgStCnt") or it.get("LIST_SHRS")),
+                _fval(it.get("parval") or it.get("PARVAL")),
             ))
             # portfolio 테이블 업종도 업데이트
             if sector:

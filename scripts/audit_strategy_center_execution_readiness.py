@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import json
 import sys
+import argparse
 from datetime import date, datetime
 from pathlib import Path
 
 import requests
 
 ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
+# The workspace root has a legacy config.py; force runtime/config.py so this
+# audit always reads the PostgreSQL primary regardless of cwd.
+if not sys.path or sys.path[0] != str(ROOT):
     sys.path.insert(0, str(ROOT))
 
 from db_utils import connect_stock_db  # noqa: E402
@@ -23,11 +26,18 @@ OUT_MD = ROOT / "research_outputs" / "strategy_center_execution_readiness_latest
 PRICE_INTEGRITY_JSON = ROOT / "research_outputs" / "selected_strategy_price_integrity_latest.json"
 LEDGER_MIGRATION_JSON = ROOT / "research_outputs" / "virtual_cash_ledger_migration_latest.json"
 
-# Only these strategy-center strategies have any current-day signal adapter.
+# The runtime registry is reported separately from genuinely orderable
+# standalone/combo adapters. Registry entries are replay-style engines that
+# rerun current logic and extract recent signals; they are not evidence of a
+# validated order contract and may carry the same repaint risk as combo runs.
 STANDALONE_ADAPTERS = {"golden_cross", "recovery", "contract_momentum"}
 COMBO_ONLY_ADAPTERS = {
     "v4", "v2", "sector_focus", "v10", "earnings_conviction", "moonshot_turnaround"
 }
+try:
+    from routes.trend import STRATEGY_CENTER_PAPER_ENGINES
+except Exception:  # pragma: no cover - audit remains fail-closed if imports break
+    STRATEGY_CENTER_PAPER_ENGINES = {}
 TRACKED_VIRTUAL = {
     "golden_cross": "v_gc",
     "recovery": "v_recovery",
@@ -62,8 +72,11 @@ def audit() -> dict:
     ledger_migration = _read_json(LEDGER_MIGRATION_JSON)
     strategies = matrix.get("strategies") or []
     keys = {row.get("strategy") for row in strategies}
-    adapter_keys = STANDALONE_ADAPTERS | COMBO_ONLY_ADAPTERS
-    missing_adapters = sorted(keys - adapter_keys)
+    registry_adapters = set(STRATEGY_CENTER_PAPER_ENGINES)
+    orderable_adapter_keys = STANDALONE_ADAPTERS | COMBO_ONLY_ADAPTERS
+    any_coverage_keys = orderable_adapter_keys | registry_adapters
+    missing_order_adapters = sorted(keys - orderable_adapter_keys)
+    missing_any_coverage = sorted(keys - any_coverage_keys)
     forward_validated_count = sum(
         (row.get("governance") or {}).get("verification_status") == "forward_validated"
         for row in strategies
@@ -162,7 +175,15 @@ def audit() -> dict:
     blockers.extend([
         {
             "code": "MOST_STRATEGIES_HAVE_NO_ORDERABLE_SIGNAL_ADAPTER",
-            "evidence": f"strategy-center={len(keys)}, adapters={len(keys & adapter_keys)}, missing={len(missing_adapters)}",
+            "evidence": (
+                f"strategy-center={len(keys)}, orderable_adapter_coverage={len(keys & orderable_adapter_keys)}, "
+                f"standalone={len(keys & STANDALONE_ADAPTERS)}, "
+                f"registry_replay={len(keys & registry_adapters)}, "
+                f"combo_only={len(keys & COMBO_ONLY_ADAPTERS)}, "
+                f"missing_order_adapter={len(missing_order_adapters)}, "
+                f"missing_any_coverage={len(missing_any_coverage)}; "
+                "registry replay entries are not validated order contracts"
+            ),
         },
         {
             "code": "BACKTEST_AND_VIRTUAL_EXECUTION_TIMING_DIFFER",
@@ -224,8 +245,12 @@ def audit() -> dict:
         "forward_validated_count": forward_validated_count,
         "standalone_adapter_count": len(keys & STANDALONE_ADAPTERS),
         "combo_only_adapter_count": len(keys & COMBO_ONLY_ADAPTERS),
-        "missing_adapter_count": len(missing_adapters),
-        "missing_adapters": missing_adapters,
+        "registry_adapter_count": len(keys & registry_adapters),
+        "registry_replay_adapter_count": len(keys & (registry_adapters - STANDALONE_ADAPTERS)),
+        "missing_order_adapter_count": len(missing_order_adapters),
+        "missing_order_adapters": missing_order_adapters,
+        "missing_any_coverage_count": len(missing_any_coverage),
+        "missing_any_coverage": missing_any_coverage,
         "latest_selected_backtest_end": latest_selected_end,
         "selected_backtest_age_days": selected_age_days,
         "governance": matrix.get("governance"),
@@ -256,8 +281,10 @@ def write(result: dict) -> None:
         f"- 결론: **{result['verdict']}**",
         f"- 전략: {result['strategy_count']}개",
         f"- 독립 가상매매 어댑터: {result['standalone_adapter_count']}개",
-        f"- 병합 신호 전용 어댑터: {result['combo_only_adapter_count']}개",
-        f"- 실행 어댑터 없음: {result['missing_adapter_count']}개",
+        f"- 명시적 병합 신호 전용 어댑터: {result['combo_only_adapter_count']}개",
+        f"- 런타임 레지스트리: {result['registry_adapter_count']}개 (독립과 중복 제외 replay 전용 {result.get('registry_replay_adapter_count', 0)}개; 주문 계약 검증 아님·재도색 위험)",
+        f"- 주문 가능한 어댑터 없음: {result['missing_order_adapter_count']}개",
+        f"- 전체 커버리지 없음(replay 포함): {result['missing_any_coverage_count']}개",
         f"- 선택 백테스트 최종일: {result['latest_selected_backtest_end']}",
         "",
         "## 차단 사유",
@@ -284,7 +311,15 @@ def write(result: dict) -> None:
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="전략센터 실행 준비도 감사")
+    parser.add_argument(
+        "--no-persist",
+        action="store_true",
+        help="latest JSON/MD 산출물을 쓰지 않고 읽기 전용으로 감사",
+    )
+    args = parser.parse_args()
     result = audit()
-    write(result)
+    if not args.no_persist:
+        write(result)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     raise SystemExit(1)

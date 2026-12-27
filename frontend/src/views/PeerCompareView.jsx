@@ -13,7 +13,7 @@
  * API: GET /api/peer-compare/compare?codes=290550,094970,054040
  */
 import React, { useState, useCallback, useMemo } from 'react';
-import { PieChart, Pie, Cell, Tooltip, ResponsiveContainer, Legend, BarChart, Bar, XAxis, YAxis, CartesianGrid } from 'recharts';
+import { PieChart, Pie, Cell, Tooltip, ResponsiveContainer, Legend, BarChart, Bar, XAxis, YAxis, CartesianGrid, LabelList, ReferenceLine } from 'recharts';
 import { API } from '../utils';
 
 const PRESET_GROUPS = [
@@ -21,6 +21,12 @@ const PRESET_GROUPS = [
     { code: '290550', name: '디케이티' },
     { code: '094970', name: '제이엠티' },
     { code: '054040', name: '한국컴퓨터' },
+  ] },
+  { label: '반도체 대형·장비 4사 (컨센서스 풍부)', codes: [
+    { code: '005930', name: '삼성전자' },
+    { code: '000660', name: 'SK하이닉스' },
+    { code: '058470', name: '리노공업' },
+    { code: '240810', name: '원익IPS' },
   ] },
 ];
 
@@ -34,9 +40,33 @@ const card = (style = {}) => ({
   ...style,
 });
 
-const fmtEok = (v) => (v === null || v === undefined) ? '-' : `${Math.round(Number(v)).toLocaleString()}억`;
+const fmtEok = (v) => (v === null || v === undefined) ? '-' : `${Math.round(Number(v)).toLocaleString()}억원`;
 const fmtNum = (v, digits = 2) => (v === null || v === undefined) ? '-' : Number(v).toFixed(digits);
 const fmtPrice = (v) => (v === null || v === undefined) ? '-' : `${Math.round(Number(v)).toLocaleString()}원`;
+
+const METRIC_LS_KEY = 'peer_compare_metrics_v2';
+
+function fmtMetric(v, unit) {
+  if (unit === 'text') return v ? String(v) : '-';
+  if (v === null || v === undefined || Number.isNaN(Number(v))) return '-';
+  const n = Number(v);
+  switch (unit) {
+    case 'x': return `${n.toFixed(2)}배`;
+    case '%': return `${n.toFixed(1)}%`;
+    case '%p': return `${n > 0 ? '+' : ''}${n.toFixed(1)}%p`;
+    case '원': return `${Math.round(n).toLocaleString()}원`;
+    case '억': return `${Math.round(n).toLocaleString()}억원`;
+    case '곳': return `${Math.round(n)}곳`;
+    default: return String(n);
+  }
+}
+
+function median(vals) {
+  const a = vals.filter(v => v !== null && v !== undefined && !Number.isNaN(Number(v))).map(Number).sort((x, y) => x - y);
+  if (!a.length) return null;
+  const m = Math.floor(a.length / 2);
+  return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
+}
 
 function verdictColor(verdict) {
   if (!verdict) return '#1e293b';
@@ -53,6 +83,14 @@ export default function PeerCompareView() {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
+  // 비교 지표 선택: null이면 서버 기본값(per/pbr/목표주가 상승여력)을 사용, 사용자가 바꾸면 브라우저에 저장
+  const [selMetrics, setSelMetrics] = useState(() => {
+    try {
+      const v = JSON.parse(localStorage.getItem(METRIC_LS_KEY) || 'null');
+      return Array.isArray(v) ? v : null;
+    } catch (e) { return null; }
+  });
+  const [showPicker, setShowPicker] = useState(false);
 
   const handleSearch = useCallback(async (q) => {
     setQuery(q);
@@ -107,6 +145,36 @@ export default function PeerCompareView() {
   }, [selected]);
 
   const companies = data?.companies || [];
+  const catalog = data?.metric_catalog || [];
+  const activeKeys = useMemo(() => {
+    const valid = new Set(catalog.map(m => m.key));
+    const base = selMetrics ?? catalog.filter(m => m.default).map(m => m.key);
+    return base.filter(k => valid.has(k));
+  }, [catalog, selMetrics]);
+  const activeMetrics = useMemo(
+    () => activeKeys.map(k => catalog.find(m => m.key === k)).filter(Boolean), [activeKeys, catalog]);
+
+  const activeGroups = useMemo(() => {
+    const g = new Map();
+    activeMetrics.forEach(m => { if (!g.has(m.group)) g.set(m.group, []); g.get(m.group).push(m); });
+    return Array.from(g.entries());
+  }, [activeMetrics]);
+  const chartMetrics = useMemo(() => activeMetrics.filter(m => m.unit !== 'text'), [activeMetrics]);
+
+  const toggleMetric = (key) => {
+    const next = activeKeys.includes(key) ? activeKeys.filter(k => k !== key) : [...activeKeys, key];
+    setSelMetrics(next);
+    try { localStorage.setItem(METRIC_LS_KEY, JSON.stringify(next)); } catch (e) { /* noop */ }
+  };
+  const resetMetrics = () => {
+    setSelMetrics(null);
+    try { localStorage.removeItem(METRIC_LS_KEY); } catch (e) { /* noop */ }
+  };
+  const groupedCatalog = useMemo(() => {
+    const g = {};
+    catalog.forEach(m => { (g[m.group] = g[m.group] || []).push(m); });
+    return g;
+  }, [catalog]);
 
   const metricRows = useMemo(() => ([
     { key: 'market_cap_억', label: '시가총액', fmt: fmtEok },
@@ -150,8 +218,8 @@ export default function PeerCompareView() {
       {/* 종목 선택 */}
       <div style={card({ marginBottom: '1rem' })}>
         <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', marginBottom: '0.75rem' }}>
-          {PRESET_GROUPS.map((g, i) => (
-            <button key={i} onClick={() => loadPreset(g)}
+          {PRESET_GROUPS.map((g) => (
+            <button key={g.label} onClick={() => loadPreset(g)}
               style={{ background: 'rgba(79,70,229,0.15)', border: '1px solid rgba(79,70,229,0.35)', borderRadius: '0.5rem', padding: '0.35rem 0.8rem', color: '#4f46e5', cursor: 'pointer', fontSize: '0.78rem' }}>
               예시: {g.label}
             </button>
@@ -212,11 +280,11 @@ export default function PeerCompareView() {
                 </div>
                 <div style={{ color: '#334155', fontSize: '0.72rem', marginBottom: '0.5rem' }}>{c.market} · {c.sector_mid || c.sector_large}</div>
                 <div style={{ color: '#1e293b', fontSize: '1.3rem', fontWeight: 900 }}>{fmtEok(c.market_cap_억)}</div>
-                <div style={{ color: '#1e293b', fontSize: '0.72rem', marginBottom: '0.5rem' }}>시가총액 · 현재가 {fmtPrice(c.current_price)}</div>
+                <div style={{ color: '#1e293b', fontSize: '0.72rem', marginBottom: '0.5rem' }}>시가총액 · 현재가 {fmtPrice(c.current_price)}{c.price_date ? ` (${String(c.price_date).slice(0, 10)} 종가)` : ''}</div>
                 <div style={{ display: 'flex', gap: '0.6rem', fontSize: '0.78rem', color: '#334155', marginBottom: '0.5rem' }}>
                   <span>PER {fmtNum(c.per)}</span>
                   <span>PBR {fmtNum(c.pbr)}</span>
-                  <span>ROE {fmtNum(c.roe, 1)}%</span>
+                  <span>ROE {c.roe === null || c.roe === undefined ? "-" : `${fmtNum(c.roe, 1)}%`}</span>
                 </div>
                 <div style={{
                   display: 'inline-block', padding: '0.2rem 0.6rem', borderRadius: '999px', fontSize: '0.72rem', fontWeight: 700,
@@ -278,7 +346,7 @@ export default function PeerCompareView() {
                 <XAxis dataKey="year" tick={{ fill: '#334155', fontSize: 12 }} />
                 <YAxis tick={{ fill: '#334155', fontSize: 12 }} />
                 <Tooltip contentStyle={{ background: '#f8fafc', border: '1px solid rgba(51,65,85,0.8)', borderRadius: '0.5rem' }}
-                  formatter={(v) => v === null ? '-' : `${Math.round(v).toLocaleString()}억`} />
+                  formatter={(v) => v === null ? '-' : `${Math.round(v).toLocaleString()}억원`} />
                 <Legend wrapperStyle={{ fontSize: '0.78rem' }} />
                 {companies.map((c, i) => (
                   <Bar key={c.stock_code} dataKey={c.stock_name} fill={PALETTE[i % PALETTE.length]} radius={[4, 4, 0, 0]} />
@@ -333,6 +401,153 @@ export default function PeerCompareView() {
                   )}
                 </div>
               ))}
+            </div>
+          </div>
+          {/* ── 선택 지표 비교: 표 + 그래프 (기본: 밸류에이션·컨센서스·이익률·성장성/이익증가율) ── */}
+          <div style={card({ padding: 0, overflow: 'hidden', marginTop: '1rem' })}>
+            <div style={{ padding: '0.85rem 1rem', borderBottom: '1px solid rgba(51,65,85,0.55)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+              <div style={{ color: '#1e293b', fontWeight: 800 }}>
+                핵심 지표 비교 · 이익률과 성장성
+                <span style={{ color: '#334155', fontWeight: 500, fontSize: '0.74rem', marginLeft: '0.5rem' }}>
+                  표의 초록=가장 유리, 빨강=가장 불리 (선택 종목 간 상대 비교) · 점선=종목 중앙값
+                </span>
+              </div>
+              <div style={{ display: 'flex', gap: '0.4rem' }}>
+                <button onClick={() => setShowPicker(v => !v)}
+                  style={{ background: 'rgba(79,70,229,0.12)', border: '1px solid rgba(79,70,229,0.35)', borderRadius: '0.5rem', padding: '0.3rem 0.7rem', color: '#4f46e5', cursor: 'pointer', fontSize: '0.78rem', fontWeight: 700 }}>
+                  {showPicker ? '지표 선택 닫기' : '＋ 지표 추가/변경'}
+                </button>
+                <button onClick={resetMetrics}
+                  style={{ background: 'transparent', border: '1px solid rgba(100,116,139,0.5)', borderRadius: '0.5rem', padding: '0.3rem 0.7rem', color: '#334155', cursor: 'pointer', fontSize: '0.78rem' }}>
+                  기본값
+                </button>
+              </div>
+            </div>
+
+            {showPicker && (
+              <div style={{ padding: '0.8rem 1rem', borderBottom: '1px solid rgba(51,65,85,0.4)', background: 'rgba(255,255,255,0.35)' }}>
+                {Object.entries(groupedCatalog).map(([group, items]) => (
+                  <div key={group} style={{ marginBottom: '0.5rem' }}>
+                    <div style={{ color: '#334155', fontSize: '0.72rem', fontWeight: 700, marginBottom: '0.25rem' }}>{group}</div>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.35rem' }}>
+                      {items.map(m => {
+                        const on = activeKeys.includes(m.key);
+                        return (
+                          <button key={m.key} onClick={() => toggleMetric(m.key)} title={m.desc || m.label}
+                            style={{ border: `1px solid ${on ? '#4f46e5' : 'rgba(100,116,139,0.5)'}`, background: on ? 'rgba(79,70,229,0.15)' : 'transparent',
+                              color: on ? '#4f46e5' : '#334155', borderRadius: '999px', padding: '0.25rem 0.7rem', fontSize: '0.76rem', cursor: 'pointer', fontWeight: on ? 700 : 500 }}>
+                            {on ? '✓ ' : ''}{m.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* 숫자 비교표 (그룹별) */}
+            <div style={{ overflowX: 'auto' }}>
+              <table style={{ width: '100%', minWidth: 420 + companies.length * 130, borderCollapse: 'collapse', fontSize: '0.84rem' }}>
+                <thead>
+                  <tr style={{ borderBottom: '1px solid rgba(51,65,85,0.5)', background: 'rgba(255,255,255,0.35)' }}>
+                    <th style={{ padding: '0.55rem 0.8rem', color: '#334155', fontWeight: 700, textAlign: 'left' }}>지표</th>
+                    {companies.map(c => (
+                      <th key={c.stock_code} style={{ padding: '0.55rem 0.8rem', color: '#1e293b', fontWeight: 700, textAlign: 'right' }}>{c.stock_name}</th>
+                    ))}
+                    <th style={{ padding: '0.55rem 0.8rem', color: '#334155', fontWeight: 700, textAlign: 'right' }}>중앙값</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {activeMetrics.length === 0 && (
+                    <tr><td colSpan={companies.length + 2} style={{ padding: '1rem', color: '#334155', textAlign: 'center' }}>
+                      선택된 지표가 없습니다. "＋ 지표 추가/변경"에서 고르거나 "기본값"을 누르세요.
+                    </td></tr>
+                  )}
+                  {activeGroups.map(([group, items]) => (
+                    <React.Fragment key={group}>
+                      <tr style={{ background: 'rgba(79,70,229,0.07)' }}>
+                        <td colSpan={companies.length + 2} style={{ padding: '0.4rem 0.8rem', color: '#4f46e5', fontWeight: 800, fontSize: '0.78rem' }}>{group}</td>
+                      </tr>
+                      {items.map(m => {
+                        const vals = companies.map(c => c.metrics?.[m.key]);
+                        const nums = vals.filter(v => v !== null && v !== undefined && !Number.isNaN(Number(v))).map(Number);
+                        const canRank = m.better && m.unit !== 'text' && nums.length >= 2;
+                        const best = canRank ? (m.better === 'low' ? Math.min(...nums) : Math.max(...nums)) : null;
+                        const worst = canRank ? (m.better === 'low' ? Math.max(...nums) : Math.min(...nums)) : null;
+                        return (
+                          <tr key={m.key} style={{ borderBottom: '1px solid rgba(51,65,85,0.3)' }}>
+                            <td style={{ padding: '0.5rem 0.8rem', color: '#1e293b', fontWeight: 600 }} title={m.desc || ''}>
+                              {m.label}
+                              {m.desc && <div style={{ color: '#64748b', fontSize: '0.68rem', fontWeight: 400 }}>{m.desc}</div>}
+                            </td>
+                            {companies.map((c, i) => {
+                              const v = vals[i];
+                              const num = v === null || v === undefined || m.unit === 'text' ? null : Number(v);
+                              const isBest = canRank && num !== null && num === best && best !== worst;
+                              const isWorst = canRank && num !== null && num === worst && best !== worst;
+                              return (
+                                <td key={c.stock_code} style={{
+                                  padding: '0.5rem 0.8rem', textAlign: 'right', fontVariantNumeric: 'tabular-nums', fontWeight: isBest || isWorst ? 800 : 500,
+                                  color: isBest ? '#15803d' : isWorst ? '#dc2626' : '#1e293b',
+                                  background: isBest ? 'rgba(22,163,74,0.10)' : isWorst ? 'rgba(220,38,38,0.08)' : 'transparent',
+                                }}>
+                                  {fmtMetric(v, m.unit)}
+                                </td>
+                              );
+                            })}
+                            <td style={{ padding: '0.5rem 0.8rem', textAlign: 'right', color: '#334155', fontVariantNumeric: 'tabular-nums' }}>
+                              {m.unit === 'text' ? '-' : fmtMetric(median(vals), m.unit)}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </React.Fragment>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            {/* 지표별 그래프 */}
+            {chartMetrics.length > 0 && (
+              <div style={{ padding: '1rem', borderTop: '1px solid rgba(51,65,85,0.4)' }}>
+                <div style={{ color: '#1e293b', fontWeight: 800, marginBottom: '0.6rem' }}>지표별 그래프</div>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))', gap: '0.9rem' }}>
+                  {chartMetrics.map(m => {
+                    const rows = companies.map((c, i) => ({ name: c.stock_name, value: c.metrics?.[m.key] ?? null, idx: i }));
+                    const nums = rows.map(r => r.value).filter(v => v !== null && !Number.isNaN(Number(v))).map(Number);
+                    const med = median(nums);
+                    return (
+                      <div key={m.key} style={{ border: '1px solid rgba(51,65,85,0.35)', borderRadius: '0.6rem', padding: '0.6rem 0.6rem 0.2rem', background: 'rgba(255,255,255,0.5)' }}>
+                        <div style={{ color: '#1e293b', fontWeight: 700, fontSize: '0.8rem', marginBottom: '0.2rem' }}>{m.label}</div>
+                        {nums.length === 0 ? (
+                          <div style={{ color: '#64748b', fontSize: '0.76rem', padding: '2.2rem 0', textAlign: 'center' }}>선택 종목 모두 데이터 없음</div>
+                        ) : (
+                          <ResponsiveContainer width="100%" height={190}>
+                            <BarChart data={rows} margin={{ top: 18, right: 8, left: 0, bottom: 0 }}>
+                              <CartesianGrid strokeDasharray="3 3" stroke="rgba(51,65,85,0.25)" />
+                              <XAxis dataKey="name" tick={{ fill: '#334155', fontSize: 11 }} interval={0} />
+                              <YAxis tick={{ fill: '#334155', fontSize: 11 }} width={46} tickFormatter={(v) => (Math.abs(v) >= 10000 ? `${Math.round(v / 1000)}k` : v)} />
+                              <Tooltip contentStyle={{ background: '#f8fafc', border: '1px solid rgba(51,65,85,0.8)', borderRadius: '0.5rem', fontSize: '0.78rem' }}
+                                formatter={(v) => [fmtMetric(v, m.unit), m.label]} />
+                              {med !== null && <ReferenceLine y={med} stroke="#64748b" strokeDasharray="4 3" />}
+                              <ReferenceLine y={0} stroke="#94a3b8" />
+                              <Bar dataKey="value" radius={[4, 4, 0, 0]}>
+                                {rows.map((r) => <Cell key={r.idx} fill={PALETTE[r.idx % PALETTE.length]} />)}
+                                <LabelList dataKey="value" position="top" fontSize={10} fill="#1e293b" formatter={(v) => (v === null || v === undefined ? '' : fmtMetric(v, m.unit))} />
+                              </Bar>
+                            </BarChart>
+                          </ResponsiveContainer>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+            <div style={{ padding: '0.6rem 1rem', color: '#64748b', fontSize: '0.72rem' }}>
+              '-'는 해당 종목의 데이터가 없는 경우입니다(예: 최근 90일 증권사 목표주가 없음, KIS 추정실적 미커버, 적자 종목의 PER, 전년 영업이익이 적자인 증가율).
+              목표주가 상승여력은 한경컨센서스 최근 90일 증권사별 최신 목표주가 평균 기준이며 투자 권유가 아닙니다.
             </div>
           </div>
         </>

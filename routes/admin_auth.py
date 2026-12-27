@@ -1,12 +1,12 @@
 """routes/admin_auth.py — 관리자 모드 로그인 (2026-09-27, 사이트 전면 개편 §관리자)
 
-관리자 비밀번호를 **서버가 확인**하고 8시간짜리 서명 쿠키(`sd_admin`, HttpOnly)를 발급한다. 이 쿠키가 있으면 security_gate의 owner 단계(쓰기·내보내기·설정 등)와
+관리자 비밀번호를 **서버가 확인**하고 8시간짜리 서명 쿠키(`sd_admin`, HttpOnly)와 투자 세션(`sd_invest`, HttpOnly)을 발급한다. 이 쿠키가 있으면 security_gate의 owner 단계(쓰기·내보내기·설정 등)와
 `/llm` 프록시(Stock LLM)를 통과한다. 비밀번호는 `.env`의 `ADMIN_PASSWORD_HASH`(권장, `scripts/ops/set_admin_password.py`로 생성) 또는 `ADMIN_PASSWORD`(임시 평문).
 둘 다 없으면 로그인은 503(fail-closed). 무차별 대입 방지: IP당 10분에 6회 + 실패 시 지연.
   POST /api/admin-auth/login   {"password": "..."}  -> 200 + Set-Cookie sd_admin / 401 / 429 / 503
   GET  /api/admin-auth/status  -> {"authenticated": bool, "configured": bool, "can_setup": bool}
   POST /api/admin-auth/setup   {"password": "..."}  -> 최초 1회 설정. **비밀번호가 아직 없고 + 이 PC에서 직접 접속한(인터넷 터널이 아닌) 요청일 때만** 허용
-  POST /api/admin-auth/invest-unlock {"password"} -> 「내 투자」 잠금 해제 쿠키 sd_invest(30분) — 관리자 로그인 여부와 무관하게 비밀번호를 다시 확인
+  POST /api/admin-auth/invest-unlock {"password"} -> 두 세션 쿠키 발급(기존 호환 경로)
   GET  /api/admin-auth/invest-status -> {"unlocked": bool} · POST /invest-lock -> 다시 잠금
   POST /api/admin-auth/logout  -> 쿠키 삭제
 """
@@ -59,6 +59,8 @@ async def login(request: Request):
     _ATTEMPTS.pop(ip, None)                            # 성공하면 실패 누적 초기화
     resp = JSONResponse({"ok": True, "expires_in": sg.ADMIN_TTL_SECONDS})
     resp.set_cookie(sg.ADMIN_COOKIE, sg.make_admin_cookie(), max_age=sg.ADMIN_TTL_SECONDS, httponly=True,
+                    secure=_secure(request), samesite="lax", path="/")
+    resp.set_cookie(sg.INVEST_COOKIE, sg.make_invest_cookie(), max_age=sg.ADMIN_TTL_SECONDS, httponly=True,
                     secure=_secure(request), samesite="lax", path="/")
     return resp
 
@@ -125,7 +127,8 @@ async def invest_unlock(request: Request):
         await asyncio.sleep(0.7)
         return JSONResponse({"detail": "wrong_password"}, status_code=401)
     _ATTEMPTS.pop(ip, None)
-    resp = JSONResponse({"ok": True, "expires_in": sg.INVEST_TTL_SECONDS})
+    resp = JSONResponse({"ok": True, "expires_in": sg.ADMIN_TTL_SECONDS})
+    resp.set_cookie(sg.ADMIN_COOKIE, sg.make_admin_cookie(), max_age=sg.ADMIN_TTL_SECONDS, httponly=True, secure=_secure(request), samesite="lax", path="/")
     resp.set_cookie(sg.INVEST_COOKIE, sg.make_invest_cookie(), max_age=sg.INVEST_TTL_SECONDS, httponly=True, secure=_secure(request), samesite="lax", path="/")
     return resp
 

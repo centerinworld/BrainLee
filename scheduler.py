@@ -23,8 +23,10 @@ from __future__ import annotations
 
 from db_compat import connect_primary_db
 import asyncio
+import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -33,17 +35,342 @@ from datetime import datetime, timedelta, date
 from pathlib import Path
 from typing import Callable
 
+REPORT_CODE_BY_NAME = {
+    '분기보고서': '11013',
+    '반기보고서': '11012',
+    '사업보고서': '11011',
+}
+
+QUARTER_CATCHUP_APPROVAL_REF = "standing_quarter_catchup_gated_inserts_20261121"
+_PERIODIC_REPORT_BACKOFF_BASE_SECONDS = 20 * 60
+_PERIODIC_REPORT_BACKOFF_CAP_SECONDS = 4 * 60 * 60
+_STOCKEASY_SYNC_FAILURE_THRESHOLD = 3
+_STOCKEASY_SYNC_BACKOFF_BASE_SECONDS = 24 * 60 * 60
+_STOCKEASY_SYNC_BACKOFF_CAP_SECONDS = 24 * 60 * 60
+_DISCLOSURE_REFRESH_DEFAULT_DAYS = 5
+_DISCLOSURE_REFRESH_QUARTER_DAYS = 30
+_PRECOMPUTE_SERIAL_LOCK = threading.Lock()
+_ACTIVE_JOB_NAMES: set[str] = set()
+_ACTIVE_JOB_NAMES_LOCK = threading.Lock()
+
+
+def _next_weekly_occurrence(
+    now: datetime, target_weekday: int, hour: int, minute: int
+) -> datetime:
+    """Return the next weekly target strictly after ``now``."""
+    target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    days_until = (target_weekday - now.weekday()) % 7
+    candidate = target + timedelta(days=days_until)
+    if candidate <= now:
+        candidate += timedelta(days=7)
+    return candidate
+
+# Startup recovery is deliberately limited to non-financial/non-price/non-DART
+# jobs whose missed run is safe to replay once after a scheduler restart.
+# 텔레그램 발송·브리핑 잡은 시각이 지난 뒤 재실행하면 낡은 메시지가 나가므로 제외한다.
+_STARTUP_RECOVERY_WHITELIST = {
+    "HOT섹터블로그": ("_job_sector_blog", 24 * 60 * 60),
+    "소스인텔리전스주간": ("_job_source_intelligence_weekly", 24 * 60 * 60),
+    "미국바이오파이프라인": ("_job_us_biotech_pipeline", 24 * 60 * 60),
+    "NPS고용업데이트": ("_job_nps_daily", 24 * 60 * 60),
+    "AI주도섹터": ("_job_ai_leading_sector", 24 * 60 * 60),
+    "전방검증체크": ("_job_forward_validation_check", 24 * 60 * 60),
+    "종목다중분류": ("_job_sector_taxonomy", 24 * 60 * 60),
+    "섹터지수보완": ("_job_sector_index_rebuild", 24 * 60 * 60),
+    "섹터로테이션캐시": ("_job_sector_rotation_cache", 2 * 60 * 60),
+}
+
+def _last_kr_trading_day_of_completed_month(day: date) -> date:
+    """Return today's final trading day or the prior month's final trading day."""
+    next_day = day + timedelta(days=1)
+    while not is_kr_trading_day(next_day):
+        next_day += timedelta(days=1)
+    cursor = day if next_day.month != day.month else day.replace(day=1) - timedelta(days=1)
+    while not is_kr_trading_day(cursor):
+        cursor -= timedelta(days=1)
+    return cursor
+
+
+def _feature_snapshot_recovery_due(now: datetime, canonical_max: str | None) -> bool:
+    """Whether a post-restart snapshot build is due, after the 20:30 gate."""
+    if (now.hour, now.minute) < (20, 30):
+        return False
+    target = _last_kr_trading_day_of_completed_month(now.date())
+    if not canonical_max:
+        return True
+    try:
+        return date.fromisoformat(str(canonical_max)[:10]) < target
+    except ValueError:
+        return True
+
+
+def _precompute_memory_guard() -> bool:
+    """Fail closed for optional precompute work when memory is constrained."""
+    try:
+        import psutil
+
+        memory = psutil.virtual_memory()
+        available = int(getattr(memory, "available", 0) or 0)
+        percent = float(getattr(memory, "percent", 100.0) or 100.0)
+        allowed = available >= 768 * 1024 * 1024 and percent < 90.0
+        if not allowed:
+            logger.warning(
+                "[사전계산] memory guard denied: available=%dMiB percent=%.1f",
+                available // (1024 * 1024), percent,
+            )
+        return allowed
+    except Exception as exc:
+        logger.warning("[사전계산] memory guard unavailable; skipping: %s", exc)
+        return False
+
+
+def _run_serial_precompute(name: str, fn: Callable) -> bool:
+    """Run one optional precompute only when memory and the shared slot allow it."""
+    if not _precompute_memory_guard():
+        return False
+    if not _PRECOMPUTE_SERIAL_LOCK.acquire(blocking=False):
+        logger.info("[사전계산] 다른 precompute 실행 중이라 건너뜀: %s", name)
+        return False
+    try:
+        return _run_job_safe(name, fn)
+    finally:
+        _PRECOMPUTE_SERIAL_LOCK.release()
+
+
+def _subprocess_failure_text(stderr: str | None, stdout: str | None, limit: int = 1200) -> str:
+    """Keep both the beginning and the exception tail of a child failure visible."""
+    text = (stderr or stdout or "").strip()
+    if not text:
+        return "child exited non-zero without output"
+    lines = text.splitlines()
+    exception_lines = [line.strip() for line in lines if re.search(r"(?:^|\s)(?:[A-Za-z_][\w.]*Error|Exception):", line)]
+    head = text[:limit]
+    tail = text[-limit:] if len(text) > limit else ""
+    parts = [f"stderr_head={head}"]
+    if tail:
+        parts.append(f"stderr_tail={tail}")
+    if exception_lines:
+        parts.append(f"exception={exception_lines[-1]}")
+    return " | ".join(parts)
+
+
+class _PeriodicReportBackoff:
+    """Instance-local, monotonic backoff state for periodic report refreshes."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.failure_count = 0
+        self.deadline: float | None = None
+
+    def remaining(self, now: float | None = None) -> float:
+        with self._lock:
+            if self.deadline is None:
+                return 0.0
+            return max(0.0, self.deadline - (time.monotonic() if now is None else now))
+
+    def active(self, now: float | None = None) -> bool:
+        return self.remaining(now) > 0
+
+    def record(self, success: bool, *, finished_at: float | None = None) -> None:
+        with self._lock:
+            if success:
+                self.failure_count = 0
+                self.deadline = None
+                return
+            self.failure_count += 1
+            delay = min(
+                _PERIODIC_REPORT_BACKOFF_CAP_SECONDS,
+                _PERIODIC_REPORT_BACKOFF_BASE_SECONDS * (2 ** (self.failure_count - 1)),
+            )
+            # The caller supplies the completion instant of the failed run.
+            self.deadline = (time.monotonic() if finished_at is None else finished_at) + delay
+
+
+class _StockeasySyncBackoff:
+    """Instance-local circuit breaker for the paused/dead StockEasy endpoint."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.failure_count = 0
+        self.deadline: float | None = None
+
+    def remaining(self, now: float | None = None) -> float:
+        with self._lock:
+            if self.deadline is None:
+                return 0.0
+            return max(0.0, self.deadline - (time.monotonic() if now is None else now))
+
+    def record(self, success: bool, *, finished_at: float | None = None) -> None:
+        with self._lock:
+            if success:
+                self.failure_count = 0
+                self.deadline = None
+                return
+            self.failure_count += 1
+            if self.failure_count >= _STOCKEASY_SYNC_FAILURE_THRESHOLD:
+                # Exponential backoff is capped at the requested six-hour
+                # retry cadence while the circuit remains open.
+                delay = min(
+                    _STOCKEASY_SYNC_BACKOFF_CAP_SECONDS,
+                    _STOCKEASY_SYNC_BACKOFF_BASE_SECONDS * 2 ** (self.failure_count - _STOCKEASY_SYNC_FAILURE_THRESHOLD),
+                )
+                self.deadline = (time.monotonic() if finished_at is None else finished_at) + delay
+
+
+class _JobOutcome:
+    """Optional status returned by a job when normal completion is not success."""
+
+    def __init__(self, status: str, details: dict | None = None) -> None:
+        self.status = status
+        self.details = details or {}
+
+
+def quarter_catchup_extra_window(day: date) -> bool:
+    """Return true for the ten calendar days after a statutory deadline."""
+    for month, deadline in ((3, 31), (5, 15), (8, 14), (11, 14)):
+        start = date(day.year, month, deadline) + timedelta(days=1)
+        if start <= day <= start + timedelta(days=9):
+            return True
+    return False
+
+
+def disclosure_refresh_days(day: date) -> int:
+    """Keep the disclosure index warm through post-deadline filing lag."""
+    for month, deadline in ((3, 31), (5, 15), (8, 14), (11, 14)):
+        start = date(day.year, month, deadline) + timedelta(days=1)
+        if start <= day <= start + timedelta(days=29):
+            return _DISCLOSURE_REFRESH_QUARTER_DAYS
+    return _DISCLOSURE_REFRESH_DEFAULT_DAYS
+
+
+def periodic_report_next_run(now: datetime) -> datetime:
+    """Return the next 20-minute tick in the inclusive 07:00-23:59 window."""
+    if 7 <= now.hour <= 23:
+        next_minute = ((now.minute // 20) + 1) * 20
+        if next_minute < 60:
+            candidate = now.replace(minute=next_minute, second=0, microsecond=0)
+        else:
+            candidate = (now + timedelta(hours=1)).replace(minute=0, second=0, microsecond=0)
+        if candidate.date() == now.date():
+            return candidate
+    if now.hour < 7:
+        return now.replace(hour=7, minute=0, second=0, microsecond=0)
+    return (now + timedelta(days=1)).replace(hour=7, minute=0, second=0, microsecond=0)
+
+
+def _write_periodic_deferred_status(reason: str) -> None:
+    path = Path(__file__).resolve().parent / "research_outputs" / "quarter_catchup" / "status.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({
+        "last_run": datetime.now().astimezone().isoformat(),
+        "filings_seen": 0, "loaded": 0, "held": 0, "deferred": 1,
+        "corrections_pending": 0, "max_lag_minutes": 0,
+        "alert": [{"reason": reason}], "exit_code": 2,
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
+
+def disclosure_report_target(report_name, bsns_year=None, reprt_code=None):
+    """Return (bsns_year, reprt_code), including '[기재정정]' names."""
+    name = str(report_name or '')
+    code = str(reprt_code or '')
+    if code not in {'11011','11012','11013','11014'}:
+        if '3분기' in name:
+            code = '11014'
+        elif '반기' in name:
+            code = '11012'
+        elif '1분기' in name:
+            code = '11013'
+        elif '분기보고서' in name:
+            month = re.search(r'\((?:\s*)(\d{4})\.(\d{2})\)', name)
+            code = {'03': '11013', '06': '11012', '08': '11012', '09': '11014'}.get(month.group(2)) if month else ''
+        elif '사업보고서' in name:
+            code = '11011'
+        else:
+            code = ''
+    year = int(bsns_year) if str(bsns_year or '').isdigit() else None
+    if year is None:
+        match = re.search(r'\((?:\s*)(\d{4})\.', name)
+        year = int(match.group(1)) if match else None
+    return (year, code) if year and code else None
+
+def is_financial_report_name(report_name):
+    name = str(report_name or '')
+    return any(token in name for token in ('분기보고서', '반기보고서', '사업보고서'))
+
+def disclosure_dart_key(stock_code, report_name, bsns_year=None, reprt_code=None):
+    target = disclosure_report_target(report_name, bsns_year, reprt_code)
+    if not target:
+        return None
+    import fin_norm
+    fy, code = target
+    q = {'11013':1, '11012':2, '11014':3, '11011':0}[code]
+    return fin_norm.dart_key_for_fiscal(stock_code, fy, q)
+
 import config
 from collection_health import (
     evaluate_job_outputs,
     finish_collection_run,
     interrupt_running_collection_runs,
+    record_collection_outcome,
     refresh_job_health_snapshot,
     start_collection_run,
+    _connect_ledger,
 )
 from db_utils import connect_stock_db, stock_db_write_lock
+from write_protection import safe_update
 
 logger = logging.getLogger(__name__)
+
+
+def _validate_ibd_rs_response(response) -> dict:
+    """Return the usable IBD result or raise so the run is ledger-failed."""
+    response.raise_for_status()
+    try:
+        payload = response.json()
+    except Exception as exc:
+        raise RuntimeError("IBD RS endpoint returned non-JSON response") from exc
+    if not isinstance(payload, dict):
+        raise RuntimeError("IBD RS endpoint returned a non-object response")
+    if payload.get("status") != "ok":
+        raise RuntimeError(f"IBD RS endpoint reported failure: {payload.get('message') or payload}")
+    try:
+        universe_size = int(payload.get("universe_size") or 0)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(f"IBD RS endpoint returned invalid universe_size: {payload}") from exc
+    if universe_size <= 0:
+        raise RuntimeError(f"IBD RS endpoint returned an empty result: {payload}")
+    return payload
+
+
+def _record_ibd_rs_outcome_safely(*args, **kwargs) -> None:
+    """Ledger failure must be observable without stopping the daily loop."""
+    try:
+        record_collection_outcome(*args, **kwargs)
+    except Exception:
+        logger.exception("[IBDRS일별계산] ledger outcome 기록 실패")
+
+
+def _run_ibd_rs_once(post=None) -> None:
+    """Run one IBD request and always attempt a failed ledger outcome on error."""
+    if post is None:
+        import requests as _req
+        post = _req.post
+    try:
+        resp = post("http://localhost:8000/api/ibd-screener/compute-ibd-rs", timeout=600)
+        payload = _validate_ibd_rs_response(resp)
+        inserted_value = payload.get("inserted")
+        inserted = int(inserted_value if inserted_value is not None else payload.get("universe_size") or 0)
+        _record_ibd_rs_outcome_safely(
+            "IBDRS일별계산", attempted=1, inserted=inserted,
+            skipped_reason=payload.get("skipped_reason"),
+            details={"http_status": resp.status_code, "response": payload},
+        )
+        logger.info(f"[IBDRS일별계산] 완료: {payload}")
+    except Exception as exc:
+        _record_ibd_rs_outcome_safely(
+            "IBDRS일별계산", attempted=1, exception=exc,
+            details={"endpoint": "/api/ibd-screener/compute-ibd-rs"},
+        )
+        logger.error(f"[IBDRS일별계산] 오류: {exc}")
 
 _DB_WRITE_JOBS = {
     "야간배치",
@@ -55,6 +382,8 @@ _DB_WRITE_JOBS = {
     "장마감",
     "공공데이터",
     "KIS일별수집",
+    "KIS호가수집",
+    "NPS근무지업데이트",
     "KIS추정실적",
     "월간피처스냅샷",
     "KRX일별수집",
@@ -114,6 +443,7 @@ _DB_WRITE_JOBS = {
     "미국일별시세팩터수집",
     "미국바이오파이프라인",
     "소스인텔리전스주간",
+    "메모리가격수집",
 }
 # 의도적으로 _DB_WRITE_JOBS에서 제외한 잡 (stock.db에 쓰지 않으므로 배타적 writer 락 불필요):
 #   - 키움연결체크: KiwoomCollector.health_check()로 토큰 상태만 확인하고 로깅만 함.
@@ -304,7 +634,56 @@ def _tracked_subprocess_run(*args, **kwargs):
 subprocess.run = _tracked_subprocess_run
 
 
+def _stockeasy_paused() -> bool:
+    """기본값은 중지(1). 0/false/no 로 명시해야 재개된다."""
+    return os.environ.get("STOCKEASY_JOBS_PAUSED", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+_STOCKEASY_JOB_NAMES = frozenset({"스탁이지분석", "스탁이지주간", "스탁이지30분동기화"})
+_STOCKEASY_SYNC_JOB_NAMES = frozenset({"스탁이지동기화", "스탁이지30분동기화"})
+
+
+def _filter_registered_jobs(jobs):
+    """Remove paused Stockeasy loops before threads are created."""
+    if not _stockeasy_paused():
+        return jobs
+    return [(name, target) for name, target in jobs if name not in _STOCKEASY_JOB_NAMES]
+
+
+# 2026-12-04: stop() 이 대기를 깨우면 _wait_until/_wait_secs 가 정상 반환해, 잠들어 있던 일일
+# 루프들이 종료 중에 잡을 한꺼번에 시작했다(16:05:24 에 10개 → interrupted). 중지 중에는 새 잡을 받지 않는다.
+_SCHEDULER_STOPPING = threading.Event()
+
+
 def _run_job_safe(name: str, fn: Callable) -> bool:
+    """Run one job at most once per process at a time.
+
+    The claim surrounds the complete existing execution path, including any
+    synchronous subprocesses launched by ``fn``.  An overlap is an expected
+    no-op, so it does not create a second ledger row or affect retry/backoff
+    state in callers that interpret ``True`` as a completed scheduler tick.
+    """
+    if _SCHEDULER_STOPPING.is_set():
+        logger.info("[스케줄러] %s skipped_shutdown", name)
+        return False
+    with _ACTIVE_JOB_NAMES_LOCK:
+        if name in _ACTIVE_JOB_NAMES:
+            logger.info("[스케줄러] %s skipped_overlap", name)
+            return True
+        # stop() may race with the claim lock. Re-check while holding the
+        # claim lock so shutdown cannot start a job after the first gate.
+        if _SCHEDULER_STOPPING.is_set():
+            logger.info("[스케줄러] %s skipped_shutdown", name)
+            return False
+        _ACTIVE_JOB_NAMES.add(name)
+    try:
+        return _run_job_safe_claimed(name, fn)
+    finally:
+        with _ACTIVE_JOB_NAMES_LOCK:
+            _ACTIVE_JOB_NAMES.discard(name)
+
+
+def _run_job_safe_claimed(name: str, fn: Callable) -> bool:
     """Run one collection job with a durable ledger and DB-lock retries."""
 
     def run_once(attempt: int) -> bool:
@@ -313,11 +692,19 @@ def _run_job_safe(name: str, fn: Callable) -> bool:
             logger.info(f"[스케줄러] {name} 시작 (시도 {attempt})")
             _sub_track.failures = []
             try:
-                fn()
+                job_result = fn()
             finally:
                 sub_failures, _sub_track.failures = _sub_track.failures, None
             outputs = evaluate_job_outputs(name)
             refresh_job_health_snapshot(name, outputs)
+            if isinstance(job_result, _JobOutcome):
+                finish_collection_run(
+                    run_id,
+                    job_result.status,
+                    details={"datasets": outputs, **job_result.details},
+                )
+                logger.info(f"[스케줄러] {name} 완료 상태={job_result.status}")
+                return True
             warning = any(item["status"] != "healthy" for item in outputs) or bool(sub_failures)
             status = "success_with_warning" if warning else "success"
             finish_collection_run(run_id, status, details={"datasets": outputs, "subprocess_failures": sub_failures})
@@ -366,11 +753,19 @@ def _run_job_safe(name: str, fn: Callable) -> bool:
                 logger.info(f"[스케줄러] {name} 시작 (시도 {attempt})")
                 _sub_track.failures = []
                 try:
-                    fn()
+                    job_result = fn()
                 finally:
                     sub_failures, _sub_track.failures = _sub_track.failures, None
                 outputs = evaluate_job_outputs(name)
                 refresh_job_health_snapshot(name, outputs)
+                if isinstance(job_result, _JobOutcome):
+                    finish_collection_run(
+                        run_id,
+                        job_result.status,
+                        details={"datasets": outputs, **job_result.details},
+                    )
+                    logger.info(f"[스케줄러] {name} 완료 상태={job_result.status}")
+                    return True
                 warning = any(item["status"] != "healthy" for item in outputs) or bool(sub_failures)
                 status = "success_with_warning" if warning else "success"
                 finish_collection_run(run_id, status, details={"datasets": outputs, "subprocess_failures": sub_failures})
@@ -389,6 +784,41 @@ def _run_job_safe(name: str, fn: Callable) -> bool:
     return False
 
 
+def _startup_recovery_candidates(now: datetime | None = None) -> list[tuple[str, str]]:
+    """Return whitelisted restart-interrupted jobs that are outside their cadence."""
+    now = now or datetime.now()
+    conn = _connect_ledger()
+    try:
+        candidates: list[tuple[str, str]] = []
+        for name, (method_name, interval_seconds) in _STARTUP_RECOVERY_WHITELIST.items():
+            latest = conn.execute(
+                """SELECT status, error, started_at
+                   FROM collection_job_runs
+                   WHERE job_name=?
+                   ORDER BY run_id DESC LIMIT 1""",
+                (name,),
+            ).fetchone()
+            if not latest or latest["status"] != "interrupted" or latest["error"] != "scheduler_restarted":
+                continue
+            success = conn.execute(
+                """SELECT MAX(finished_at) AS finished_at
+                   FROM collection_job_runs
+                   WHERE job_name=? AND status IN ('success', 'success_with_warning', 'closed_ok')""",
+                (name,),
+            ).fetchone()
+            success_at = success["finished_at"] if success else None
+            if success_at:
+                try:
+                    if (now - datetime.fromisoformat(success_at)).total_seconds() <= interval_seconds:
+                        continue
+                except (TypeError, ValueError):
+                    logger.warning("[시작복구] %s 성공 시각 파싱 실패: %r", name, success_at)
+            candidates.append((name, method_name))
+        return candidates
+    finally:
+        conn.close()
+
+
 class CollectionScheduler:
     """
     전체 수집 주기를 관리하는 단일 스케줄러.
@@ -403,6 +833,8 @@ class CollectionScheduler:
         # integration setup. Starting the same loop twice doubles API traffic.
         self._start_lock = threading.Lock()
         self._started = False
+        self._periodic_report_backoff = _PeriodicReportBackoff()
+        self._stockeasy_sync_backoff = _StockeasySyncBackoff()
         self._kiwoom_rt_cursor = 0
         # 2026-09-24: 토큰 실패(8050 등)로 매 사이클 0건을 저장하고도 잡이 'success'로 남던
         # 침묵 실패 감시용 카운터. 실측: 09-22·09-23 장중 피드가 통째로 비었는데 원장에는
@@ -428,13 +860,22 @@ class CollectionScheduler:
                 return
             self._started = True
         self._stop_event.clear()
+        _SCHEDULER_STOPPING.clear()
         interrupted = interrupt_running_collection_runs()
         if interrupted:
             logger.warning(f"[스케줄러] 이전 프로세스 미종료 실행 {interrupted}건 정리")
+        try:
+            conn = connect_primary_db()
+            from news.ingest import ensure_schema
+            ensure_schema(conn); conn.close()
+        except Exception:
+            logger.exception("news schema initialization failed; continuing startup")
         jobs = [
             ("야간배치",        self._loop_nightly),
             ("월간업데이트",    self._loop_monthly),
             ("공시확인",        self._loop_disclosure),
+            ("분기실적catchup", self._loop_quarter_catchup),
+            ("정기보고서즉시반영", self._loop_periodic_report_immediate),
             ("공시최근증분",    self._loop_disclosure_recent_refresh),
             ("장중1분가격",     self._loop_intraday_price),
             ("장중5분수급",     self._loop_intraday_investor),
@@ -442,6 +883,9 @@ class CollectionScheduler:
             ("스크리너사전계산", self._loop_screener),
             ("공공데이터",      self._loop_public_data),
             ("KIS일별수집",    self._loop_kis_daily),         # ★ KIS API 전종목 OHLCV (KRX 차단 대체)
+            ("KIS아침종가확정", self._loop_kis_morning_finalize), # ★ 평일 06:30 직전 거래일 KIS 일봉 재수신(18:00 잠정 종가 확정, 07:10 대조 전)
+            ("KIS호가수집",    lambda: __import__("collectors.kis_orderbook_job", fromlist=["run_scheduler_loop"]).run_scheduler_loop(self._stop_event)),  # ★ 장중 watchlist bounded raw-first KIS orderbook
+            ("NPS근무지업데이트", lambda: __import__("collectors.nps_workplace_job", fromlist=["run_scheduler_loop"]).run_scheduler_loop(self._stop_event)),
             ("종가공식검증",    self._loop_close_verify),      # ★ 19:30 당일 종가 표본을 KRX 공식값과 대조(2026-09-25)
             ("월간피처스냅샷",  self._loop_feature_snapshot_monthly), # ★ 월 마지막 거래일 20:30 정본 스냅샷 재생성(스테이징→점검→교체, 2026-09-25 §11 S2)
             ("가드사후성과",    self._loop_guard_outcomes),    # ★ 영업일 20:50 virtual_guard_log 차단 진입의 5/20/60일 사후 수익 채움(§11 S3)
@@ -462,7 +906,7 @@ class CollectionScheduler:
             ("거시가격품질감사", self._loop_macro_price_quality),   # ★ 매일 07:05 심볼 혼입·범위 이탈 탐지
             ("미국일별시세팩터수집", self._loop_us_daily_quotes_and_factors), # ★ 매일 06:30 미국 전종목 OHLCV+팩터 stale-only
             ("미국바이오파이프라인", self._loop_us_biotech_pipeline), # ★ 매일 06:50 SEC 10-K/10-Q 기반 바이오 후보물질 보강
-            ("소스인텔리전스주간", self._loop_source_intelligence_weekly), # ★ 매주 일요일 10:00 트릴리온 등 등록 소스 티커 의견 재검토
+            ("소스인텔리전스주간", self._loop_source_intelligence_weekly), # ★ 매일 20:00 트릴리온 등 등록 소스 티커 의견 재검토(이름은 "주간"이지만 매일 실행 — _loop_source_intelligence_weekly)
             ("미국13F거물공시", self._loop_us_13f_refresh), # ★ 매일 07:12 SEC 13F + House PTR 갱신
             ("시장시그널브리핑", self._loop_market_signal_briefing), # ★ 매일 07:00 시장 5단계 국면 + AI 브리핑
             ("HOT섹터블로그",   self._loop_sector_blog),          # ★ 매일 07:00 블로그 신규 포스트 파싱
@@ -481,6 +925,7 @@ class CollectionScheduler:
             ("V12골든크로스",  self._loop_gc_20m),                   # ★ 장중 20분 V12 골든크로스 가상매매
             ("V-RECOVERY",    self._loop_rec_20m),                  # ★ 장중 20분 V-RECOVERY 낙폭반등 가상매매
             ("V-CONTRACT",    self._loop_cm_20m),                   # ★ 장중 20분 V-CONTRACT-MOMENTUM 해외수주 모멘텀 가상매매(2026-08-09)
+            ("전진검증신호등록", self._loop_forward_validation_capture), # ★ 평일 16:40 신호→성과→감사 독립 체인(2026-10-18)
             ("전방검증체크",   self._loop_forward_validation_check),  # ★ 매일 06:10 라이브 가상매매 실측으로 forward_validation 아티팩트 재평가(2026-08-13)
             ("전략센터상위5가상매매", self._loop_combo_daily),          # ★ 매일 18:35 전략센터 현재 상위 5개를 재선정해 가상매매
             ("키움연결체크",   self._loop_kiwoom_health),            # ★ 키움 REST 연결 상태 점검(장중 10분)
@@ -509,7 +954,15 @@ class CollectionScheduler:
             ("BigQuery동기화", self._loop_bigquery_sync),         # ★ 매일 23:30 BigQuery 전체 운영테이블 동기화 → 텐버거 BQ 분석
             ("BQ아침알림", self._loop_bq_morning_alert),          # ★ 매일 07:30 3배 패턴 아침 알림
             ("컨센서스수집",   self._loop_consensus),             # ★ 매일 04:00 한경 컨센서스 증분 수집
+            ("텔레그램언급집계", self._loop_tg_mentions),          # ★ 매일 06:50·20:15 수집된 채널 본문에서 종목 언급 집계 재생성(LLM·외부호출 없음)
+            ("데이터건강감시", self._loop_data_health),            # ★ 매일 09:00·19:45 업데이트 실패·지연 점검(읽기 전용) — 실패는 ERROR 로그
+            ("KeyIndicator경제지표", self._loop_key_indicator_eco),  # ★ 매일 08:10·18:40 Key Indicator 경제지표(한국은행 ECOS·KOSIS) 수집 — 데이터만, 알림 없음
+            ("메모리가격수집", self._loop_memory_price),  # ★ 매일 10:00·18:30 TrendForce DRAM/NAND spot snapshot
+            ("KeyIndicator해외뉴스", self._loop_key_indicator_global_news),  # ★ 매일 07:30·12:30·18:20 Key Indicator 해외 뉴스 수집 — 데이터만, 알림 없음
+            ("뉴스오프라인아카이브", self._loop_news_offline_archive),  # ★ 30분 RSS/gov/overseas ingest + archive
+            ("뉴스메일델타", self._loop_news_mail_delta),  # ★ 평일 07:00 KST closed-net TAR mail
             ("재무무결성일일", self._loop_financial_integrity_daily), # ★ 매일 06:20 재무 이상값 집계·무결성 리포트(2026-10-05~ 보고만, 값 변경 없음)
+            ("재무KPI일일", self._loop_financial_kpi_daily),       # ★ 매일 06:40 일반·고정분모 KPI 1회 기록
             ("재무무결점월간", self._loop_financial_integrity_monthly),  # ★ 매월 1일 05:00 재무 무결점 검사
             ("재무무결점분기", self._loop_financial_integrity_quarterly), # ★ 분기 공시마감 1주 후 자동 보완
             ("유니버스종가동기화", self._loop_universe_price_sync),
@@ -534,9 +987,10 @@ class CollectionScheduler:
             ("키움투자자수급", self._loop_kiwoom_investor_daily),       # ★ 매일 19:00 키움 ka10059 종목별 투자자 순매수 수집
             ("키움종목기본정보", self._loop_kiwoom_stock_universe),     # ★ 매주 월요일 06:30 키움 ka10001 PER/PBR/ROE/유동주식수 갱신
             ("키움대량체결", self._loop_kiwoom_large_trade_rank),      # ★ 장중 10분 키움 ka00190 대량체결 원본 순위
+            ("키움신용외국인스테이징", lambda: __import__("collectors.kiwoom_collect_only_job", fromlist=["run_scheduler_loop"]).run_scheduler_loop(self._stop_event)),  # ★ 19:30 collect-only; promotion remains manual --apply + --approval-ref
             ("카페시그널주간",  self._loop_cafe_signal_weekly),         # ★ 매주 월요일 07:10 지표상회 카페 종목/섹터 시그널 구조화
             ("카페시그널월간",  self._loop_cafe_signal_monthly),        # ★ 매월 1일 07:15 지표상회 카페 월간 시그널 구조화
-            ("체리형부최신채널", self._loop_cherry_latest_channel),      # ★ 매일 08:45 @Brianlee4 최신 체리형부 문서 증분 수집
+            ("체리형부최신채널", self._loop_cherry_latest_channel),      # ★ 매일 09:10 @Brianlee4 최신 체리형부 문서 증분 수집
             ("체리형부패밀리학습", self._loop_cherry_family_learning),   # ★ 매일 09:05 체리형부 family 등록상태 확인 + 재학습 로그 저장
             ("퀀트지표트리거",  self._loop_quant_indicator_signal),       # ★ 매일 07:40 지표 이상치 → 관련 종목 매수 후보 텔레그램
             ("거시지표백테스트", self._loop_macro_indicator_backtest),     # ★ 매주 월요일 07:50 거시지표×섹터 후보 검증
@@ -546,6 +1000,7 @@ class CollectionScheduler:
             ("가격점프감사재빌드", self._loop_price_jump_audit_rebuild), # ★ 매일 00:15 price_jump_audit 재빌드(2026-08-24 세션: 2주 이상 스테일 방치로 허위오탐 발생 확인, 재발방지)
             ("가격외부소스재대조", self._loop_naver_price_verify), # ★ 매일 00:20 신규 가격점프 이벤트만 Naver와 교차대조(--only-new, DART 미사용)
             ("가격커버리지백필", self._loop_naver_coverage_backfill), # ★ 매일 19:15 KIS일별수집 직후 그날 빠진 종목을 Naver로 즉시 백필
+            ("가격품질지표일일", self._loop_price_quality_metric_daily), # ★ 매일 20:00 가격 99.999% 실측 지표 1행 기록
             ("다중소스재무교차검증", self._loop_multi_source_financial_crosscheck), # ★ 매일 00:25 손익/현금흐름/매입재료비를 DART(anchor) vs FnGuide/Naver/Yahoo 다중소스로 교차검증(2026-08-26 세션, DART API 미사용 — FnGuide스크레이핑+naver_financial테이블+yfinance)
             ("전략센터주간재검증", self._loop_weekly_strategy_reverify), # ★ 매주 일요일 01:30 등록전략 전량 최신데이터로 재실행(2026-08-24: V8 승격/V10·V12 정직한 하향 확인된 바로 그 배치를 정기화)
             ("DART재무재수집",  self._loop_dart_financial_recollect),  # ★ 매일 00:30 DART 재무제표 재수집 (ETF/ETN/상폐 제외)
@@ -567,10 +1022,12 @@ class CollectionScheduler:
             ("RiskParity사이징",   self._loop_risk_parity_sizing),         # ★ 매일 18:10 종가 업데이트 후 RP 포지션 사이즈 갱신
             ("DART연구개발수집",   self._loop_dart_rd_collect),            # ★ 매주 토요일 04:00 전종목 R&D 비용 PostgreSQL 수집
         ]
+        jobs = _filter_registered_jobs(jobs)
         for name, target in jobs:
             t = threading.Thread(target=target, name=name, daemon=True)
             t.start()
             self._threads.append(t)
+
         logger.info(f"[스케줄러] {len(jobs)}개 잡 시작")
 
         # ★ 서버 재시작 후 당일 누락 데이터 자동 캐치업 (30초 딜레이 후 실행)
@@ -578,12 +1035,43 @@ class CollectionScheduler:
         t_catchup.start()
         self._threads.append(t_catchup)
 
+    def _loop_news_offline_archive(self):
+        """Run the offline news collector once every 30 minutes."""
+        from news.ingest import run_once, ensure_schema
+        from news.backfill import run_batch
+        while not self._stop_event.is_set():
+            def ingest():
+                conn = connect_primary_db()
+                try:
+                    ensure_schema(conn)
+                    result = run_once(conn)
+                    run_batch(conn, limit=150)  # legacy/pending items: bounded, rate-limited image archiving
+                    return result
+                finally: conn.close()
+            _run_job_safe("뉴스오프라인아카이브", ingest)
+            self._wait_secs(1800)
+
+    def _loop_news_mail_delta(self):
+        from scripts.closed_net.send_daily_bundle import send_daily
+        from pathlib import Path
+        from zoneinfo import ZoneInfo
+        out = Path(os.environ.get("NEWS_MAIL_OUT", "research_outputs/newsmail1"))
+        while not self._stop_event.is_set():
+            now = datetime.now(ZoneInfo("Asia/Seoul"))
+            if now.weekday() < 5 and now.hour == 7:
+                _run_job_safe("뉴스메일델타", lambda: send_daily(None, out, out / "state" / "watermark", now=now, send=True))
+                self._wait_secs(3600)
+            else:
+                self._wait_secs(30)
+
     def stop(self) -> None:
         """서버 shutdown 시 호출."""
         with self._start_lock:
             if not self._started:
                 return
             self._started = False
+        # 대기 중인 루프가 깨어나기 전에 먼저 세워야 한다.
+        _SCHEDULER_STOPPING.set()
         self._stop_event.set()
         logger.info("[스케줄러] 중지 신호 전송")
 
@@ -650,6 +1138,54 @@ class CollectionScheduler:
             self._wait_until(3, 30)
             _run_job_safe("공시확인", self._job_disclosure_check)
 
+    def _loop_quarter_catchup(self) -> None:
+        """매일 06:10, 공시마감 후 10일간 13:10에도 gated insert 실행."""
+        self._wait_secs(20)
+        while not self._stop_event.is_set():
+            now = datetime.now()
+            candidates = [now.replace(hour=6, minute=10, second=0, microsecond=0)]
+            if quarter_catchup_extra_window(now.date()):
+                candidates.append(now.replace(hour=13, minute=10, second=0, microsecond=0))
+            future = [value for value in candidates if value > now]
+            if not future:
+                tomorrow = now + timedelta(days=1)
+                next_day = tomorrow.replace(hour=6, minute=10, second=0, microsecond=0)
+                future = [next_day]
+            self._wait_secs(max(0.0, (min(future) - datetime.now()).total_seconds()))
+            if not self._stop_event.is_set():
+                _run_job_safe("분기실적catchup", self._job_quarter_catchup)
+
+    def _loop_periodic_report_immediate(self) -> None:
+        """07:00-23:59 every 20 minutes: refresh today's periodic DART reports."""
+        self._wait_secs(22)
+        while not self._stop_event.is_set():
+            now = datetime.now()
+            next_run = periodic_report_next_run(now)
+            self._wait_secs(max(0.0, (next_run - datetime.now()).total_seconds()))
+            if not self._stop_event.is_set():
+                remaining = self._periodic_report_backoff.remaining()
+                if remaining:
+                    logger.warning(
+                        "[정기보고서즉시반영] 실패 backoff 중 — 다음 시도까지 %s초, tick 건너뜀",
+                        int(remaining),
+                    )
+                    self._record_periodic_report_backoff_skip(remaining)
+                    continue
+                success = _run_job_safe("정기보고서즉시반영", self._job_periodic_report_immediate)
+                self._periodic_report_backoff.record(success, finished_at=time.monotonic())
+
+    def _record_periodic_report_backoff_skip(self, remaining: float) -> None:
+        try:
+            record_collection_outcome(
+                "정기보고서즉시반영",
+                status="skipped_backoff",
+                skipped_reason="periodic_report_failure_backoff",
+                exception=f"skipped while failure backoff active ({int(remaining)}s remaining)",
+                details={"backoff_remaining_seconds": round(remaining, 3)},
+            )
+        except Exception:
+            logger.exception("[정기보고서즉시반영] skipped_backoff 원장 기록 실패")
+
     def _loop_disclosure_recent_refresh(self) -> None:
         """DART 최근 공시 목록 증분 갱신 - 하루 4회 dart_disclosures upsert."""
         self._wait_secs(25)
@@ -671,12 +1207,44 @@ class CollectionScheduler:
             if not self._stop_event.is_set():
                 _run_job_safe("공시최근증분", self._job_disclosure_recent_refresh)
 
+    def _job_periodic_report_immediate(self) -> None:
+        """Refresh today's (and pre-09:00 yesterday's) periodic reports, then catch up only those filings."""
+        now = datetime.now()
+        today = now.date()
+        start = today - timedelta(days=1) if now.hour < 9 else today
+        refresh_script = str(Path(__file__).resolve().parent / "scripts" / "refresh_dart_disclosures_recent.py")
+        refresh = subprocess.run(
+            [sys.executable, refresh_script, "--start", start.strftime("%Y%m%d"),
+             "--end", today.strftime("%Y%m%d"), "--periodic-only"],
+            capture_output=True, text=True, timeout=600,
+            cwd=str(Path(__file__).resolve().parent),
+        )
+        if refresh.returncode == 2:
+            logger.warning("[정기보고서즉시반영] DART quota deferred; retrying next tick: %s", refresh.stdout[-500:])
+            _write_periodic_deferred_status("dart_quota")
+            raise RuntimeError("정기보고서즉시반영 deferred: DART quota status 020")
+        if refresh.returncode != 0:
+            raise RuntimeError(f"periodic DART refresh failed: {(refresh.stderr or refresh.stdout)[-800:]}")
+        catchup = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve().parent / "scripts" / "ops" / "quarter_catchup_20261121.py"),
+             "--apply", "--approval-ref", QUARTER_CATCHUP_APPROVAL_REF,
+             "--include-existing", "--event-date", today.strftime("%Y-%m-%d"),
+             *( ["--event-date", start.strftime("%Y-%m-%d")] if start != today else [] )],
+            capture_output=True, text=True, timeout=14400,
+            cwd=str(Path(__file__).resolve().parent),
+        )
+        if catchup.returncode != 0:
+            raise RuntimeError(
+                f"periodic quarter catch-up failed: {_subprocess_failure_text(catchup.stderr, catchup.stdout)}"
+            )
+        logger.info("[정기보고서즉시반영] 완료: %s", catchup.stdout[-500:] if catchup.stdout else "")
+
     def _job_disclosure_recent_refresh(self) -> None:
         """OpenDART 날짜범위 API로 최근 공시 목록을 빠르게 보강."""
         script = str(Path(__file__).resolve().parent / "scripts" / "refresh_dart_disclosures_recent.py")
         try:
             r = subprocess.run(
-                [sys.executable, script, "--days", "5"],
+                [sys.executable, script, "--days", str(disclosure_refresh_days(datetime.now().date()))],
                 capture_output=True,
                 text=True,
                 timeout=600,
@@ -771,6 +1339,7 @@ class CollectionScheduler:
             [
                 sys.executable,
                 "/Volumes/Realtek_NVME/stock_dashboard/runtime/scripts/ops/collect_global_macro_daily.py",
+                "--include-monthly",
             ],
             capture_output=True,
             text=True,
@@ -819,7 +1388,7 @@ class CollectionScheduler:
         """매 30분 — AI 스크리너 사전계산."""
         self._wait_secs(60)   # 서버 완전 기동 후 시작
         while not self._stop_event.is_set():
-            _run_job_safe("스크리너", self._job_screener_precompute)
+            _run_serial_precompute("스크리너", self._job_screener_precompute)
             self._wait_secs(1800)
 
     def _loop_public_data(self) -> None:
@@ -828,6 +1397,20 @@ class CollectionScheduler:
         while not self._stop_event.is_set():
             self._wait_until(18, 30, skip_weekend=True)
             _run_job_safe("공공데이터", self._job_public_data)
+            _run_job_safe("KRX주식수동기화", self._job_krx_share_sync)
+
+    def _job_krx_share_sync(self) -> None:
+        """공공데이터의 stock_price_daily 저장 직후 KRX 주식 수 이력 동기화."""
+        py = "/Volumes/Realtek_NVME/stock_dashboard/runtime/venv/bin/python"
+        result = subprocess.run(
+            [py, "scripts/review/sync_krx_share_history_20261030.py", "--apply",
+             "--claude-pass-ref", "user_approved_20261030_krx_share_sync"],
+            capture_output=True, text=True, timeout=1800,
+            cwd="/Volumes/Realtek_NVME/stock_dashboard/runtime",
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"KRX 주식 수 동기화 실패: {(result.stderr or result.stdout)[-1200:]}")
+        logger.info("[KRX주식수동기화] %s", result.stdout.strip()[-500:])
 
     def _loop_naver_fundamentals(self) -> None:
         """매일 02:00 — 네이버금융 전종목 PBR/PER/EPS 배치 수집."""
@@ -920,6 +1503,7 @@ class CollectionScheduler:
         # 영향 — dart_disclosures엔 잡히지만 financial_data 자동갱신은 트리거 안 됨).
         # 전일~당일 범위로 조회해 자정 전후 어느 쪽에 걸리든 놓치지 않도록 수정.
         today_codes: set[str] = set()
+        report_targets: dict[str, set[tuple[int, str]]] = {}
         yesterday_str = (date.today() - timedelta(days=1)).strftime("%Y%m%d")
         today_str = date.today().strftime("%Y%m%d")
 
@@ -931,8 +1515,22 @@ class CollectionScheduler:
                 for kind in ["A", "B"]:
                     df = dart.list(start=yesterday_str, end=today_str, kind=kind)
                     if df is not None and not df.empty and "stock_code" in df.columns:
-                        for c in df["stock_code"].dropna().unique():
-                            today_codes.add(str(c).zfill(6))
+                        for _, row in df.iterrows():
+                            if not row.get('stock_code'):
+                                continue
+                            code = str(row['stock_code']).zfill(6)
+                            today_codes.add(code)
+                            target = disclosure_report_target(row.get('report_nm'), row.get('bsns_year'), row.get('reprt_code'))
+                            if target:
+                                report_targets.setdefault(code, set()).add(target)
+                            else:
+                                ingest_path = Path(__file__).resolve().parent / 'research_outputs' / f'disclosure_ingest_{date.today():%Y%m%d}.jsonl'
+                                ingest_path.parent.mkdir(parents=True, exist_ok=True)
+                                with ingest_path.open('a', encoding='utf-8') as fh:
+                                    report_name = str(row.get('report_nm'))
+                                    stage = 'TARGET_UNMAPPED' if is_financial_report_name(report_name) else 'NOT_FINANCIAL_REPORT'
+                                    fh.write(json.dumps({'ts':datetime.now().isoformat(),'stock_code':code,'stage':stage,'report_nm':report_name,
+                                                         'bsns_year':row.get('bsns_year'),'reprt_code':row.get('reprt_code')},ensure_ascii=False)+'\n')
                 _opendart_ok = True
         except Exception as e:
             logger.warning(f"[공시확인] OpenDart API 실패 (IP 차단 등): {e}")
@@ -985,12 +1583,55 @@ class CollectionScheduler:
         logger.info(f"[공시확인] DART 공시 {len(today_codes)}종목 | 보통주 재무갱신 대상 {len(triggered)}종목")
 
         financial_updated: list[str] = []
+        ingest_path = Path(__file__).resolve().parent / "research_outputs" / f"disclosure_ingest_{date.today():%Y%m%d}.jsonl"
+        ingest_path.parent.mkdir(parents=True, exist_ok=True)
+        def ingest_log(code, stage, **extra):
+            with ingest_path.open('a', encoding='utf-8') as fh:
+                fh.write(json.dumps({'ts':datetime.now().isoformat(),'stock_code':str(code),'stage':stage,**extra},ensure_ascii=False)+'\n')
         for code in triggered:
+            ingest_log(code, 'detected')
             try:
-                if collector._has_dart_financial_disclosure(code):
-                    collector.collect_fundamentals(code, latest_only=True)
-                    financial_updated.append(code)
-                    time.sleep(0.3)
+                if not collector._has_dart_financial_disclosure(code):
+                    ingest_log(code, 'filtered', reason='no_financial_disclosure')
+                    continue
+                ingest_log(code, 'filtered', passed=True, period_basis='DART disclosure period')
+                error = None
+                for attempt in (1, 2):
+                    try:
+                        ingest_log(code, 'collect_start', attempt=attempt)
+                        collector.collect_fundamentals(code, latest_only=True,
+                                                       report_targets=sorted(report_targets.get(code, set())))
+                        ingest_log(code, 'collect_success', attempt=attempt)
+                        error = None
+                        break
+                    except Exception as exc:
+                        error = exc
+                        ingest_log(code, 'collect_failure', attempt=attempt,
+                                   exception_class=type(exc).__name__, error=str(exc),
+                                   bsns_year=sorted(report_targets.get(code, set()))[0][0] if report_targets.get(code) else None,
+                                   reprt_code=sorted(report_targets.get(code, set()))[0][1] if report_targets.get(code) else None)
+                        if attempt == 1:
+                            time.sleep(1)
+                if error is not None:
+                    ingest_log(code, 'next_day_retry', reason='same_day_retry_exhausted')
+                    continue
+                # Annual 11011 save is the trigger for policy D-6 Q4 rows.
+                # CFS and OFS are attempted independently; missing Q3 raw is
+                # fail-closed and only produces a log result.
+                try:
+                    from q4_d6_writer import build_q4
+                    q4_conn = connect_primary_db(timeout=60)
+                    for annual_year, report_code in sorted(report_targets.get(code, set())):
+                        if str(report_code) == '11011':
+                            for q4_fs in ('CFS', 'OFS'):
+                                build_q4(q4_conn, code, int(annual_year), q4_fs, raw_guard=True)
+                    q4_conn.commit()
+                    q4_conn.close()
+                except Exception as q4_exc:
+                    ingest_log(code, 'q4_d6_deferred', error=str(q4_exc))
+                financial_updated.append(code)
+                ingest_log(code, 'saved', row_count='collector_reported')
+                time.sleep(0.3)
             except Exception as e:
                 logger.warning(f"[공시확인] {code} 재무 갱신 오류: {e}")
 
@@ -1014,7 +1655,7 @@ class CollectionScheduler:
         """공시 수집 후 FnGuide로 잔여 공백 보완 (최근 4분기)."""
         import sqlite3 as _sl
         try:
-            from check_financial_integrity import fnguide_fill_financial, recent_quarters, check_financial_gaps, get_conn as _cfi_conn
+            from check_financial_integrity import recent_quarters, check_financial_gaps, get_conn as _cfi_conn
             qs = recent_quarters(4)
             conn = _cfi_conn()
             gaps = check_financial_gaps(conn, qs)
@@ -1023,9 +1664,8 @@ class CollectionScheduler:
             gap_codes = list({g["stock_code"] for g in gaps} & set(codes))
             if not gap_codes:
                 return
-            logger.info(f"[공시FnGuide] DART 수집 후 공백 {len(gap_codes)}종목 FnGuide 보완 시작")
-            fnguide_fill_financial(gap_codes, qs)
-            logger.info(f"[공시FnGuide] 보완 완료")
+            # 무인 쓰기 금지: FnGuide 보완은 승인된 수동 실행으로만 수행한다.
+            logger.info(f"[공시FnGuide] DART 수집 후 공백 {len(gap_codes)}종목 — 승인 필요(자동 보완 비활성): {sorted(gap_codes)[:20]}")
         except Exception as e:
             logger.warning(f"[공시FnGuide] 보완 오류: {e}")
 
@@ -1273,6 +1913,25 @@ class CollectionScheduler:
             except Exception as _e:
                 logger.error(f"[대차추가수집] {_e}")
 
+            # 공공데이터포털의 stock_price_daily는 KIS 잠정 행보다 늦게
+            # 공개될 수 있다. 수집 직후 전체 날짜를 재검사해야 다음 날
+            # 도착한 공식값도 잠정 행에서 자동 정정된다.
+            try:
+                from scripts.review.apply_price_provisional_close_krx_20261026 import reconcile_provisional_rows
+                _reconcile_conn = connect_stock_db(timeout=180)
+                _reconcile = reconcile_provisional_rows(
+                    _reconcile_conn, None, "user_policy_20261026_provisional_auto_reconcile"
+                )
+                from scripts.review.apply_price_backfill_krx_20261026 import fill_missing_from_official
+                _official_fill = fill_missing_from_official(
+                    _reconcile_conn, None, "user_approved_20261028_price_official_fill", apply=True
+                )
+                _reconcile_conn.commit()
+                _reconcile_conn.close()
+                logger.info("[공공데이터] provisional 전체 날짜 자동정정 %s, official 누락 보충 %s", _reconcile, _official_fill)
+            except Exception:
+                logger.exception("[공공데이터] provisional 자동정정 실패")
+
             logger.info(f"[공공데이터] 완료: {total_saved}건 저장")
         except Exception as e:
             logger.error(f"[공공데이터] {e}")
@@ -1298,6 +1957,57 @@ class CollectionScheduler:
             self._wait_secs(3600)
         logger.info("[KIS일별] 루프 종료")
 
+    def _loop_kis_morning_finalize(self) -> None:
+        """평일 06:30 — 직전 거래일 종가를 아침 KIS 일봉으로 확정한다.
+
+        2026-12-03(사용자 승인, PROPOSAL_BA): 18:00 KIS 일봉은 잠정값이라 표본의 74%가
+        이후 값과 달랐다. 07:10 에 받은 일봉은 평일 기록상 KRX 공식 종가와 180/182 일치.
+        """
+        self._wait_secs(240)
+        while not self._stop_event.is_set():
+            self._wait_until(6, 30, skip_weekend=True)
+            if self._stop_event.is_set():
+                break
+            _run_job_safe("KIS아침종가확정", self._job_kis_morning_finalize)
+            self._wait_secs(3600)
+
+    @staticmethod
+    def _previous_kr_trading_day(day):
+        prev = day - timedelta(days=1)
+        while not is_kr_trading_day(prev):
+            prev -= timedelta(days=1)
+        return prev
+
+    def _job_kis_morning_finalize(self) -> None:
+        today = date.today()
+        if not is_kr_trading_day(today):
+            logger.info("[KIS아침종가확정] 휴장일 — 스킵")
+            return
+        target = self._previous_kr_trading_day(today)
+        conn = connect_stock_db(timeout=120)
+        try:
+            official = conn.execute("SELECT COUNT(*) FROM stock_price_daily WHERE bas_dt=? AND close_price>0",
+                                    (target.strftime("%Y%m%d"),)).fetchone()[0]
+        finally:
+            conn.close()
+        if official > 0:
+            # 공식 종가가 이미 있는 날은 KIS 값으로 되덮지 않는다.
+            logger.info("[KIS아침종가확정] %s 공식 종가 %s행 존재 — 스킵", target, official)
+            return
+        with stock_db_write_lock("KIS아침종가확정", timeout=3) as acquired:
+            if not acquired:
+                raise RuntimeError("KIS 아침 종가 확정: 다른 DB writer 실행 중")
+            py = "/Volumes/Realtek_NVME/stock_dashboard/runtime/venv/bin/python"
+            if not os.path.exists(py):
+                py = sys.executable
+            ymd = target.strftime("%Y%m%d")
+            proc = subprocess.run([py, "collect_kis_ohlcv.py", "--start", ymd, "--end", ymd, "--provisional-days", "7"],
+                                  cwd="/Volumes/Realtek_NVME/stock_dashboard/runtime",
+                                  text=True, capture_output=True, timeout=1800)
+            logger.info("[KIS아침종가확정] %s", (proc.stdout or "")[-2000:])
+            if proc.returncode != 0:
+                raise RuntimeError(f"KIS 아침 종가 확정 실패(rc={proc.returncode}): {(proc.stderr or proc.stdout)[-500:]}")
+
     def _loop_close_verify(self) -> None:
         """영업일 19:30 — 당일 종가를 KRX 공식값(pykrx)과 표본 대조(장마감 전 스냅샷이 최종값으로 저장되는 사고 감지)."""
         self._wait_secs(120)
@@ -1316,7 +2026,8 @@ class CollectionScheduler:
                              cwd="/Volumes/Realtek_NVME/stock_dashboard/runtime")
         logger.info(f"[종가검증] {res.stdout.strip()[-400:]}")
         if res.returncode != 0:
-            raise RuntimeError(f"종가 공식 검증 실패(rc={res.returncode}): {res.stdout.strip()[-300:]}")
+            # 예외로 죽으면 stdout 이 비어 원인이 원장에 남지 않는다(12-04 19:30) — stderr 끝부분도 남긴다.
+            raise RuntimeError(f"종가 공식 검증 실패(rc={res.returncode}): {res.stdout.strip()[-300:]} {(res.stderr or '').strip()[-300:]}")
 
     @staticmethod
     def _is_last_kr_trading_day_of_month(day) -> bool:
@@ -1328,19 +2039,28 @@ class CollectionScheduler:
         return nxt.month != day.month
 
     def _loop_feature_snapshot_monthly(self) -> None:
-        """월 마지막 거래일 20:30 — 정본 strategy_feature_snapshot 재생성(§11 S2).
-        KIS 일별 18:00·종가검증 19:30 이후. 실패하면 다음 날 06:30에 한 번 재시도한다."""
+        """Monthly snapshot regeneration with missed-window recovery.
+        The canonical max date is the idempotency key; retries wait for the next evening."""
         self._wait_secs(180)
         while not self._stop_event.is_set():
             self._wait_until(20, 30, skip_weekend=False)
             if self._stop_event.is_set():
                 break
-            if self._is_last_kr_trading_day_of_month(datetime.now().date()):
-                if not _run_job_safe("월간피처스냅샷", self._job_feature_snapshot_monthly):
-                    self._wait_until(6, 30, skip_weekend=False)
-                    if self._stop_event.is_set():
-                        break
-                    _run_job_safe("월간피처스냅샷", self._job_feature_snapshot_monthly)
+            now = datetime.now()
+            try:
+                conn = connect_primary_db(readonly=True, timeout=30)
+                try:
+                    max_date = conn.execute(
+                        "SELECT MAX(snapshot_date)::text FROM strategy_feature_snapshot"
+                    ).fetchone()[0]
+                finally:
+                    conn.close()
+            except Exception:
+                logger.exception("[월간스냅샷] 기준일 조회 실패; 다음 주기에 재시도")
+                self._wait_secs(3600)
+                continue
+            if _feature_snapshot_recovery_due(now, max_date):
+                _run_job_safe("월간피처스냅샷", self._job_feature_snapshot_monthly)
             self._wait_secs(3600)
 
     def _job_feature_snapshot_monthly(self) -> None:
@@ -1488,13 +2208,34 @@ class CollectionScheduler:
             if proc.returncode != 0:
                 raise RuntimeError(f"KIS OHLCV 수집 실패(returncode={proc.returncode})")
 
+            # The intraday current-price writer intentionally remains enabled for
+            # the dashboard.  KIS daily collection is the active 18:00
+            # finalization boundary, so it must also run the shared
+            # provisional->official reconciliation here.  Previously this was
+            # only reached from the public-data/legacy KRX path, which is not
+            # guaranteed to run after this job (and can leave a 12:16
+            # market_price_api row as the daily close).
+            from scripts.review.apply_price_provisional_close_krx_20261026 import reconcile_provisional_rows
+            _finalize_conn = connect_stock_db(timeout=180)
+            try:
+                provisional_reconcile = reconcile_provisional_rows(
+                    _finalize_conn, None,
+                    "user_policy_20261026_provisional_auto_reconcile",
+                )
+                _finalize_conn.commit()
+            finally:
+                _finalize_conn.close()
+            logger.info("[KIS일별] provisional 공식 일봉 최종화 %s", provisional_reconcile)
+
             core_saved = self._collect_kis_core_indices()
             sub_saved = self._collect_derivative_indices()
             logger.info(f"[KIS일별] 주요지수 KIS {core_saved}건, 파생지수 fallback {sub_saved}건 저장")
+            from collectors.price_freshness import log_price_freshness; log_price_freshness("KIS", today)
 
     def _collect_kis_core_indices(self) -> int:
         """KIS 지수 현재가로 KOSPI/KOSDAQ/KOSPI200/KOSDAQ150 당일 값을 저장."""
         from kis_client import KISClient
+        from price_integrity import ensure_schema, gate_price_batch
 
         today = date.today()
         today_str = today.strftime("%Y-%m-%d")
@@ -1508,29 +2249,44 @@ class CollectionScheduler:
         saved = 0
         conn = connect_stock_db(timeout=30)
         try:
+            # This path writes directly (rather than through collect_kis_ohlcv.save_batch),
+            # so it must cross the same fail-closed boundary before any DML.  In particular,
+            # do not let a gate refusal fall through to the upsert below.
+            ensure_schema(conn)
             for kis_code, symbol in mapping.items():
                 price = client.get_index_price(kis_code)
                 if not price or not price.get("value"):
                     continue
-                conn.execute("""
-                    INSERT INTO price_history
-                        (stock_code, date, open, high, low, close, volume)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(stock_code, date) DO UPDATE SET
-                        open=excluded.open,
-                        high=excluded.high,
-                        low=excluded.low,
-                        close=excluded.close,
-                        volume=excluded.volume
-                """, (
-                    symbol, today_str,
-                    price.get("open") or price["value"],
-                    price.get("high") or price["value"],
-                    price.get("low") or price["value"],
-                    price["value"],
+                value = price["value"]
+                row = (
+                    today_str,
+                    price.get("open") or value,
+                    price.get("high") or value,
+                    price.get("low") or value,
+                    value,
                     price.get("volume") or 0,
-                ))
-                saved += 1
+                )
+                if not gate_price_batch(conn, symbol, [row], "kis.core_indices", provisional_days=1):
+                    logger.warning("[KIS일별] 지수 게이트 거부 — %s", symbol)
+                    continue
+                existing = conn.execute(
+                    "SELECT id FROM price_history WHERE stock_code=? AND date=?",
+                    (symbol, today_str),
+                ).fetchone()
+                if existing:
+                    from write_protection import safe_update
+                    result = safe_update(conn, "price_history", existing[0], {
+                        "open": row[1], "high": row[2], "low": row[3],
+                        "close": row[4], "volume": row[5],
+                    })
+                    saved += int(bool(result.get("updated") or result.get("protected")))
+                else:
+                    conn.execute("""
+                        INSERT INTO price_history
+                            (stock_code, date, open, high, low, close, volume)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """, (symbol, today_str, row[1], row[2], row[3], row[4], row[5]))
+                    saved += 1
             conn.commit()
         finally:
             conn.close()
@@ -1621,12 +2377,9 @@ class CollectionScheduler:
                 if cur.rowcount > 0:
                     ins += 1
                 else:
-                    cursor = conn.execute("""
-                        UPDATE price_history
-                        SET open=?, high=?, low=?, close=?, volume=?, trade_amount=?
-                        WHERE stock_code=? AND date=? AND (volume IS NULL OR volume=0)
-                    """, (open_, high, low, close, volume, trade_amount, code, today_str))
-                    upd += max(cursor.rowcount, 0)
+                    ph = conn.execute("SELECT id FROM price_history WHERE stock_code=? AND date=? AND (volume IS NULL OR volume=0)", (code, today_str)).fetchone()
+                    if ph:
+                        upd += int(safe_update(conn, "price_history", ph[0], {"open": open_, "high": high, "low": low, "close": close, "volume": volume, "trade_amount": trade_amount})["updated"])
                     # 2026-08-09 버그수정: 위 UPDATE는 volume이 비어있을 때만 실행되는데,
                     # KIS 등 다른 경로가 그날 행을 volume까지 이미 채워둔 상태(정상)이면
                     # trade_amount만 KRX전용 필드라 영원히 못 채워짐(2026-07~08 전종목
@@ -1642,15 +2395,12 @@ class CollectionScheduler:
                 # 2026-09-26 (HANDOFF §15 V4): 종가·기준일도 함께 갱신한다. 예전에는 시총·주식수만 갱신해 close/base_date가 2026-09-04에 굳었고, 병합·정리매매가 생기면
                 # 최신 시총과 오래된 종가가 어긋났다(5.0·10.0배/0.01배 '단위 역전' 15종목의 원인). 값은 오늘 KRX 행 그대로.
                 if close > 0:
-                    conn.execute(
-                        "UPDATE stock_universe SET close=?, open=?, high=?, low=?, volume=?, base_date=? WHERE stock_code=? AND (base_date IS NULL OR base_date <= ?)",
-                        (close, open_ or None, high or None, low or None, volume, today_str, code, today_str),
-                    )
+                    u = conn.execute("SELECT id FROM stock_universe WHERE stock_code=? AND (base_date IS NULL OR base_date <= ?)", (code, today_str)).fetchone()
+                    if u:
+                        safe_update(conn, "stock_universe", u[0], {"close": close, "open": open_, "high": high, "low": low, "volume": volume, "base_date": today_str})
                 if mktcap > 0:
-                    conn.execute(
-                        "UPDATE stock_universe SET market_cap=? WHERE stock_code=?",
-                        (mktcap, code),
-                    )
+                    u = conn.execute("SELECT id FROM stock_universe WHERE stock_code=?", (code,)).fetchone()
+                    if u: safe_update(conn, "stock_universe", u[0], {"market_cap": mktcap})
                 if list_shrs > 0:
                     conn.execute(
                         "UPDATE stock_universe SET shares_issued=? WHERE stock_code=?",
@@ -1706,9 +2456,30 @@ class CollectionScheduler:
         if del_cnt:
             logger.info(f"[KRX일별] close=0 잔존행 {del_cnt}건 삭제")
 
+        # 2026-10-26: KRX 확정값 수신 직후 잠정 KIS 행을 공식값으로 정정한다.
+        # 정책 승인: user_policy_20261026_provisional_auto_reconcile.
+        # 백업·data_fix_log(changed>0)·readback·멱등 처리는 공통 함수가 담당한다.
+        try:
+            from scripts.review.apply_price_provisional_close_krx_20261026 import reconcile_provisional_rows
+            provisional_reconcile = reconcile_provisional_rows(
+                conn, None, "user_policy_20261026_provisional_auto_reconcile"
+            )
+            logger.info("[KRX일별] provisional 자동정정 %s", provisional_reconcile)
+        except Exception:
+            conn.rollback()
+            raise
+
         conn.commit()
         conn.close()
         logger.info(f"[KRX일별] {today_str} 종목+{ins} 수정{upd} 지수+{idx_saved}")
+
+        # KRX 공식 일별행 반영 직후 거래 상태를 갱신한다.
+        # 상태 마스터 적용 계약: backup + data_fix_log(changed>0) + readback + idempotency.
+        try:
+            from scripts.review.apply_master_status_20261027 import refresh_daily_status
+            logger.info("[종목상태] KRX 수집 후 상태 갱신: %s", refresh_daily_status())
+        except Exception:
+            logger.exception("[종목상태] KRX 수집 후 상태 갱신 실패")
 
         # ── KRX 지수 수집 0건이면 Yahoo Finance로 보완 ───────────────────
         # NASDAQ(^IXIC), S&P500(^GSPC) 등
@@ -1783,6 +2554,8 @@ class CollectionScheduler:
         logger.info("[레이더해외가격] 루프 시작")
         self._wait_secs(30)  # 서버 기동 여유
         while not self._stop_event.is_set():
+            if self._stop_event.is_set() or _SCHEDULER_STOPPING.is_set():
+                break
             try:
                 from routes.market_radar import refresh_foreign_prices_sync
                 updated = refresh_foreign_prices_sync()
@@ -1806,7 +2579,7 @@ class CollectionScheduler:
         try:
             rows = conn.execute("""
                 SELECT stock_code FROM stock_universe
-                WHERE stock_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'
+                WHERE stock_code ~ '^[0-9A-Z]{6}$'
                   AND market IN ('유가증권', '코스닥', 'KOSPI', 'KOSDAQ')
                   AND COALESCE(stock_type, '보통주') = '보통주'
                   AND COALESCE(stock_name, '') NOT LIKE '%ETF%'
@@ -1867,19 +2640,9 @@ class CollectionScheduler:
                     # ★ amt 기준으로 스킵 여부 판단 (qty는 장중잡이 먼저 쓸 수 있음)
                     # 기존: qty 있으면 skip → 장중잡이 쓴 qty행이 amt 없이 남는 버그
                     # 수정: amt 없으면 항상 업데이트 (qty 포함 전체 갱신)
-                    cursor = conn.execute("""
-                        UPDATE price_history
-                        SET inst_net_buy     = ?,
-                            frn_net_buy      = ?,
-                            ind_net_buy      = ?,
-                            inst_net_buy_amt = ?,
-                            frn_net_buy_amt  = ?,
-                            ind_net_buy_amt  = ?
-                        WHERE stock_code=? AND date=?
-                          AND (inst_net_buy_amt IS NULL OR inst_net_buy_amt = 0)
-                          AND (frn_net_buy_amt  IS NULL OR frn_net_buy_amt  = 0)
-                    """, (iq, fq, dq, ia, fa, da, code, d))
-                    total_saved += max(cursor.rowcount, 0)
+                    ph = conn.execute("SELECT id FROM price_history WHERE stock_code=? AND date=? AND (inst_net_buy_amt IS NULL OR inst_net_buy_amt=0) AND (frn_net_buy_amt IS NULL OR frn_net_buy_amt=0)", (code, d)).fetchone()
+                    if ph:
+                        total_saved += int(safe_update(conn, "price_history", ph[0], {"inst_net_buy": iq, "frn_net_buy": fq, "ind_net_buy": dq, "inst_net_buy_amt": ia, "frn_net_buy_amt": fa, "ind_net_buy_amt": da})["updated"])
 
                 if (i + 1) % 50 == 0:
                     conn.commit()
@@ -2043,6 +2806,28 @@ class CollectionScheduler:
             conn.close()
         return saved
 
+    def _startup_recover_interrupted_jobs(self) -> None:
+        """Replay eligible restart-interrupted jobs once, after startup settles."""
+        if not _precompute_memory_guard():
+            logger.warning("[시작복구] memory guard denied; interrupted-job recovery skipped")
+            return
+        candidates = _startup_recovery_candidates()
+        if not candidates:
+            logger.info("[시작복구] 재실행할 허용 잡 없음")
+            return
+        logger.info("[시작복구] scheduler_restarted 복구 대상 %d건", len(candidates))
+        for index, (name, method_name) in enumerate(candidates):
+            if self._stop_event.is_set():
+                return
+            if not _precompute_memory_guard():
+                logger.warning("[시작복구] memory guard denied; remaining recovery skipped")
+                return
+            if index:
+                self._wait_secs(5)  # serialized gap; bounded by the 3–30s policy
+            fn = getattr(self, method_name)
+            logger.info("[시작복구] %s 1회 재실행", name)
+            _run_job_safe(name, fn)
+
     def _startup_catchup(self) -> None:
         """서버 재시작 후 당일 누락된 잡을 감지해 즉시 실행.
 
@@ -2054,6 +2839,8 @@ class CollectionScheduler:
         self._wait_secs(30)  # 서버 완전 기동 대기
         if self._stop_event.is_set():
             return
+
+        self._startup_recover_interrupted_jobs()
 
         now = datetime.now()
         target_day = now.date()
@@ -2205,9 +2992,12 @@ class CollectionScheduler:
             try:
                 rows = conn.execute(
                     f"SELECT DISTINCT stock_code FROM {table} "
-                    f"WHERE stock_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'"
+                    f"WHERE LENGTH(stock_code)=6"
                 ).fetchall()
-                codes.update(r[0] for r in rows)
+                codes.update(
+                    str(r[0]).upper() for r in rows
+                    if r and re.fullmatch(r"[0-9A-Z]{6}", str(r[0] or "").upper())
+                )
             except Exception:
                 pass
         return list(codes)
@@ -2218,15 +3008,15 @@ class CollectionScheduler:
         codes: set[str] = set()
         for query in (
             "SELECT DISTINCT stock_code FROM watchlist "
-            "WHERE stock_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'",
+            "WHERE LENGTH(stock_code)=6",
             "SELECT DISTINCT stock_code FROM peak_holding "
-            "WHERE is_active=1 AND stock_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'",
+            "WHERE is_active=1 AND LENGTH(stock_code)=6",
             "SELECT DISTINCT stock_code FROM portfolio "
-            "WHERE stock_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'",
+            "WHERE LENGTH(stock_code)=6",
         ):
             try:
                 rows = conn.execute(query).fetchall()
-                codes.update(r[0] for r in rows)
+                codes.update(r[0] for r in rows if r and re.fullmatch(r"[0-9A-Z]{6}", str(r[0] or "").upper()))
             except Exception:
                 pass
         return list(codes)
@@ -2240,12 +3030,17 @@ class CollectionScheduler:
                 SELECT DISTINCT stock_code
                 FROM stock_universe
                 WHERE LENGTH(stock_code)=6
-                  AND stock_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'
                   AND UPPER(COALESCE(market,'')) IN ('KOSPI','KOSDAQ')
                 ORDER BY stock_code
                 """
             ).fetchall()
-            codes = [r[0] for r in rows if r and r[0]]
+            # Keep this predicate portable across the PostgreSQL primary and
+            # legacy SQLite. The old wildcard predicate raised on PostgreSQL;
+            # broad exception handling then silently returned an empty universe.
+            codes = [
+                r[0] for r in rows
+                if r and re.fullmatch(r"[0-9A-Z]{6}", str(r[0] or "").upper())
+            ]
             if codes:
                 return codes
         except Exception:
@@ -2267,6 +3062,15 @@ class CollectionScheduler:
         if result.returncode != 0:
             raise RuntimeError(f"collect_dart_cashflow_batch.py failed: {result.stderr[-500:]}")
         logger.info(f"[현금흐름배치] 완료: {result.stdout[-300:] if result.stdout else ''}")
+
+        capex_q_plan = subprocess.run(
+            [sys.executable, "scripts/ops/collect_capex_q_dart_nulls.py", "--dry-run"],
+            cwd="/Volumes/Realtek_NVME/stock_dashboard/runtime",
+            capture_output=True, text=True, timeout=900,
+        )
+        logger.info("[CapEx-Q DART NULL 계획] returncode=%s stdout=%s", capex_q_plan.returncode, capex_q_plan.stdout[-500:] if capex_q_plan.stdout else "")
+        if capex_q_plan.returncode != 0:
+            logger.warning("[CapEx-Q DART NULL 계획] stderr=%s", capex_q_plan.stderr[-500:])
 
         derived = subprocess.run(
             [sys.executable, "scripts/build_cash_conversion_signals.py", "--since-year", "2020"],
@@ -2297,6 +3101,30 @@ class CollectionScheduler:
         )
         if fcf_derived.returncode != 0:
             logger.warning(f"[FCF파생지표] stderr: {fcf_derived.stderr[-300:]}")
+
+    def _job_quarter_catchup(self) -> None:
+        """Run the approved insert-only quarterly catch-up and fail loudly."""
+        result = subprocess.run(
+            [
+                "/Volumes/Realtek_NVME/stock_dashboard/runtime/venv/bin/python",
+                "scripts/ops/quarter_catchup_20261121.py",
+                "--apply",
+                "--approval-ref",
+                QUARTER_CATCHUP_APPROVAL_REF,
+                "--include-existing",
+                "--retry-days",
+                "3",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=14400,
+            cwd="/Volumes/Realtek_NVME/stock_dashboard/runtime",
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"quarter_catchup_20261121.py failed: {_subprocess_failure_text(result.stderr, result.stdout)}"
+            )
+        logger.info("[분기실적catchup] 완료: %s", result.stdout[-500:] if result.stdout else "")
 
     def _job_naver_fundamentals(self) -> None:
         """네이버금융 전종목 PBR/PER/EPS 배치 수집 → financial_data + stock_universe 동시 갱신.
@@ -2445,7 +3273,11 @@ class CollectionScheduler:
     def _job_sector_taxonomy(self) -> None:
         script = str(Path(__file__).resolve().parent / "scripts" / "rebuild_sector_taxonomy.py")
         result = subprocess.run(
-            [sys.executable, script],
+            # 2026-10-26: 스탁이지는 전략 보유종목 조회만 사용 — valuation/data(전종목, 로그인 필요)
+            # 수집 중단. 2026-11-28: --skip-stockeasy가 실제로 전달되지 않아 매일 401로
+            # 실패만 기록하던 버그 수정. 대신 stockeasy_rs(이미 수집된 rs.json 재사용, 신규
+            # 요청 없음)로 종합 RS 대섹터·중섹터를 반영.
+            [sys.executable, script, "--skip-stockeasy"],
             cwd=str(Path(__file__).resolve().parent),
             capture_output=True,
             text=True,
@@ -2792,12 +3624,40 @@ class CollectionScheduler:
     # 스탁이지 전략 분석 (매일 16:30 + 일요일 09:00 주간 요약)
     # ══════════════════════════════════════════════════════════
 
+    def _run_stockeasy_job(self, name: str, fn) -> bool:
+        """스탁이지 잡은 사용자 지시(2026-11-22)로 한동안 중지. 재개: 환경변수 STOCKEASY_JOBS_PAUSED=0 후 재시작."""
+        if _stockeasy_paused():
+            logger.debug("[%s] 스탁이지 잡 일시중지(STOCKEASY_JOBS_PAUSED) — 건너뜀", name)
+            return False
+        if name in _STOCKEASY_SYNC_JOB_NAMES:
+            backoff = getattr(self, "_stockeasy_sync_backoff", None)
+            if backoff is None:  # supports lightweight __new__ instances in tests
+                backoff = self._stockeasy_sync_backoff = _StockeasySyncBackoff()
+            remaining = backoff.remaining()
+            if remaining:
+                try:
+                    record_collection_outcome(
+                        name,
+                        status="skipped_backoff",
+                        skipped_reason="stockeasy_sync_failure_backoff",
+                        exception=f"retry in {int(remaining)}s",
+                        details={"backoff_remaining_seconds": round(remaining, 3)},
+                    )
+                except Exception:
+                    logger.exception("[%s] skipped_backoff 원장 기록 실패", name)
+                logger.info("[%s] skipped_backoff", name)
+                return False
+            success = _run_job_safe(name, fn)
+            backoff.record(success, finished_at=time.monotonic())
+            return success
+        return _run_job_safe(name, fn)
+
     def _loop_stockeasy_analysis(self) -> None:
         """매일 16:30 장마감 후 — 스탁이지 3전략 분석 + 텔레그램."""
         self._wait_secs(90)
         while not self._stop_event.is_set():
             self._wait_until(16, 30)
-            _run_job_safe("스탁이지분석", self._job_stockeasy_analysis)
+            self._run_stockeasy_job("스탁이지분석", self._job_stockeasy_analysis)
 
     def _loop_stockeasy_weekly(self) -> None:
         """매주 일요일 09:00 — 주간 전략 패턴 요약 리포트."""
@@ -2817,7 +3677,7 @@ class CollectionScheduler:
             secs = max(0.0, (next_run - datetime.now()).total_seconds())
             self._wait_secs(secs)
             if not self._stop_event.is_set():
-                _run_job_safe("스탁이지주간", self._job_stockeasy_weekly)
+                self._run_stockeasy_job("스탁이지주간", self._job_stockeasy_weekly)
 
     def _job_stockeasy_analysis(self) -> None:
         """스탁이지 3전략 현황 분석 + 로직 적응 검증(조정 전/후 텔레그램).
@@ -2857,7 +3717,7 @@ class CollectionScheduler:
         """장중 5분 / 장외 30분 — StockEasy 모멘텀 편입 즉시 실주문."""
         self._wait_secs(60)
         while not self._stop_event.is_set():
-            _run_job_safe("스탁이지동기화", self._job_stockeasy_30m_sync)
+            self._run_stockeasy_job("스탁이지동기화", self._job_stockeasy_30m_sync)
             # 장중(09:00~15:30)은 5분, 그 외 30분 대기
             from datetime import datetime as _dt
             _now = _dt.now()
@@ -2873,6 +3733,15 @@ class CollectionScheduler:
             from stockeasy_autotrade import run_stockeasy_all_strategies_sync
             result = run_stockeasy_all_strategies_sync()
             logger.info(f"[스탁이지30분동기화] {result}")
+            # A successful wrapper return is not enough: when StockEasy is
+            # unreachable, every per-strategy fetch can fail while the wrapper
+            # still reports ok=True. Let the ledger/alert path record failure.
+            strategy_results = result.get("results") if isinstance(result, dict) else None
+            if isinstance(strategy_results, dict) and strategy_results:
+                failed = [name for name, item in strategy_results.items()
+                          if isinstance(item, dict) and item.get("ok") is False]
+                if len(failed) == len(strategy_results):
+                    raise RuntimeError(f"스탁이지 전 전략 수집 실패: {','.join(failed)}")
         except Exception as e:
             logger.error(f"[스탁이지30분동기화] 오류: {e}", exc_info=True)
             raise  # 2026-10-02: 실패를 삼키면 원장에 success로 남아 침묵 실패가 된다
@@ -3045,6 +3914,34 @@ class CollectionScheduler:
         while not self._stop_event.is_set():
             self._wait_until(6, 15)
             _run_job_safe("전방검증체크", self._job_forward_validation_check)
+
+    def _loop_forward_validation_capture(self) -> None:
+        """평일 16:40 — 전진검증 표본을 독립적으로 등록·완결·감사한다."""
+        self._wait_secs(100)
+        while not self._stop_event.is_set():
+            self._wait_until(16, 40, skip_weekend=True)
+            if self._stop_event.is_set():
+                return
+            if is_kr_trading_day(date.today()):
+                _run_job_safe("전진검증신호등록", self._job_forward_validation_capture)
+
+    def _job_forward_validation_capture(self) -> None:
+        """신호 등록 → 사후성과 계산 → 전진검증 감사의 독립 실행 체인."""
+        try:
+            from scripts.capture_strategy_center_forward_signals import capture
+            from live_signal_tracker import update_outcomes
+            from scripts.audit_forward_validation import audit
+
+            captured = capture()
+            outcomes = update_outcomes()
+            result = audit()
+            logger.info(
+                "[전진검증신호등록] captured=%s outcomes=%s strategies=%s",
+                captured.get("captured", 0), outcomes, result.get("strategies", []),
+            )
+        except Exception as e:
+            logger.error(f"[전진검증신호등록] 오류: {e}", exc_info=True)
+            raise
 
     def _job_forward_validation_check(self) -> None:
         try:
@@ -3324,8 +4221,7 @@ class CollectionScheduler:
                 conn.close()
 
             if not universe:
-                logger.info("[키움실시간스냅샷] 대상 종목 없음")
-                return
+                raise RuntimeError("[키움실시간스냅샷] 장중 대상 종목 없음")
 
             batch_size = max(20, int(getattr(config, "KIWOOM_RT_BATCH_SIZE", 120)))
             batches_per_cycle = max(1, int(getattr(config, "KIWOOM_RT_BATCHES_PER_CYCLE", 6)))
@@ -3338,6 +4234,8 @@ class CollectionScheduler:
             chunks_done = 0
             covered = 0
             failures: list[str] = []
+            ws_msg_counts: dict[str, int] = {}
+            ws_sample_keys: list[str] = []
 
             for _ in range(batches_per_cycle):
                 start = self._kiwoom_rt_cursor
@@ -3357,6 +4255,11 @@ class CollectionScheduler:
                 if not ws_result.get("ok"):
                     failures.append(str(ws_result.get("reason") or "unknown"))
                 ws_saved += int(ws_result.get("saved") or 0)
+                for _k, _v in (ws_result.get("msg_counts") or {}).items():
+                    ws_msg_counts[_k] = ws_msg_counts.get(_k, 0) + int(_v or 0)
+                for _keys in ws_result.get("sample_keys") or []:
+                    if len(ws_sample_keys) < 3 and _keys not in ws_sample_keys:
+                        ws_sample_keys.append(_keys)
                 chunks_done += 1
                 covered += len(batch)
                 self._kiwoom_rt_cursor = end if end < total else 0
@@ -3389,14 +4292,15 @@ class CollectionScheduler:
                 self._kiwoom_rt_zero_cycles += 1
                 logger.error(
                     f"[키움실시간스냅샷] 저장 0건 (연속 {self._kiwoom_rt_zero_cycles}회) — "
-                    f"토큰/WS 경로 점검 필요 (universe={total} chunks={chunks_done})"
+                    f"토큰/WS 경로 점검 필요 (universe={total} chunks={chunks_done} msgs={ws_msg_counts})"
                 )
                 if self._kiwoom_rt_zero_cycles >= 3:
                     # ok=True인데 3사이클 연속 0건 = 조용한 데이터 유실. 3분에 1회만 실패로 승격한다.
                     self._kiwoom_rt_zero_cycles = 0
                     raise RuntimeError(
                         f"키움 실시간 스냅샷 3사이클 연속 저장 0건 "
-                        f"(universe={total} chunks={chunks_done})"
+                        f"(universe={total} chunks={chunks_done} msgs={ws_msg_counts} "
+                        f"keys_without_code={ws_sample_keys})"
                     )
             else:
                 self._kiwoom_rt_zero_cycles = 0
@@ -3427,6 +4331,9 @@ class CollectionScheduler:
                 max_conditions=max(1, int(getattr(config, "KIWOOM_CONDITION_SCAN_LIMIT", 100)))
             )
             if not result.get("ok"):
+                if result.get("reason") == "closed_ok":
+                    logger.info("[키움조건검색] closed_ok")
+                    return _JobOutcome("closed_ok", {"reason": "closed_ok"})
                 raise RuntimeError(result.get("reason") or "condition snapshot failed")
             logger.info("[키움조건검색] 완료: %s", result)
         except Exception as exc:
@@ -4020,10 +4927,11 @@ class CollectionScheduler:
             stocks = [r[0] for r in conn.execute("""
                 SELECT stock_code FROM stock_universe
                 WHERE market IN ('유가증권','코스닥','KOSPI','KOSDAQ')
-                  AND stock_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'
+                  AND LENGTH(stock_code)=6
                   AND market_cap IS NOT NULL
                 ORDER BY market_cap DESC
-            """).fetchall()]
+            """).fetchall()
+            if r and re.fullmatch(r"[0-9A-Z]{6}", str(r[0] or "").upper())]
             conn.close()
             kc = KiwoomCollector()
             result = kc.bulk_collect_foreign_holding(stock_codes=stocks)
@@ -4074,7 +4982,9 @@ class CollectionScheduler:
             from scripts.build_shareholder_profile import rebuild as rebuild_shareholder_profile
             insider_stats = collect_insider_holdings_bulk(limit=0)
             logger.info(f"[DART임원매매bulk] 완료: {insider_stats}")
-            major_stats = collect_major_holders_bulk()
+            # Bounded stale-first rotation prevents the DART per-key budget
+            # from being spent forever on the same market-cap prefix.
+            major_stats = collect_major_holders_bulk(limit=1000)
             logger.info(f"[DART주요주주bulk] 완료: {major_stats}")
             profile_stats = rebuild_shareholder_profile()
             logger.info(f"[주식수/주요주주프로필] bulk 재생성 완료: {profile_stats}")
@@ -4083,12 +4993,11 @@ class CollectionScheduler:
             raise  # 2026-10-02: 실패를 삼키면 원장에 success로 남아 침묵 실패가 된다
 
     def _loop_dart_backlog(self) -> None:
-        """매주 일요일 01:20 — DART 수주잔고 분기 수집(2020년 이후)."""
+        """매주 일요일 01:20 — 신규 DART 수주잔고만, 일일 5,000호출 상한."""
         self._wait_secs(45)
         while not self._stop_event.is_set():
             now = datetime.now()
-            days_to_sunday = (6 - now.weekday()) % 7 or 7
-            next_run = (now + timedelta(days=days_to_sunday)).replace(hour=1, minute=20, second=0, microsecond=0)
+            next_run = _next_weekly_occurrence(now, 6, 1, 20)
             self._wait_secs(max(0.0, (next_run - datetime.now()).total_seconds()))
             if not self._stop_event.is_set():
                 _run_job_safe("DART수주잔고", self._job_dart_backlog)
@@ -4098,16 +5007,14 @@ class CollectionScheduler:
         try:
             from collectors.dart_backlog_collector import collect_backlog_quarterly
             y_to = datetime.now().year
-            stats = collect_backlog_quarterly(year_from=2020, year_to=y_to, limit=None, report_type="CFS")
-            missing_stats = collect_backlog_quarterly(
+            stats = collect_backlog_quarterly(
                 year_from=2020,
                 year_to=y_to,
                 limit=None,
                 report_type="CFS",
-                missing_only=True,
-                eligible_only=True,
+                incremental=True,
+                daily_call_limit=5_000,
             )
-            stats["missing_only_retry"] = missing_stats
             logger.info(f"[DART수주잔고] 완료: {stats}")
         except Exception as e:
             logger.error(f"[DART수주잔고] 잡 오류: {e}", exc_info=True)
@@ -4132,39 +5039,45 @@ class CollectionScheduler:
         self._wait_secs(60)
         while not self._stop_event.is_set():
             now = datetime.now()
-            days_to_sunday = (6 - now.weekday()) % 7 or 7
-            next_run = (now + timedelta(days=days_to_sunday)).replace(hour=1, minute=50, second=0, microsecond=0)
+            next_run = _next_weekly_occurrence(now, 6, 1, 50)
             self._wait_secs(max(0.0, (next_run - datetime.now()).total_seconds()))
             if not self._stop_event.is_set():
                 _run_job_safe("DART원가재고", self._job_dart_cost)
+
+    def _build_inventory_sales_signals(self, y_to: int, phase: str) -> None:
+        """재고·매출·수주 시그널 재빌드. 수집(~8h)이 중간에 끊겨도 갱신되도록 수집 전/후 모두 호출한다."""
+        try:
+            import subprocess as _subprocess
+            import sys as _sys
+            _script = Path(__file__).resolve().parent / "scripts" / "build_inventory_sales_signals.py"
+            _proc = _subprocess.run(
+                [_sys.executable, str(_script), "--since-year", str(y_to - 6)],
+                cwd=str(Path(__file__).resolve().parent),
+                capture_output=True,
+                text=True,
+                timeout=900,
+            )
+            if _proc.returncode == 0:
+                logger.info(f"[DART원가재고] 재고·매출·수주 시그널 빌드 완료({phase}): {_proc.stdout.strip()}")
+            else:
+                logger.warning(
+                    f"[DART원가재고] 재고·매출·수주 시그널 빌드 실패({phase}) "
+                    f"rc={_proc.returncode} stdout={_proc.stdout[-500:]} stderr={_proc.stderr[-500:]}"
+                )
+        except Exception as _sig_e:
+            logger.warning(f"[DART원가재고] 재고·매출·수주 시그널 빌드 오류({phase}): {_sig_e}")
 
     def _job_dart_cost(self) -> None:
         """DART 정기보고서 기반 매입재료비/재고/감가상각 분기 적재."""
         try:
             from collectors.dart_cost_collector import collect_cost_quarterly
             y_to = datetime.now().year
+            # 2026-11-20: 수집이 ~8시간 걸리고 중간에 끊기면 아래 빌드에 도달하지 못해 시그널이
+            # 10-02 이후 갱신되지 않았다. 이미 적재된 데이터로 먼저 한 번 빌드한다.
+            self._build_inventory_sales_signals(y_to, "수집 전")
             stats = collect_cost_quarterly(year_from=y_to - 5, year_to=y_to, limit=None, report_type="CFS")
             logger.info(f"[DART원가재고] 완료: {stats}")
-            try:
-                import subprocess as _subprocess
-                import sys as _sys
-                _script = Path(__file__).resolve().parent / "scripts" / "build_inventory_sales_signals.py"
-                _proc = _subprocess.run(
-                    [_sys.executable, str(_script), "--since-year", str(y_to - 6)],
-                    cwd=str(Path(__file__).resolve().parent),
-                    capture_output=True,
-                    text=True,
-                    timeout=900,
-                )
-                if _proc.returncode == 0:
-                    logger.info(f"[DART원가재고] 재고·매출·수주 시그널 빌드 완료: {_proc.stdout.strip()}")
-                else:
-                    logger.warning(
-                        "[DART원가재고] 재고·매출·수주 시그널 빌드 실패 "
-                        f"rc={_proc.returncode} stdout={_proc.stdout[-500:]} stderr={_proc.stderr[-500:]}"
-                    )
-            except Exception as _sig_e:
-                logger.warning(f"[DART원가재고] 재고·매출·수주 시그널 빌드 오류: {_sig_e}")
+            self._build_inventory_sales_signals(y_to, "수집 후")
         except Exception as e:
             logger.error(f"[DART원가재고] 잡 오류: {e}", exc_info=True)
             raise  # 2026-10-02: 실패를 삼키면 원장에 success로 남아 침묵 실패가 된다
@@ -4174,8 +5087,7 @@ class CollectionScheduler:
         self._wait_secs(75)
         while not self._stop_event.is_set():
             now = datetime.now()
-            days_to_sunday = (6 - now.weekday()) % 7 or 7
-            next_run = (now + timedelta(days=days_to_sunday)).replace(hour=2, minute=20, second=0, microsecond=0)
+            next_run = _next_weekly_occurrence(now, 6, 2, 20)
             self._wait_secs(max(0.0, (next_run - datetime.now()).total_seconds()))
             if not self._stop_event.is_set():
                 _run_job_safe("DART매입재료비", self._job_dart_material_purchase)
@@ -4214,8 +5126,7 @@ class CollectionScheduler:
         self._wait_secs(80)
         while not self._stop_event.is_set():
             now = datetime.now()
-            days_to_sunday = (6 - now.weekday()) % 7 or 7
-            next_run = (now + timedelta(days=days_to_sunday)).replace(hour=2, minute=55, second=0, microsecond=0)
+            next_run = _next_weekly_occurrence(now, 6, 2, 55)
             self._wait_secs(max(0.0, (next_run - datetime.now()).total_seconds()))
             if not self._stop_event.is_set():
                 _run_job_safe("DART직원수", self._job_dart_employee_count)
@@ -4252,8 +5163,7 @@ class CollectionScheduler:
         self._wait_secs(85)
         while not self._stop_event.is_set():
             now = datetime.now()
-            days_to_sunday = (6 - now.weekday()) % 7 or 7
-            next_run = (now + timedelta(days=days_to_sunday)).replace(hour=3, minute=10, second=0, microsecond=0)
+            next_run = _next_weekly_occurrence(now, 6, 3, 10)
             self._wait_secs(max(0.0, (next_run - datetime.now()).total_seconds()))
             if not self._stop_event.is_set():
                 _run_job_safe("DART임직원CH", self._job_dart_ch_extra)
@@ -4338,8 +5248,7 @@ class CollectionScheduler:
         self._wait_secs(90)
         while not self._stop_event.is_set():
             now = datetime.now()
-            days_to_sunday = (6 - now.weekday()) % 7 or 7
-            next_run = (now + timedelta(days=days_to_sunday)).replace(hour=3, minute=30, second=0, microsecond=0)
+            next_run = _next_weekly_occurrence(now, 6, 3, 30)
             self._wait_secs(max(0.0, (next_run - datetime.now()).total_seconds()))
             if not self._stop_event.is_set():
                 _run_job_safe("DART세그먼트", self._job_dart_segment)
@@ -4379,6 +5288,140 @@ class CollectionScheduler:
             self._wait_until(4, 0, skip_weekend=False)
             _run_job_safe("컨센서스수집", self._job_consensus)
 
+    # ── 텔레그램 종목 언급 집계 (telegram_monitor(LLM) 대체: 수집된 본문에서 종목명 일치로 집계) ──────
+    def _loop_tg_mentions(self) -> None:
+        while not self._stop_event.is_set():
+            now = datetime.now()
+            slots = [now.replace(hour=6, minute=50, second=0, microsecond=0),
+                     now.replace(hour=20, minute=15, second=0, microsecond=0)]
+            nxt = min((t for t in slots if t > now), default=slots[0] + timedelta(days=1))
+            self._stop_event.wait(timeout=max(1.0, (nxt - now).total_seconds()))
+            if self._stop_event.is_set():
+                break
+            _run_job_safe("텔레그램언급집계", self._job_tg_mentions)
+
+    def _job_tg_mentions(self) -> None:
+        try:
+            from scripts.ops.tg_mentions_from_posts import main as _tg_main
+            rc = _tg_main(["--days", "35"])
+            if rc != 0:
+                raise RuntimeError(f"텔레그램 언급 집계 실패 rc={rc}")
+        except Exception as e:
+            logger.error("[텔레그램언급집계] 잡 오류: %s", e, exc_info=True)
+            raise
+
+    # ── 데이터 건강 감시 (업데이트가 조용히 실패하는 것을 매일 찾아 보고) ─────────────
+    def _loop_data_health(self) -> None:
+        self._wait_secs(90)
+        while not self._stop_event.is_set():
+            now = datetime.now()
+            slots = [now.replace(hour=9, minute=0, second=0, microsecond=0),
+                     now.replace(hour=19, minute=45, second=0, microsecond=0)]
+            nxt = min((t for t in slots if t > now), default=slots[0] + timedelta(days=1))
+            self._stop_event.wait(timeout=max(1.0, (nxt - now).total_seconds()))
+            if self._stop_event.is_set():
+                break
+            _run_job_safe("데이터건강감시", self._job_data_health)
+
+    def _job_data_health(self) -> None:
+        try:
+            from scripts.ops.data_health_watchdog import run as _run_watchdog
+            res = _run_watchdog()
+            for f in res.get("findings", []):
+                (logger.error if f["severity"] == "fail" else logger.warning)(
+                    "[데이터건강감시] %s — %s (항목 %d)", f["title"], f["detail"], len(f.get("items") or []))
+            logger.info("[데이터건강감시] 점검 완료: %s fail=%s warn=%s", res["status"], res["counts"]["fail"], res["counts"]["warn"])
+        except Exception as e:
+            logger.error("[데이터건강감시] 잡 오류: %s", e, exc_info=True)
+            raise
+
+    # ── Key Indicator 경제지표 수집 (별도 저장소 ceo-briefing-platform) ─────────────
+    KEY_INDICATOR_ROOT = "/Volumes/Realtek_NVME/AI System/codex/ceo-briefing-platform"
+
+    def _loop_key_indicator_eco(self) -> None:
+        """매일 08:10·18:40 — Key Indicator 경제지표를 수집한다. 2026-11-21: 환경변수 이름 불일치로 6/30 이후 멈춰 있었음."""
+        while not self._stop_event.is_set():
+            # 다음 실행 시각: 08:10 또는 18:40 중 가까운 쪽(기동 직후 대기 없이 바로 계산 — 슬롯 직전 기동에도 놓치지 않음)
+            now = datetime.now()
+            slots = [now.replace(hour=8, minute=10, second=0, microsecond=0),
+                     now.replace(hour=18, minute=40, second=0, microsecond=0)]
+            nxt = min((t for t in slots if t > now), default=slots[0] + timedelta(days=1))
+            self._stop_event.wait(timeout=max(1.0, (nxt - now).total_seconds()))
+            if self._stop_event.is_set():
+                break
+            _run_job_safe("KeyIndicator경제지표", self._job_key_indicator_eco)
+
+    def _job_key_indicator_eco(self) -> None:
+        try:
+            root = self.KEY_INDICATOR_ROOT
+            result = subprocess.run(
+                [sys.executable, f"{root}/backend/eco_fetch_only.py"],  # KI venv에는 sqlalchemy가 없어 db_compat import 실패 → 서비스 파이썬 사용(11-28 결정, 변경 금지)
+                cwd=f"{root}/backend", capture_output=True, text=True, timeout=900,
+            )
+            tail = (result.stdout or "")[-300:]
+            if result.returncode != 0:
+                raise RuntimeError(f"경제지표 수집 실패 rc={result.returncode}: {(result.stderr or '')[-300:]}")
+            logger.info("[KeyIndicator경제지표] 완료: %s", tail.replace("\n", " | "))
+        except Exception as e:
+            logger.error("[KeyIndicator경제지표] 잡 오류: %s", e, exc_info=True)
+            raise
+
+    def _loop_memory_price(self) -> None:
+        """매일 10:00·18:30 — TrendForce 공개 DRAM/NAND spot 일별 스냅샷."""
+        while not self._stop_event.is_set():
+            now = datetime.now()
+            slots = [
+                now.replace(hour=10, minute=0, second=0, microsecond=0),
+                now.replace(hour=18, minute=30, second=0, microsecond=0),
+            ]
+            nxt = min((t for t in slots if t > now), default=slots[0] + timedelta(days=1))
+            self._stop_event.wait(timeout=max(1.0, (nxt - now).total_seconds()))
+            if self._stop_event.is_set():
+                break
+            _run_job_safe("메모리가격수집", self._job_memory_price)
+
+    def _job_memory_price(self) -> None:
+        try:
+            from collectors.dram_spot_collector import collect_memory_prices
+
+            count = collect_memory_prices()
+            if count <= 0:
+                raise RuntimeError("TrendForce DRAM/NAND spot collector returned no snapshots")
+            logger.info("[메모리가격수집] 완료: %d snapshots", count)
+        except Exception as e:
+            logger.error("[메모리가격수집] 잡 오류: %s", e, exc_info=True)
+            raise
+
+    def _loop_key_indicator_global_news(self) -> None:
+        """매일 07:30·12:30·18:20 — Key Indicator 해외 뉴스만 수집한다."""
+        while not self._stop_event.is_set():
+            now = datetime.now()
+            slots = [
+                now.replace(hour=7, minute=30, second=0, microsecond=0),
+                now.replace(hour=12, minute=30, second=0, microsecond=0),
+                now.replace(hour=18, minute=20, second=0, microsecond=0),
+            ]
+            nxt = min((t for t in slots if t > now), default=slots[0] + timedelta(days=1))
+            self._stop_event.wait(timeout=max(1.0, (nxt - now).total_seconds()))
+            if self._stop_event.is_set():
+                break
+            _run_job_safe("KeyIndicator해외뉴스", self._job_key_indicator_global_news)
+
+    def _job_key_indicator_global_news(self) -> None:
+        try:
+            root = self.KEY_INDICATOR_ROOT
+            result = subprocess.run(
+                [f"{root}/backend/.venv/bin/python", f"{root}/backend/ingest_global_only.py"],
+                cwd=f"{root}/backend", capture_output=True, text=True, timeout=900,
+            )
+            tail = (result.stdout or "")[-300:]
+            if result.returncode != 0:
+                raise RuntimeError(f"해외 뉴스 수집 실패 rc={result.returncode}: {(result.stderr or '')[-300:]}")
+            logger.info("[KeyIndicator해외뉴스] 완료: %s", tail.replace("\n", " | "))
+        except Exception as e:
+            logger.error("[KeyIndicator해외뉴스] 잡 오류: %s", e, exc_info=True)
+            raise
+
     def _job_consensus(self) -> None:
         """한경 컨센서스 최근 3일치 증분 수집."""
         try:
@@ -4405,11 +5448,12 @@ class CollectionScheduler:
         logger.info("[재무무결성일일] 루프 종료")
 
     def _job_financial_integrity_daily(self) -> None:
-        """재무 품질 이상 집계(보고만 — 2026-10-05부터 수리 안 함, §9-2-8 #2 반복 루프 차단) 후 data_integrity_check 리포트 저장."""
+        """재무 품질 이상 집계(보고만 — 발견 건수는 실패가 아님) 후 리포트 저장."""
         try:
+            root = Path(__file__).resolve().parent
             repair = subprocess.run(
                 [sys.executable, "scripts/ops/repair_integrity_findings_20260727.py"],
-                cwd="/Volumes/Realtek_NVME/stock_dashboard/runtime",
+                cwd=str(root),
                 capture_output=True,
                 text=True,
                 timeout=900,
@@ -4430,7 +5474,7 @@ class CollectionScheduler:
                     "--out-dir",
                     "research_outputs/data_integrity_daily",
                 ],
-                cwd="/Volumes/Realtek_NVME/stock_dashboard/runtime",
+                cwd=str(root),
                 capture_output=True,
                 text=True,
                 timeout=900,
@@ -4448,6 +5492,56 @@ class CollectionScheduler:
         except Exception as e:
             logger.error(f"[재무무결성일일] 오류: {e}", exc_info=True)
             raise  # 2026-10-02: 실패를 삼키면 원장에 success로 남아 침묵 실패가 된다
+
+    def _loop_financial_kpi_daily(self) -> None:
+        """매일 06:40 — 재무 검증표와 일반·고정분모 KPI를 기록한다."""
+        logger.info("[재무KPI일일] 루프 시작")
+        self._wait_secs(80)
+        while not self._stop_event.is_set():
+            self._wait_until(6, 40, skip_weekend=False)
+            if self._stop_event.is_set():
+                break
+            _run_job_safe("재무KPI일일", self._job_financial_kpi_daily)
+        logger.info("[재무KPI일일] 루프 종료")
+
+    def _job_financial_kpi_daily(self) -> None:
+        """측정 전용 스크립트를 실행한다. 같은 KST 날짜는 중복 기록하지 않는다."""
+        today = datetime.now().date().isoformat()
+        conn = connect_primary_db(readonly=True, timeout=30)
+        try:
+            exists = conn.execute(
+                """SELECT 1 FROM data_quality_metrics_daily
+                   WHERE measured_at LIKE %s AND kpi_scope=%s LIMIT 1""",
+                (today + "%", "일반·고정분모"),
+            ).fetchone()
+        finally:
+            conn.close()
+        if exists:
+            logger.info("[재무KPI일일] 오늘 측정행 존재 — 중복 실행 생략")
+            return
+
+        try:
+            result = subprocess.run(
+                [sys.executable, "scripts/review/build_field_verification_20261003.py"],
+                cwd="/Volumes/Realtek_NVME/stock_dashboard/runtime",
+                capture_output=True, text=True, timeout=900,
+            )
+        except subprocess.TimeoutExpired as exc:
+            self._notify_financial_kpi_failure("timeout(900s)")
+            raise RuntimeError("financial KPI timeout") from exc
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "unknown failure")[-1000:]
+            self._notify_financial_kpi_failure(detail)
+            raise RuntimeError(f"financial KPI failed rc={result.returncode}")
+        logger.info("[재무KPI일일] 완료: %s", (result.stdout or "")[-1000:])
+
+    @staticmethod
+    def _notify_financial_kpi_failure(detail: str) -> None:
+        try:
+            from notifier import send as send_telegram
+            send_telegram(f"재무 KPI 일일 측정 실패: {detail}", key=f"financial_kpi_{datetime.now().date().isoformat()}")
+        except Exception:
+            logger.error("[재무KPI일일] 텔레그램 경보 실패", exc_info=True)
 
     def _loop_financial_integrity_monthly(self) -> None:
         """매월 1일 05:00 — 재무제표·현금흐름표 무결점 검사 및 자동 보완."""
@@ -4643,7 +5737,7 @@ class CollectionScheduler:
             import subprocess, sys
             script = str(Path(__file__).resolve().parent / "scripts" / "build_corporate_action_adjustment_engine.py")
             result = subprocess.run(
-                [sys.executable, script], capture_output=True, text=True, timeout=300,
+                [sys.executable, script, "--write-events"], capture_output=True, text=True, timeout=300,
                 cwd=str(Path(__file__).resolve().parent),
             )
             if result.returncode == 0:
@@ -4738,10 +5832,10 @@ class CollectionScheduler:
                         GROUP BY stock_code
                     ) fss ON fss.stock_code = su.stock_code
                     WHERE su.market IN ('유가증권','코스닥','KOSPI','KOSDAQ')
-                      AND su.stock_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'
+                      AND LENGTH(su.stock_code)=6
                       AND (fss.last_fetched IS NULL
-                           OR fss.last_fetched::timestamp < datetime('now','-7 days'))
-                """).fetchone()
+                           OR fss.last_fetched < ?)
+                """, ((datetime.now() - timedelta(days=7)).isoformat(timespec="seconds"),)).fetchone()
                 _c.close()
                 backlog = (row[0] if row else 0)
             except Exception:
@@ -5142,12 +6236,7 @@ class CollectionScheduler:
             self._wait_until(19, 0, skip_weekend=True)
             if self._stop_event.is_set():
                 break
-            try:
-                import requests as _req
-                resp = _req.post("http://localhost:8000/api/ibd-screener/compute-ibd-rs", timeout=600)
-                logger.info(f"[IBDRS일별계산] 완료: {resp.text[:200]}")
-            except Exception as e:
-                logger.error(f"[IBDRS일별계산] 오류: {e}")
+            _run_ibd_rs_once()
             self._wait_secs(23 * 3600)
         logger.info("[IBDRS일별계산] 루프 종료")
 
@@ -5160,8 +6249,7 @@ class CollectionScheduler:
             # 일요일(weekday=6) 03:00까지 대기
             import datetime as _dt
             now = _dt.datetime.now()
-            days_to_sunday = (6 - now.weekday()) % 7 or 7
-            next_sunday = now.replace(hour=3, minute=0, second=0, microsecond=0) + _dt.timedelta(days=days_to_sunday)
+            next_sunday = _next_weekly_occurrence(now, 6, 3, 0)
             wait_secs = max(0, (next_sunday - now).total_seconds())
             self._stop_event.wait(timeout=wait_secs)
             if self._stop_event.is_set():
@@ -5669,6 +6757,27 @@ class CollectionScheduler:
         except Exception as e:
             logger.error(f"[가격커버리지백필] 오류: {e}", exc_info=True)
             raise  # 2026-10-02: 실패를 삼키면 원장에 success로 남아 침묵 실패가 된다
+        from collectors.price_freshness import log_price_freshness; log_price_freshness("Naver", date.today())
+
+    def _loop_price_quality_metric_daily(self) -> None:
+        """매일 20:00 — 가격 품질을 읽고 data_quality_metrics_daily에 1행만 기록."""
+        import subprocess, sys
+        logger.info("[가격품질지표] 루프 시작")
+        self._wait_secs(210)
+        while not self._stop_event.is_set():
+            self._wait_until(20, 0, skip_weekend=False)
+            try:
+                result = subprocess.run(
+                    [sys.executable, "scripts/review/record_price_quality_metric_daily_20261026.py", "--apply"],
+                    cwd="/Volumes/Realtek_NVME/stock_dashboard/runtime",
+                    capture_output=True, text=True, timeout=300,
+                )
+                if result.returncode == 0:
+                    logger.info("[가격품질지표] 완료: %s", (result.stdout or "")[-800:])
+                else:
+                    logger.warning("[가격품질지표] 실패: %s", (result.stderr or "")[-800:])
+            except Exception as exc:  # noqa: BLE001
+                logger.error("[가격품질지표] 오류: %s", exc, exc_info=True)
 
     def _loop_weekly_strategy_reverify(self) -> None:
         """매주 일요일 01:30 — 등록된 전략 전량을 최신 가격/데이터로 재실행해
@@ -5759,7 +6868,7 @@ class CollectionScheduler:
                 logger.info("[DART재무재수집] Q2 검증 수집: %s", q2_result.stdout[-500:])
 
             script = "/Volumes/Realtek_NVME/stock_dashboard/runtime/scripts/ops/legacy_dart_recollect.py"
-            cmd = [sys.executable, script, "--resume"]
+            cmd = [sys.executable, script, "--resume", "--with-ofs", "--year", str(latest_year), "--year", str(max(2016, latest_year - 1))]
             logger.info(f"[DART재무재수집] 시작: {' '.join(cmd)}")
             result = subprocess.run(
                 cmd,
@@ -5857,10 +6966,7 @@ class CollectionScheduler:
             import datetime as _dt
             now = _dt.datetime.now()
             # 다음 일요일 04:00 계산
-            days_to_sunday = (6 - now.weekday()) % 7 or 7
-            next_run = (now + _dt.timedelta(days=days_to_sunday)).replace(
-                hour=4, minute=0, second=0, microsecond=0
-            )
+            next_run = _next_weekly_occurrence(now, 6, 4, 0)
             wait_secs = max(0, (next_run - now).total_seconds())
             self._stop_event.wait(timeout=wait_secs)
             if self._stop_event.is_set():
@@ -6025,7 +7131,7 @@ class CollectionScheduler:
             self._wait_until(4, 40, skip_weekend=False)
             if self._stop_event.is_set():
                 break
-            _run_job_safe("턴어라운드워치사전계산", self._job_turnaround_watch_precompute)
+            _run_serial_precompute("턴어라운드워치사전계산", self._job_turnaround_watch_precompute)
         logger.info("[턴어라운드워치사전계산] 루프 종료")
 
     def _job_turnaround_watch_precompute(self) -> None:
@@ -6069,7 +7175,7 @@ class CollectionScheduler:
             self._wait_until(4, 45, skip_weekend=False)
             if self._stop_event.is_set():
                 break
-            _run_job_safe("체리형부스크리너사전계산", self._job_cherry_screener_precompute)
+            _run_serial_precompute("체리형부스크리너사전계산", self._job_cherry_screener_precompute)
         logger.info("[체리형부스크리너사전계산] 루프 종료")
 
     def _job_cherry_screener_precompute(self) -> None:
@@ -6084,6 +7190,62 @@ class CollectionScheduler:
             raise  # 2026-10-02: 실패를 삼키면 원장에 success로 남아 침묵 실패가 된다
 
     # ── FnGuide/DART 전종목 순차 교차검증 (매일 03:15, FNGUIDE 일일한도 준수) ────
+    def _fnguide_quarterly_snapshot_pending(self) -> bool:
+        """Keep the 03:15 annual sweep from consuming quota reserved for Q3.
+
+        The quarterly snapshot job runs at 04:00 and uses the same shared
+        FNGUIDE limiter.  A separate 03:15 sweep can otherwise consume most of
+        the 1,500-call bucket before the Q3 backfill starts.  This probe is
+        intentionally read-only; if the attempt table is not present yet, the
+        safe default is to yield so the 04:00 job can create it.
+        """
+        from datetime import date
+
+        today = date.today()
+        if today >= date(today.year, 11, 15):
+            year, quarter = today.year, 3
+        elif today >= date(today.year, 8, 15):
+            year, quarter = today.year, 2
+        elif today >= date(today.year, 5, 16):
+            year, quarter = today.year, 1
+        else:
+            year, quarter = today.year - 1, 3
+
+        conn = None
+        try:
+            conn = connect_primary_db(readonly=True, timeout=30)
+            row = conn.execute(
+                """
+                SELECT 1
+                  FROM stock_universe su
+                 WHERE su.market IN ('유가증권','코스닥','KOSPI','KOSDAQ')
+                   AND COALESCE(su.stock_name, '') NOT LIKE '%ETF%'
+                   AND COALESCE(su.stock_name, '') NOT LIKE '%ETN%'
+                   AND su.stock_code ~ '^[0-9A-Z]{6}$'
+                   AND COALESCE(su.stock_type, '') IN ('', '보통주')
+                   AND COALESCE(su.stock_name, '') NOT LIKE '%스팩%'
+                   AND NOT EXISTS (
+                         SELECT 1 FROM financial_source_snapshot s
+                          WHERE s.stock_code = su.stock_code
+                            AND s.data_source = 'fnguide'
+                            AND s.year = ? AND s.quarter = ?
+                            AND s.fetched_at >= '2026-09-26'
+                   )
+                 LIMIT 1
+                """,
+                (year, quarter),
+            ).fetchone()
+            return row is not None
+        except Exception as exc:
+            logger.warning(
+                "[FnGuideDART전종목검증] quarterly backlog probe failed; yielding quota: %s",
+                exc,
+            )
+            return True
+        finally:
+            if conn is not None:
+                conn.close()
+
     def _loop_fnguide_dart_verify_sweep(self) -> None:
         """2026-08-09(2) 신규 — financial_source_snapshot(FnGuide) vs financial_data(DART)
         연간 P&L/BS 교차검증(cross_validate_annual)을 전종목(~2,585개, 우선주 제외)에 대해
@@ -6107,6 +7269,12 @@ class CollectionScheduler:
         logger.info("[FnGuideDART전종목검증] 루프 종료")
 
     def _job_fnguide_dart_verify_sweep(self) -> None:
+        if self._fnguide_quarterly_snapshot_pending():
+            logger.info(
+                "[FnGuideDART전종목검증] quarterly snapshot backlog is pending; "
+                "yielding shared FNGUIDE quota to the 04:00 collector"
+            )
+            return
         try:
             import sys as _sys
             from pathlib import Path as _Path
@@ -6380,6 +7548,19 @@ class CollectionScheduler:
                 f"saved={result.get('total_saved',0):,}행 "
                 f"target_dt={result.get('target_dt')} skipped_existing={result.get('skipped_existing',0)}"
             )
+            # Kiwoom EOD is the approved source of truth for supply amounts.
+            # Finalization is idempotent and runs immediately after collection.
+            finalize = Path(__file__).resolve().parent / "scripts" / "review" / "apply_supply_finalize_kiwoom_20261029.py"
+            metric = Path(__file__).resolve().parent / "scripts" / "review" / "record_supply_quality_metric_daily_20261029.py"
+            for label, script in (("수급자동확정", finalize), ("수급품질지표", metric)):
+                proc = subprocess.run(
+                    [sys.executable, str(script), "--apply", "--approval-ref", "user_approved_20261029_supply_finalize"]
+                    if label == "수급자동확정" else [sys.executable, str(script), "--apply"],
+                    cwd=str(Path(__file__).resolve().parent), capture_output=True, text=True, timeout=900,
+                )
+                if proc.returncode:
+                    raise RuntimeError(f"[{label}] failed rc={proc.returncode}: {proc.stderr[-2000:]}")
+                logger.info(f"[{label}] {proc.stdout.strip()}")
         except Exception as e:
             logger.error(f"[키움투자자수급] 오류: {e}", exc_info=True)
             raise  # 2026-10-02: 실패를 삼키면 원장에 success로 남아 침묵 실패가 된다
@@ -6392,10 +7573,7 @@ class CollectionScheduler:
         while not self._stop_event.is_set():
             import datetime as _dt
             now = _dt.datetime.now()
-            days_to_monday = (0 - now.weekday()) % 7 or 7
-            next_run = (now + _dt.timedelta(days=days_to_monday)).replace(
-                hour=6, minute=30, second=0, microsecond=0
-            )
+            next_run = _next_weekly_occurrence(now, 0, 6, 30)
             wait_secs = max(0, (next_run - now).total_seconds())
             self._stop_event.wait(timeout=wait_secs)
             if self._stop_event.is_set():
@@ -6693,10 +7871,12 @@ class CollectionScheduler:
             raise RuntimeError((result.stderr or result.stdout or "quant major indicator daily failed")[-800:])
 
     def _loop_cherry_latest_channel(self) -> None:
-        """매일 08:45 — @Brianlee4 세션으로 최신 체리형부 채널 증분 수집."""
+        """매일 09:10 — @Brianlee4 세션으로 최신 체리형부 채널 증분 수집."""
         logger.info("[체리형부최신채널] 루프 시작")
         while not self._stop_event.is_set():
-            self._wait_until(8, 45, skip_weekend=False)
+            # 08:30 collector가 최근 실측상 09:05까지 같은 Telethon 세션을
+            # 사용하므로, 09:10으로 분리해 SQLite session lock 충돌을 피한다.
+            self._wait_until(9, 10, skip_weekend=False)
             if self._stop_event.is_set():
                 break
             _run_job_safe("체리형부최신채널", self._job_cherry_latest_channel)
@@ -6716,7 +7896,15 @@ class CollectionScheduler:
             )
             logger.info(f"[체리형부최신채널] 완료: returncode={result.returncode} stdout={result.stdout[-500:] if result.stdout else ''}")
             if result.returncode != 0:
-                logger.error(f"[체리형부최신채널] 오류: {result.stderr[-700:] if result.stderr else ''}")
+                detail = (result.stderr or result.stdout or "collector exited without a diagnostic")[-700:]
+                logger.error(f"[체리형부최신채널] 실패: {detail}")
+                raise RuntimeError(f"cherry latest channel collector failed: {detail}")
+            diagnostic = f"{result.stdout or ''}\n{result.stderr or ''}"
+            if "closed_ok:" in diagnostic:
+                return _JobOutcome(
+                    "closed_ok",
+                    {"reason": "Telegram channel private/banned; source disabled", "diagnostic": diagnostic[-700:]},
+                )
         except subprocess.TimeoutExpired:
             logger.error("[체리형부최신채널] 30분 타임아웃")
         except Exception as e:
@@ -7014,7 +8202,13 @@ class CollectionScheduler:
                 timeout=3600,
             )
             logger.info(f"[미국일별시세팩터수집] 완료: returncode={result.returncode}")
-            if result.returncode != 0:
+            if result.returncode == 2:
+                # exit 2 == only per-ticker integrity blocks (basis mismatch etc.); the
+                # other tickers were written normally. The rebalance has its own
+                # session-coverage gate (>=95% core universe), so a handful of blocked
+                # tickers must not freeze the whole virtual portfolio.
+                logger.warning("[미국일별시세팩터수집] 무결성 차단 종목 있음(rc=2) - 리밸런싱은 커버리지 게이트로 진행")
+            elif result.returncode != 0:
                 logger.error(f"[미국일별시세팩터수집] 오류: {result.stderr[-300:] if result.stderr else ''}")
                 return
             # The rebalance consumes exactly the just-collected US session.  It

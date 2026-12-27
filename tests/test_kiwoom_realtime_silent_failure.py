@@ -152,6 +152,19 @@ class KiwoomRealtimeSilentFailure(unittest.TestCase):
         self.assertIn("3사이클 연속", str(ctx.exception))
         self.assertEqual(self.sched._kiwoom_rt_zero_cycles, 0)
 
+    def test_zero_tick_cycles_stay_failures_and_report_message_types(self):
+        # A registered subscription with no ticks for the whole watch universe
+        # during market hours is data loss, not a quiet market (12-01: 10
+        # failures 11:59-15:05).  The failure must carry what did arrive.
+        _FakeCollector.responses = [{"ok": True, "saved": 0, "msg_counts": {"REG": 1, "PING": 2}}]
+        self.sched._kiwoom_rt_zero_cycles = 2
+
+        with self.assertRaises(RuntimeError) as ctx:
+            self.sched._job_kiwoom_realtime()
+
+        self.assertIn("3사이클 연속", str(ctx.exception))
+        self.assertIn("msgs={'REG'", str(ctx.exception))
+
     # ── 원인 3: 장중 피드가 계약에 묶여 실제 공백이 stale로 드러난다 ────────
     def test_intraday_contract_is_wired_to_the_job(self):
         # `_save_realtime_snapshot`이 쓰는 세 저장 경로가 모두 계약에 묶여야 한다.

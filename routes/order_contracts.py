@@ -23,6 +23,7 @@ DART에는 "수주잔고" 표준 필드가 없다. 대신 기업이 수시로 �
 from __future__ import annotations
 
 from db_compat import connect_primary_db
+from signal_data_gate import preferred_period_source
 import asyncio
 import logging
 import sqlite3 as _sl
@@ -87,10 +88,9 @@ def _db():
 
 def _latest_annual_revenue(conn, stock_code: str) -> float:
     row = conn.execute(
-        """SELECT revenue FROM financial_data
+        f"""SELECT revenue FROM {preferred_period_source('financial_data', 'f')} f
            WHERE stock_code=? AND is_annual=1 AND revenue IS NOT NULL AND revenue > 0
            ORDER BY year DESC,
-                    (CASE WHEN report_type='CFS' THEN 0 ELSE 1 END),
                     (CASE WHEN quarter=4 THEN 0 WHEN quarter=0 THEN 1 ELSE 2 END),
                     (CASE WHEN data_source='dart' THEN 0 ELSE 1 END),
                     id DESC

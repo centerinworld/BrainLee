@@ -37,6 +37,23 @@ def invalid_ohlcv(o, h, l, c, v):
     return min(o, h, l) <= 0 or h + tol < max(o, l, c) or l - tol > min(o, h, c)
 
 
+def suspension_marker_equivalent(official, stored, tolerance=0.5):
+    """Treat the two persisted suspension-marker conventions as equivalent.
+
+    KRX may publish ``0,0,0,close,0`` while the legacy price table preserves
+    the last close in all OHLC fields.  This is an explained non-tradable
+    marker, not an OHLC disagreement.  A different close is never equivalent.
+    """
+    if not official or not stored or len(official) < 5 or len(stored) < 5:
+        return False
+    oo, oh, ol, oc, ov = (float(x or 0) for x in official[:5])
+    so, sh, sl, sc, sv = (float(x or 0) for x in stored[:5])
+    return (ov == 0 and oo == oh == ol == 0 and oc > 0
+            and sv == 0 and abs(sc - oc) <= tolerance
+            and abs(so - oc) <= tolerance and abs(sh - oc) <= tolerance
+            and abs(sl - oc) <= tolerance)
+
+
 def verification_fingerprint(row):
     """Fingerprint the audit row's underlying facts, not its derived classification.
 
@@ -342,7 +359,8 @@ def assert_research_prices(
     return excluded
 
 
-def gate_price_batch(conn, code, rows, source, *, today=None, provisional_days=0, overlap_tolerance=0.005):
+def gate_price_batch(conn, code, rows, source, *, today=None, provisional_days=0,
+                     overlap_tolerance=0.005, allow_documented_corporate_action=False):
     """Rows: date, open, high, low, close, volume. Stage incompatible batches.
 
     Historical overlap must agree before a partial batch can be spliced into a
@@ -384,23 +402,55 @@ def gate_price_batch(conn, code, rows, source, *, today=None, provisional_days=0
             ).fetchone()
         except Exception:
             recent_ca = None
-        if recent_ca:
+        if recent_ca and not allow_documented_corporate_action:
             provisional_from = None
     if provisional_from:
         _last = conn.execute('SELECT MAX(date) FROM price_history WHERE stock_code=?', (code,)).fetchone()
         last_stored = str(_last[0])[:10] if _last and _last[0] else None
+
+    def _liquidation_trading_on(day_value):
+        """Return whether an approved status interval marks this day as liquidation trading.
+
+        DART evidence is deliberately not inferred from a large return alone.  The
+        interval table is the explicit evidence boundary; missing tables/rows keep
+        the conservative price-limit behavior.
+        """
+        d = str(day_value)[:10]
+        try:
+            return bool(conn.execute(
+                """SELECT 1 FROM security_status_interval
+                   WHERE stock_code=? AND status='LIQUIDATION_TRADING'
+                     AND start_date<=? AND (end_date IS NULL OR end_date>=?)
+                   LIMIT 1""", (code, d, d)).fetchone())
+        except Exception:
+            return False
+
+    def _base_price_reset_on(day_value):
+        """Return whether an approved, evidence-backed base-price reset covers day."""
+        d = str(day_value)[:10]
+        try:
+            return bool(conn.execute(
+                """SELECT 1 FROM security_status_interval
+                   WHERE stock_code=? AND status='BASE_PRICE_RESET'
+                     AND start_date<=? AND (end_date IS NULL OR end_date>=?)
+                   LIMIT 1""", (code, d, d)).fetchone())
+        except Exception:
+            return False
 
     def _basis_mismatch(r):
         d = str(r[0])[:10]
         stored = existing[d]
         if abs(float(r[4])/stored-1) <= overlap_tolerance:
             return False
+        if _liquidation_trading_on(d) or _base_price_reset_on(d):
+            return False
         provisional = provisional_from and (d >= provisional_from or d == last_stored)
         return not (provisional and not outside_band(stored, float(r[4]), d))
     if any(_basis_mismatch(r) for r in overlap):
         reason = 'historical_overlap_basis_mismatch'
     bounds = conn.execute('SELECT MIN(date),MAX(date) FROM price_history WHERE stock_code=?',(code,)).fetchone()
-    if bounds and bounds[0] and historical and not overlap:
+    if (bounds and bounds[0] and historical and not overlap
+            and not (_liquidation_trading_on(rows[0][0]) or _base_price_reset_on(rows[0][0]))):
         reason = reason or 'historical_batch_without_overlap'
     # Test both seams. Agreement on the internal overlap alone is insufficient.
     prev = conn.execute('SELECT date,close FROM price_history WHERE stock_code=? AND date<? ORDER BY date DESC LIMIT 1',
@@ -408,9 +458,9 @@ def gate_price_batch(conn, code, rows, source, *, today=None, provisional_days=0
     nxt = conn.execute('SELECT date,close FROM price_history WHERE stock_code=? AND date>? ORDER BY date LIMIT 1',
                        (code,str(rows[-1][0])[:10])).fetchone()
     if code.isdigit() and len(code)==6:
-        if prev and outside_band(prev[1],rows[0][4],rows[0][0]):
+        if prev and not (_liquidation_trading_on(rows[0][0]) or _base_price_reset_on(rows[0][0])) and outside_band(prev[1],rows[0][4],rows[0][0]):
             reason = reason or 'left_boundary_review'
-        if nxt and outside_band(rows[-1][4],nxt[1],nxt[0]):
+        if nxt and not (_liquidation_trading_on(rows[-1][0]) or _base_price_reset_on(rows[-1][0])) and outside_band(rows[-1][4],nxt[1],nxt[0]):
             reason = reason or 'right_boundary_review'
     if reason:
         payload = json.dumps(rows,default=str,ensure_ascii=False)

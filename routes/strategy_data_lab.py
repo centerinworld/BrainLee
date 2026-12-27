@@ -15,6 +15,7 @@ from typing import Any
 from fastapi import APIRouter, Query
 
 from db_compat import connect_primary_db
+from endpoint_swr_cache import swr_endpoint
 
 
 router = APIRouter()
@@ -232,6 +233,7 @@ def _candidates(conn, limit: int) -> dict[str, list[dict[str, Any]]]:
 
 
 @router.get("/overview")
+@swr_endpoint(("strategy-data-lab", "overview"), 300)
 def get_strategy_data_lab(limit: int = Query(default=15, ge=5, le=50)):
     """Return source health, data roles, and unverified multi-signal research ideas."""
     conn = _conn()

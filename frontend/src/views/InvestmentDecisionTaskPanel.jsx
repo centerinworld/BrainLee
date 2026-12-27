@@ -6,6 +6,7 @@
 /* light-theme-codemod-pass6-2026-09-27 */
 /* light-theme-codemod-pass7-2026-09-27 */
 import React from 'react';
+import usePageVisiblePolling from '../hooks/usePageVisiblePolling.js';
 const API = (path) => path;
 const color = { pass:'#15803d', watch:'#b45309', fail:'#dc2626' };
 function Review({ review }) {
@@ -23,7 +24,7 @@ export default function InvestmentDecisionTaskPanel({ stockCode, active = true }
   const [data,setData] = React.useState(null); const [loading,setLoading] = React.useState(false);
   const load = React.useEffectEvent(async () => { if (!/^\d{6}$/.test(stockCode || '')) return setData(null); const response = await fetch(API(`/api/investment-decisions/tasks/${stockCode}/latest`)); if (response.ok) setData(await response.json()); });
   React.useEffect(() => { if (active) load().catch(() => {}); }, [active, stockCode]);
-  React.useEffect(() => { if (!active || !['queued','reviewing'].includes(data?.task?.status)) return; const timer = window.setInterval(() => load().catch(() => {}), 3000); return () => window.clearInterval(timer); }, [active, data?.task?.status]);
+  usePageVisiblePolling(() => load().catch(() => {}), 3000, active && ['queued', 'reviewing'].includes(data?.task?.status));
   if (!active || !/^\d{6}$/.test(stockCode || '')) return null;
   const run = async () => { setLoading(true); try { const response=await fetch(API(`/api/investment-decisions/tasks/${stockCode}`),{method:'POST'}); if (!response.ok) throw new Error(); await load(); } finally { setLoading(false); } };
   const task=data?.task;

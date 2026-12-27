@@ -4,7 +4,7 @@ Convention in the table: operating_cf/investing_cf/financing_cf = YEAR-TO-DATE (
 Input /tmp/dart_q_full*.jsonl (ocf/icf/fcf = thstrm_amount of the cash-flow statement = YTD) and the annual cash_flow_data row (Q4 YTD = annual; Q4_q = annual - Q3 YTD).
 Rows of report_type = fetched basis (CFS else OFS), every data_source variant of the stock-quarter. Overwrite when off by more than max(1e6 won, 0.3%); NULL is filled.
 Logs to financial_fix_log ('cash_flow_data.<field>'); no other table is touched. Dry-run default; --apply writes."""
-import glob, json, sys
+import glob, json, os, sys
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
@@ -19,7 +19,8 @@ def main(apply):
     conn = connect_primary_db(timeout=900, readonly=not apply)
     now = datetime.now().isoformat(timespec="seconds"); run_id = f"cf_quarterly_dart_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
     seen = {}
-    for fp in sorted(glob.glob("/tmp/dart_q_full*.jsonl")):
+    input_glob = os.environ.get("DART_CF_INPUT_GLOB", str(ROOT / "research_inputs" / "dart_q_full*.jsonl"))
+    for fp in sorted(glob.glob(input_glob)):
         for line in open(fp):
             d = json.loads(line)
             if not d.get("err") and d.get("fs"): seen[(d["code"], d["year"], d["quarter"])] = d
@@ -36,6 +37,11 @@ def main(apply):
         for q in (1, 2, 3, 4):
             if q not in ytd: continue
             rows = conn.execute("SELECT id,operating_cf,investing_cf,financing_cf,operating_cf_q,investing_cf_q,financing_cf_q,value_type FROM cash_flow_data WHERE stock_code=? AND year=? AND quarter=? AND is_annual=false AND report_type=?", (code, y, q, fs)).fetchall()
+            if not rows:
+                if not apply:
+                    continue
+                conn.execute("INSERT INTO cash_flow_data(stock_code,year,quarter,is_annual,report_type,data_source) VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING", (code, y, q, False, fs, "dart_quarterly_backfill"))
+                rows = conn.execute("SELECT id,operating_cf,investing_cf,financing_cf,operating_cf_q,investing_cf_q,financing_cf_q,value_type FROM cash_flow_data WHERE stock_code=? AND year=? AND quarter=? AND is_annual=false AND report_type=?", (code, y, q, fs)).fetchall()
             for row in rows:
                 for i, (f, _) in enumerate(KEYS):
                     targets = []

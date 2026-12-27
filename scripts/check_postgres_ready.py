@@ -12,7 +12,7 @@ EXPECTED_DATA_DIRECTORY = os.getenv(
 
 url = os.getenv(
     "POSTGRES_DATABASE_URL",
-    os.getenv("DATABASE_URL", "postgresql://stock_dashboard:stock_dashboard_local@127.0.0.1:5432/stock_dashboard"),
+    os.getenv("DATABASE_URL", "postgresql://stock_dashboard:REDACTED_DB_PASSWORD@127.0.0.1:5432/stock_dashboard"),
 )
 url = url.replace("postgresql+psycopg://", "postgresql://", 1)
 

@@ -1,0 +1,48 @@
+{
+  "config_version": "btfix-p0-3-v1",
+  "config_fingerprint": "sha256:aa406d722137ee05aaaa6c3ddc91b78a6dd1ccab229e10674cff8de7ec9df75d",
+  "registration": {
+    "registration_id": "BT-FIX-P0-3-20261115",
+    "declared_before_results": true,
+    "selection_lock": "windows_and_thresholds_are_registered_before_any_trial_result_is_read",
+    "result_access_policy": "train_may_select_validation_may_compare_final_oos_is_locked",
+    "artifact_path": "btfix_p0_3_registration.json",
+    "artifact_sha256": "sha256:cd6bec3fd5f71f4877476fb22f308d0a911489b89573f6e67fe0c7a8cddbbaa1"
+  },
+  "expected_search": {"strategies": 27, "periods": 6, "total_trials": 162},
+  "family_registry": {
+    "version": "deterministic-identity-v1",
+    "assignment": "identity:sha256(hypothesis_id|parameter_hash|exit_policy_hash|universe_hash|benchmark_hash|seed_group)",
+    "reject_unregistered_labels": true,
+    "artifact_path": "btfix_p0_3_family_registry.json",
+    "artifact_sha256": "sha256:89ed7ff6988d344f832c60b693c3ecc266cdefbeccad4c4739a3bd3cb561387c"
+  },
+  "periods_per_year": 252,
+  "benchmark_sharpe": 0.0,
+  "cscv_splits": 6,
+  "bootstrap": {
+    "n_bootstrap": 2000,
+    "block_length": 40,
+    "confidence": 0.95,
+    "seed": 20261115,
+    "periods_per_year": 252
+  },
+  "thresholds": {
+    "min_trials_per_strategy": 6,
+    "min_observations": 60,
+    "min_oos_periods": 3,
+    "min_oos_observations": 20,
+    "min_psr_probability": 0.95,
+    "min_dsr_probability": 0.95,
+    "max_pbo": 0.50,
+    "min_cagr_ci_lower": 0.0,
+    "min_sharpe_ci_lower": 0.0,
+    "min_mdd_ci_lower": -0.35
+  },
+  "walk_forward": [
+    {"name": "wf_01", "train_start": "2020-03-01", "train_end": "2022-10-31", "validation_start": "2022-11-01", "validation_end": "2023-05-31", "test_start": "2023-06-01", "test_end": "2023-12-31"},
+    {"name": "wf_02", "train_start": "2020-03-01", "train_end": "2023-05-31", "validation_start": "2023-06-01", "validation_end": "2023-12-31", "test_start": "2024-01-01", "test_end": "2024-05-31"},
+    {"name": "wf_03", "train_start": "2020-03-01", "train_end": "2023-12-31", "validation_start": "2024-01-01", "validation_end": "2024-05-31", "test_start": "2024-06-01", "test_end": "2025-05-31"},
+    {"name": "wf_04", "train_start": "2020-03-01", "train_end": "2024-05-31", "validation_start": "2024-06-01", "validation_end": "2025-05-31", "test_start": "2025-06-01", "test_end": "2026-03-31"}
+  ]
+}

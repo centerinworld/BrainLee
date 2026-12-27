@@ -135,4 +135,14 @@ def main():
 
 
 if __name__ == "__main__":
+    import argparse
+    _ap = argparse.ArgumentParser(description="one-off 2026-09-30 parent-basis restore (direct UPDATE; approval required)")
+    _ap.add_argument("--apply", action="store_true")
+    _ap.add_argument("--approval-ref", default=None)
+    _args = _ap.parse_args()
+    if not _args.apply:
+        raise SystemExit("one-off restore already applied 2026-09-30; rerun only with --apply --approval-ref <ref>")
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "review"))
+    from _wpaudit_guard import require_approval
+    require_approval(True, _args.approval_ref)
     main()

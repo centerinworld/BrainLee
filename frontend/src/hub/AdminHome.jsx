@@ -1,23 +1,20 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { Activity, Bot, ExternalLink, Gauge, LogOut, Radio, ServerCog, Settings, ShieldAlert } from 'lucide-react';
 import { KEY_INDICATOR_URL, LLM_PATH } from './modules';
+import usePageVisiblePolling from '../hooks/usePageVisiblePolling.js';
 
 const MODS = [
   { key: 'info', name: 'Stock Info', where: 'stock.leanguy.cloud/info' },
   { key: 'lab', name: 'Stock Lab', where: 'stock.leanguy.cloud/lab' },
-  { key: 'key', name: 'Key Indicator', where: 'newsinfo.cloud' },
+  { key: 'key', name: 'Key Indicator', where: '대시보드 내장' },
   { key: 'llm', name: 'Stock LLM', where: 'stock.leanguy.cloud/llm' },
 ];
 
 /** 관리자 모드 개요 탭(admin_home) — 서비스 상태 + 관리 바로가기 */
 export default function AdminHome({ onLogout, changeTab }) {
   const [status, setStatus] = useState(null);
-  useEffect(() => {
-    const load = () => fetch('/api/hub/status').then((r) => (r.ok ? r.json() : null)).then((d) => d && setStatus(d.modules)).catch(() => {});
-    load();
-    const t = setInterval(load, 20000);
-    return () => clearInterval(t);
-  }, []);
+  const load = () => fetch('/api/hub/status').then((r) => (r.ok ? r.json() : null)).then((d) => d && setStatus(d.modules)).catch(() => {});
+  usePageVisiblePolling(load, 20000);
   const shortcuts = [
     { Icon: Radio, title: '텔레그램 채널 관리', desc: '채널 등록·수집 항목(PDF/본문/사진)·RAG 임베딩', run: () => changeTab('admin_telegram') },
     { Icon: Activity, title: '시스템 현황', desc: '코드·API·데이터·프로세스 자동 집계', run: () => changeTab('system_map') },
@@ -26,7 +23,7 @@ export default function AdminHome({ onLogout, changeTab }) {
     { Icon: Settings, title: '설정', desc: '시스템 설정', run: () => changeTab('settings') },
     { Icon: Bot, title: 'Stock LLM 콘솔', desc: '문서 적재·질의 (새 탭)', href: LLM_PATH },
     { Icon: Gauge, title: 'Key Indicator 관리', desc: '콘솔 · KAI 관제 센터(이 화면 안에서)', run: () => changeTab('admin_ki') },
-    { Icon: ExternalLink, title: 'Key Indicator 공개 화면', desc: '주요 경제지표 · 뉴스정보 (누구나)', href: KEY_INDICATOR_URL },
+    { Icon: ExternalLink, title: 'Key Indicator 공개 화면', desc: '주요 경제지표 · 뉴스정보 (대시보드 내장)', href: KEY_INDICATOR_URL },
   ];
   return (
     <div className="adm">

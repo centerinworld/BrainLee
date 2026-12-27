@@ -232,14 +232,14 @@ def run_checks(conn: psycopg.Connection) -> list[dict[str, Any]]:
         "SELECT COUNT(*) FROM dart_disclosures WHERE rcept_no IS NULL OR rcept_no !~ '^\\d{14}$' OR rcept_dt IS NULL OR rcept_dt !~ '^(\\d{8}|\\d{4}-\\d{2}-\\d{2})$'",
         "SELECT stock_code,rcept_no,rcept_dt,report_nm FROM dart_disclosures WHERE rcept_no IS NULL OR rcept_no !~ '^\\d{14}$' OR rcept_dt IS NULL OR rcept_dt !~ '^(\\d{8}|\\d{4}-\\d{2}-\\d{2})$'"))
     add(check(conn, "dilution.invalid_numeric", "high", "희석 이벤트 음수 금액/주식수/희석률",
-        "SELECT COUNT(*) FROM dilution_events WHERE issue_amount<0 OR conversion_price<0 OR shares_to_issue<0 OR current_shares<0 OR dilution_pct<0",
-        "SELECT id,stock_code,event_type,disclosed_at,issue_amount,conversion_price,shares_to_issue,current_shares,dilution_pct FROM dilution_events WHERE issue_amount<0 OR conversion_price<0 OR shares_to_issue<0 OR current_shares<0 OR dilution_pct<0"))
+        "SELECT COUNT(*) FROM dilution_events_current WHERE issue_amount<0 OR conversion_price<0 OR shares_to_issue<0 OR current_shares<0 OR dilution_pct<0",
+        "SELECT id,stock_code,event_type,disclosed_at,issue_amount,conversion_price,shares_to_issue,current_shares,dilution_pct FROM dilution_events_current WHERE issue_amount<0 OR conversion_price<0 OR shares_to_issue<0 OR current_shares<0 OR dilution_pct<0"))
     add(check(conn, "dilution.suspicious_denominator", "high", "희석률 1000% 초과 또는 발행주식수에 연도값 혼입 의심",
-        "SELECT COUNT(*) FROM dilution_events WHERE dilution_pct>1000 OR current_shares BETWEEN 1900 AND 2100 OR shares_to_issue BETWEEN 1900 AND 2100",
-        "SELECT id,stock_code,event_type,disclosed_at,issue_amount,conversion_price,shares_to_issue,current_shares,dilution_pct FROM dilution_events WHERE dilution_pct>1000 OR current_shares BETWEEN 1900 AND 2100 OR shares_to_issue BETWEEN 1900 AND 2100 ORDER BY dilution_pct DESC"))
+        "SELECT COUNT(*) FROM dilution_events_current WHERE dilution_pct>1000 OR current_shares BETWEEN 1900 AND 2100 OR shares_to_issue BETWEEN 1900 AND 2100",
+        "SELECT id,stock_code,event_type,disclosed_at,issue_amount,conversion_price,shares_to_issue,current_shares,dilution_pct FROM dilution_events_current WHERE dilution_pct>1000 OR current_shares BETWEEN 1900 AND 2100 OR shares_to_issue BETWEEN 1900 AND 2100 ORDER BY dilution_pct DESC"))
     add(check(conn, "dilution.duplicate_receipt", "high", "희석 이벤트 종목·접수번호 중복",
-        "SELECT COALESCE(SUM(cnt-1),0) FROM (SELECT stock_code,rcept_no,COUNT(*) cnt FROM dilution_events WHERE rcept_no IS NOT NULL GROUP BY stock_code,rcept_no HAVING COUNT(*)>1) d",
-        "SELECT stock_code,rcept_no,COUNT(*) cnt FROM dilution_events WHERE rcept_no IS NOT NULL GROUP BY stock_code,rcept_no HAVING COUNT(*)>1 ORDER BY cnt DESC"))
+        "SELECT COALESCE(SUM(cnt-1),0) FROM (SELECT stock_code,rcept_no,COUNT(*) cnt FROM dilution_events_current WHERE rcept_no IS NOT NULL GROUP BY stock_code,rcept_no HAVING COUNT(*)>1) d",
+        "SELECT stock_code,rcept_no,COUNT(*) cnt FROM dilution_events_current WHERE rcept_no IS NOT NULL GROUP BY stock_code,rcept_no HAVING COUNT(*)>1 ORDER BY cnt DESC"))
 
     add(check(conn, "strategy.orphan_run_spec", "high", "실행 본문이 없는 backtest_run_specs",
         "SELECT COUNT(*) FROM backtest_run_specs s LEFT JOIN backtest_runs r ON r.run_id=s.run_id WHERE r.run_id IS NULL",
@@ -522,7 +522,7 @@ def apply_repairs(conn: psycopg.Connection, batch_id: str) -> dict[str, int]:
     cur = conn.execute("""
         WITH best AS (
           SELECT DISTINCT ON (d.id) d.id,h.shares_issued
-          FROM dilution_events d
+          FROM dilution_events_current d
           JOIN security_share_history h ON h.stock_code=d.stock_code AND h.shares_issued>0
             AND h.effective_from<=d.disclosed_at
             AND (h.effective_to IS NULL OR h.effective_to>=d.disclosed_at)
@@ -566,7 +566,7 @@ def apply_repairs(conn: psycopg.Connection, batch_id: str) -> dict[str, int]:
     cur = conn.execute("""
         WITH best AS (
           SELECT DISTINCT ON (d.id) d.id,h.shares_issued
-          FROM dilution_events d
+          FROM dilution_events_current d
           JOIN security_share_history h ON h.stock_code=d.stock_code AND h.shares_issued>0
             AND h.effective_from<=d.disclosed_at
             AND (h.effective_to IS NULL OR h.effective_to>=d.disclosed_at)

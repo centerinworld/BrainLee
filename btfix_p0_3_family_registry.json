@@ -1,0 +1,173 @@
+{
+  "version": "deterministic-identity-v1",
+  "registration_id": "BT-FIX-P0-3-FAMILY-20261116",
+  "registration_hash": "sha256:883d294e236420926736d4656c95090a6b67bf237cbd99fb5d1d0f94c68b5dd5",
+  "registration_scope": "all 27 RERUN-162 strategies; identity fields are supplied by the file-sink runner",
+  "identity_fields": ["hypothesis_id", "parameter_hash", "exit_policy_hash", "universe_hash", "benchmark_hash", "seed_group"],
+  "declared_before_results": true,
+  "source": "research_outputs/plan_strat_20261115/readiness_matrix.json",
+  "strategies": {
+    "composite": {
+      "family_key": [
+        "composite",
+        "default"
+      ]
+    },
+    "contract_momentum": {
+      "family_key": [
+        "contract_momentum",
+        "default"
+      ]
+    },
+    "deep_recovery": {
+      "family_key": [
+        "deep_recovery",
+        "default"
+      ]
+    },
+    "earnings_conviction": {
+      "family_key": [
+        "earnings_conviction",
+        "default"
+      ]
+    },
+    "earnings_supply_discovery": {
+      "family_key": [
+        "earnings_supply_discovery",
+        "default"
+      ]
+    },
+    "extreme_dd_volume": {
+      "family_key": [
+        "extreme_dd_volume",
+        "default"
+      ]
+    },
+    "golden_cross": {
+      "family_key": [
+        "golden_cross",
+        "default"
+      ]
+    },
+    "high_profit_compound": {
+      "family_key": [
+        "high_profit_compound",
+        "default"
+      ]
+    },
+    "low_base_breakout": {
+      "family_key": [
+        "low_base_breakout",
+        "default"
+      ]
+    },
+    "megatrend": {
+      "family_key": [
+        "megatrend",
+        "default"
+      ]
+    },
+    "minervini": {
+      "family_key": [
+        "minervini",
+        "default"
+      ]
+    },
+    "moonshot_turnaround": {
+      "family_key": [
+        "moonshot_turnaround",
+        "default"
+      ]
+    },
+    "recovery": {
+      "family_key": [
+        "recovery",
+        "default"
+      ]
+    },
+    "regime_adaptive": {
+      "family_key": [
+        "regime_adaptive",
+        "default"
+      ]
+    },
+    "se_momentum": {
+      "family_key": [
+        "se_momentum",
+        "default"
+      ]
+    },
+    "sector_focus": {
+      "family_key": [
+        "sector_focus",
+        "default"
+      ]
+    },
+    "turnaround": {
+      "family_key": [
+        "turnaround",
+        "default"
+      ]
+    },
+    "v_trend": {
+      "family_key": [
+        "v_trend",
+        "default"
+      ]
+    },
+    "v1_value": {
+      "family_key": [
+        "v1_value",
+        "default"
+      ]
+    },
+    "v10": {
+      "family_key": [
+        "v10",
+        "default"
+      ]
+    },
+    "v11": {
+      "family_key": [
+        "v11",
+        "default"
+      ]
+    },
+    "v12": {
+      "family_key": [
+        "v12",
+        "default"
+      ]
+    },
+    "v2": {
+      "family_key": [
+        "v2",
+        "default"
+      ]
+    },
+    "v4": {
+      "family_key": [
+        "v4",
+        "default"
+      ]
+    },
+    "v5": {
+      "family_key": [
+        "v5",
+        "default"
+      ]
+    },
+    "v8": {
+      "family_key": [
+        "v8",
+        "default"
+      ]
+    },
+    "vbr": {
+      "family_key": [
+        "vbr",
+        "default"
+      ]
+    }
+  }
+}

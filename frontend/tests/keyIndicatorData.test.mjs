@@ -1,0 +1,13 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { groupIndicators, newsAssetPath } from '../src/hub/keyIndicatorData.js';
+const grouped = groupIndicators([{ country: 'US', category: 'INFLATION', name: 'CPI' }, { country: 'US', category: 'GROWTH', name: 'GDP' }, { country: 'KR', category: 'INFLATION', name: 'CPI' }]);
+assert.deepEqual(Object.keys(grouped), ['US · 전체', 'KR · 전체']);
+assert.equal(grouped['US · 전체'].length, 2);
+assert.equal(newsAssetPath('/api/news/asset/' + 'A'.repeat(64)), '/api/news/asset/' + 'a'.repeat(64));
+assert.equal(newsAssetPath('https://images.example.invalid/x.png'), null);
+const ecoSource = fs.readFileSync(new URL('../src/hub/AdminKeyIndicator.jsx', import.meta.url), 'utf8');
+assert.match(ecoSource, /rows\.map\(r => r\.country\)/);
+assert.match(ecoSource, /rows\.filter\(r => r\.country === country\)/);
+assert.doesNotMatch(ecoSource, /rows\.map\(r => r\.category\)\.filter\(Boolean\)/);
+console.log('keyIndicatorData smoke: PASS');

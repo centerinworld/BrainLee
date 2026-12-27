@@ -53,10 +53,14 @@ def main():
             GROUP BY stock_code, year, report_type
         ),
         q4_existing AS (
-            SELECT id, stock_code, year, report_type,
+            SELECT DISTINCT ON (stock_code, year, report_type)
+                   id, stock_code, year, report_type,
                    revenue, operating_profit, net_income,
                    total_assets, total_equity
             FROM financial_data WHERE is_annual=false AND quarter=4
+            ORDER BY stock_code, year, report_type,
+                     CASE WHEN data_source LIKE 'q4_derived%' THEN 1 ELSE 0 END,
+                     id DESC
         )
         SELECT
             a.stock_code, a.year,

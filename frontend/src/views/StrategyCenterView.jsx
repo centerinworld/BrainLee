@@ -20,6 +20,7 @@
 import React from 'react';
 import { TrendingUp } from 'lucide-react';
 import { API, isKRMarketOpen, fmtPctUs } from '../utils';
+import usePageVisiblePolling from '../hooks/usePageVisiblePolling.js';
 
   const PeakView = ({ changeStock, changeTab }) => {
     const [peakData, setPeakData]     = React.useState({ holdings: [], exits: [] });
@@ -49,16 +50,19 @@ import { API, isKRMarketOpen, fmtPctUs } from '../utils';
     const [combinedVirtual, setCombinedVirtual] = React.useState(null);
     const [usExecuting, setUsExecuting] = React.useState(false);
     const [usMsg, setUsMsg] = React.useState('');
+    const [mirrorAudit, setMirrorAudit] = React.useState(null);
+    const [virtualTotals, setVirtualTotals] = React.useState(null);
 
     const loadPeak = async () => {
       setPeakLoading(true);
       try {
-        const [hRes, tRes, sRes, pRes, scRes] = await Promise.all([
+        const [hRes, tRes, sRes, pRes, scRes, mirrorRes] = await Promise.all([
           fetch(API('/api/trend/holdings')),
           fetch(API('/api/trend/trades')),
           fetch(API('/api/trend/summary')),
           fetch(API('/api/trend/performance')),
           fetch(API('/api/trend/strategy-center/top-five')),
+          fetch(API('/api/paper-trading/stockeasy-mirror')),
         ]);
         const all    = hRes.ok ? await hRes.json() : [];
         const active = all.filter(h => h.is_active);
@@ -69,6 +73,7 @@ import { API, isKRMarketOpen, fmtPctUs } from '../utils';
         if (pRes.ok) {
           const performance = await pRes.json();
           setVirtualPerformance(performance?.strategies || {});
+          setVirtualTotals(performance?.totals || null);
         }
         if (scRes.ok) {
           const strategyCenter = await scRes.json();
@@ -86,6 +91,7 @@ import { API, isKRMarketOpen, fmtPctUs } from '../utils';
           // 전략센터 첫 후보로 덮어쓰면 보유 0건인 화면만 보이므로 현재 선택을 유지한다.
           setStrategy(current => current || 'all');
         }
+        if (mirrorRes.ok) setMirrorAudit(await mirrorRes.json());
         setLastSync(new Date().toLocaleTimeString('ko-KR'));
       } catch(e) { console.error(e); }
       finally { setPeakLoading(false); }
@@ -100,13 +106,9 @@ import { API, isKRMarketOpen, fmtPctUs } from '../utils';
         .finally(() => setAiLoading(false));
     };
 
-    React.useEffect(() => {
-      loadPeak();
-      // 2026-07-23: ai_rec/turnover 전략 삭제로 loadAiHoldings/loadTurnover(Auto) 상시호출 제거 (죽은 엔드포인트 폴링 방지)
-      // 장중에만 10분 폴링 (장외·주말엔 데이터 변화 없음)
-      const iv = isKRMarketOpen() ? setInterval(loadPeak, 600000) : null;
-      return () => { if (iv) clearInterval(iv); };
-    }, []);
+    // 2026-07-23: ai_rec/turnover 전략 삭제로 loadAiHoldings/loadTurnover(Auto) 상시호출 제거 (죽은 엔드포인트 폴링 방지)
+    // 장중에만 10분 폴링 (장외·주말엔 데이터 변화 없음), 숨겨진 탭에서는 중지
+    usePageVisiblePolling(loadPeak, isKRMarketOpen() ? 600000 : null);
 
     const loadV18 = async () => {
       try {
@@ -217,19 +219,21 @@ import { API, isKRMarketOpen, fmtPctUs } from '../utils';
     // 현재 전략에 해당하는 보유/이탈 종목만 필터링
     // ai_rec 탭 선택 시 → AI 탭 전용 (ai_combo strategy)
     // 그 외 전략 → 해당 strategy 종목만 표시 (ai_combo 제외)
-    const baseHoldings = strategy === 'us_virtual'
-      ? []
-      : strategy === 'all' ? peakData.holdings : peakData.holdings.filter(h => h.strategy === strategy);
-    const curExits = strategy === 'us_virtual'
-      ? []
-      : strategy === 'all' ? peakData.exits : peakData.exits.filter(h => h.strategy === strategy);
-    const curTrades = strategy === 'all' ? trades : trades.filter(t => t.strategy === strategy);
+    // '전체'는 운용 중인 계좌만, '종료 계좌'는 종료로 분리한 계좌만 모은다(목록은 서버 CLOSED_ACCOUNTS).
+    const isClosedAccount = (key) => Boolean(virtualPerformance[key]?.closed);
+    const inCurrentTab = (row) => strategy === 'all' ? !isClosedAccount(row.strategy)
+      : strategy === 'closed' ? isClosedAccount(row.strategy) : row.strategy === strategy;
+    const baseHoldings = strategy === 'us_virtual' ? [] : peakData.holdings.filter(inCurrentTab);
+    const curExits = strategy === 'us_virtual' ? [] : peakData.exits.filter(inCurrentTab);
+    const curTrades = trades.filter(inCurrentTab);
+    const isGroupTab = strategy === 'all' || strategy === 'closed';
 
     const strategyLabel = (key) => ({
       peak: 'Peak Easy', momentum: '모멘텀 Easy', value: '벨류 Easy',
       v_gc: 'V12 골든크로스', v_recovery: 'V-RECOVERY',
       v_contract_momentum: 'V-수주모멘텀', combo_605: '전략조합 605%',
-      combo_546: '전략조합 546%', combo_539: '전략조합 539%', combo_510: '전략조합 510%',
+      combo_546: '전략조합 546%', combo_539: '전략조합 539%', combo_510: '전략조합 510%', combo_474: '전략조합 474%',
+      momentum_mirror: '모멘텀 미러(구)',
       ai_combo: 'AI 조합', gpt_v18: 'GPT V18', turnover_100m: '거래대금 1억',
     }[key] || key);
     const holdingKey = (h) => h.stock_code && h.stock_code !== 'None'
@@ -326,6 +330,7 @@ import { API, isKRMarketOpen, fmtPctUs } from '../utils';
       // 전략센터 순위는 백테스트 검증 정보다. 실제 가상계좌가 아닌 sc_* 항목을
       // 포트폴리오 탭으로 노출하면 매도/보유 0건의 빈 화면으로 혼동되므로 아래 안내 배지로만 보여 준다.
       { key:'us_virtual', label:'미국 가상매매', color:'#2563eb' },
+      { key:'closed', label:'종료 계좌', color:'#64748b' },
     ];
 
     return (
@@ -336,9 +341,22 @@ import { API, isKRMarketOpen, fmtPctUs } from '../utils';
           fontSize:'0.7rem',color:'rgba(217,119,6,0.9)',lineHeight:1.4}}>
           클릭 가능한 탭은 실제 가상계좌입니다. 전략센터 순위는 아래 정보 배지로만 제공하며, 종목이나 별도 보유계좌가 아닙니다.
         </div>
+        {mirrorAudit && (
+          <div data-testid="stockeasy-mirror-audit" style={{padding:'0.65rem 0.9rem',background:mirrorAudit.status === 'healthy' ? 'rgba(5,150,105,0.07)' : 'rgba(217,119,6,0.08)',border:`1px solid ${mirrorAudit.status === 'healthy' ? 'rgba(5,150,105,0.3)' : 'rgba(217,119,6,0.35)'}`,borderRadius:'8px',fontSize:'0.7rem',lineHeight:1.5}}>
+            <div style={{display:'flex',alignItems:'center',gap:'0.45rem',flexWrap:'wrap'}}>
+              <b style={{color:mirrorAudit.status === 'healthy' ? '#047857' : '#b45309'}}>스탁이지 미러 감사</b>
+              <span>{mirrorAudit.status === 'healthy' ? '정상' : '확인 필요'}</span>
+              <span style={{color:'var(--text-secondary)'}}>기준 {mirrorAudit.as_of || '-'}</span>
+              {Object.keys((mirrorAudit.dup_sells?.total || mirrorAudit.dup_sells || {})).length > 0 && <span style={{color:'#b91c1c',fontWeight:800}}>중복매도 {Object.values(mirrorAudit.dup_sells?.total || mirrorAudit.dup_sells || {}).reduce((a,b) => a + Number(b || 0), 0)}건</span>}
+            </div>
+            <div style={{display:'flex',gap:'0.75rem',flexWrap:'wrap',marginTop:3,color:'var(--text-secondary)'}}>
+              {(mirrorAudit.rows || []).map(row => <span key={row.strategy}>{row.strategy.replace('_mirror','')} 일치율 <b style={{color:row.match_100 ? '#047857' : '#b45309'}}>{row.match_100 ? '100% match' : (row.match_pct_holdings == null ? '-' : `${row.match_pct_holdings}%`)}</b> · 소스 패리티 {row.source_parity_pct == null ? '-' : `${row.source_parity_pct}%`} · 소스 가격차 {row.source_gap_pct?.length ? `${Math.max(...row.source_gap_pct.map(v => Math.abs(Number(v || 0)))).toFixed(2)}%` : '-'} · 실행 가격차 {row.execution_gap_pct?.length ? `${Math.max(...row.execution_gap_pct.map(v => Math.abs(Number(v || 0)))).toFixed(2)}%` : '-'}</span>)}
+            </div>
+          </div>
+        )}
         {/* 헤더 */}
         <div className="glass-panel" style={{ padding: '1rem 1.4rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap:'wrap', gap:'0.5rem' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
             {STRATEGIES.map(s => {
               const isActive = strategy === s.key;
               const performance = s.performance || virtualPerformance[s.key];
@@ -348,13 +366,13 @@ import { API, isKRMarketOpen, fmtPctUs } from '../utils';
                   // 전략 전환 시 보유종목 탭으로 초기화
                   if (peakTab === 'history') setPeakTab('holdings');
                 }} style={{
-                  padding: '0.35rem 0.9rem', borderRadius: '7px', fontSize: '0.82rem', cursor: 'pointer',
+                  padding: '0.35rem 0.9rem', borderRadius: '7px', fontSize: '0.82rem', cursor: 'pointer', whiteSpace: 'nowrap',
                   fontWeight: isActive ? 700 : 500,
                   border:     `1px solid ${s.color}${isActive ? 'cc' : '55'}`,
                   background: isActive ? `${s.color}33` : `${s.color}11`,
                   color:      isActive ? '#ffffff' : s.color,
                 }}>
-                  {s.label}
+                  {s.label}{isClosedAccount(s.key) ? ' (종료)' : ''}
                   {s.key.startsWith('sc_') && s.averageReturn != null && (
                     <span style={{marginLeft:'0.35rem', color: s.averageReturn >= 0 ? '#b91c1c' : '#2563eb'}}>
                       BT {s.averageReturn >= 0 ? '+' : ''}{s.averageReturn.toFixed(1)}%
@@ -411,6 +429,23 @@ import { API, isKRMarketOpen, fmtPctUs } from '../utils';
               {perf.last_run_status === 'error'
                 ? ` · 실행 실패: ${perf.last_message || '원인 확인 필요'}`
                 : ` · 편입 ${perf.last_bought || 0} / 편출 ${perf.last_sold || 0}`}
+            </div>
+          );
+        })()}
+        {isGroupTab && virtualTotals && (() => {
+          const total = virtualTotals[strategy === 'all' ? 'operating' : 'closed'] || {};
+          return (
+            <div data-testid="virtual-account-totals" style={{fontSize:'0.75rem',color:'var(--text-secondary)',lineHeight:1.6}}>
+              <div>
+                {strategy === 'all' ? '운용 중인 계좌' : '종료 계좌'} {total.accounts || 0}개 · 총자산 {compactWon(total.equity)} · 현금 {compactWon(total.cash)} · 수익률{' '}
+                <b style={{color:pc(total.return_pct || 0)}}>{total.return_pct == null ? '-' : `${total.return_pct >= 0 ? '+' : ''}${total.return_pct.toFixed(2)}%`}</b>
+                {strategy === 'all' ? ' (종료 계좌 제외)' : ' · 새로 사지 않고 남은 보유는 손절만 관리합니다.'}
+              </div>
+              {strategy === 'closed' && Object.entries(virtualPerformance).filter(([, row]) => row.closed).map(([key, row]) => (
+                <span key={key} style={{marginRight:'0.8rem',whiteSpace:'nowrap'}}>
+                  {strategyLabel(key)} <b style={{color:pc(row.return_pct || 0)}}>{row.return_pct == null ? '-' : `${row.return_pct >= 0 ? '+' : ''}${row.return_pct.toFixed(1)}%`}</b>
+                </span>
+              ))}
             </div>
           );
         })()}
@@ -603,8 +638,8 @@ import { API, isKRMarketOpen, fmtPctUs } from '../utils';
               <table className="premium-table">
                 <thead><tr>
                   <th>종목명</th>
-                  {strategy === 'all' && <th>소속 전략</th>}
-                  {strategy === 'all' && <th style={{ textAlign: 'right' }}>포함 전략</th>}
+                  {isGroupTab && <th>소속 전략</th>}
+                  {isGroupTab && <th style={{ textAlign: 'right' }}>포함 전략</th>}
                   <th style={{ textAlign: 'right' }}>매수가</th>
                   <th style={{ textAlign: 'right' }}>현재가</th>
                   <th style={{ textAlign: 'right' }}>편입일</th>
@@ -629,7 +664,7 @@ import { API, isKRMarketOpen, fmtPctUs } from '../utils';
                             </button>
                           )}
                         </td>
-                        {strategy === 'all' && (
+                        {isGroupTab && (
                           <td style={{ maxWidth: '220px' }}>
                             <div style={{ display:'flex', gap:'0.25rem', flexWrap:'wrap' }}>
                               {strategies.map(strategyKey => (
@@ -641,7 +676,7 @@ import { API, isKRMarketOpen, fmtPctUs } from '../utils';
                             </div>
                           </td>
                         )}
-                        {strategy === 'all' && (
+                        {isGroupTab && (
                           <td style={{ textAlign:'right', fontWeight:800, color:strategies.length > 1 ? '#b45309' : 'var(--text-secondary)' }}>
                             {strategies.length}개
                           </td>
@@ -831,11 +866,11 @@ import { API, isKRMarketOpen, fmtPctUs } from '../utils';
                 padding:'0.3rem 0.65rem',borderRadius:'6px',fontSize:'0.75rem',cursor:'pointer',
                 background:'rgba(15,23,42,0.05)',border:'1px solid var(--glass-border)',color:'var(--text-secondary)',
               }}>후보 갱신</button>
-              <button disabled={comboExecuting} onClick={()=>executeCombo(strategy)} style={{
-                padding:'0.3rem 0.65rem',borderRadius:'6px',fontSize:'0.75rem',cursor: comboExecuting ? 'wait':'pointer',
+              <button disabled={comboExecuting || isClosedAccount(strategy)} title={isClosedAccount(strategy) ? '종료된 계좌는 실행할 수 없습니다' : undefined} onClick={()=>executeCombo(strategy)} style={{
+                padding:'0.3rem 0.65rem',borderRadius:'6px',fontSize:'0.75rem',cursor: comboExecuting ? 'wait' : isClosedAccount(strategy) ? 'not-allowed' : 'pointer',
                 background:'rgba(202,138,4,0.15)',border:'1px solid rgba(202,138,4,0.35)',color:'#a16207',
-                opacity: comboExecuting ? 0.6 : 1,
-              }}>{comboExecuting ? '실행 중...' : '즉시 실행'}</button>
+                opacity: comboExecuting || isClosedAccount(strategy) ? 0.6 : 1,
+              }}>{isClosedAccount(strategy) ? '종료됨' : comboExecuting ? '실행 중...' : '즉시 실행'}</button>
             </div>
           </div>
           <div style={{padding:'0.8rem 1rem',borderRadius:'10px',background:'rgba(15,23,42,0.02)',border:'1px solid rgba(15,23,42,0.2)',fontSize:'0.71rem',color:'rgba(15,23,42,0.88)',lineHeight:1.75}}>
@@ -918,6 +953,7 @@ import { API, isKRMarketOpen, fmtPctUs } from '../utils';
             {(() => {
               const filteredTrades = strategy === 'ai_rec'
                 ? trades.filter(t => t.strategy === 'ai_combo')
+                : isGroupTab ? curTrades
                 : trades.filter(t => t.strategy === strategy || (!t.strategy && strategy === 'peak'));
               return filteredTrades.length === 0 ? (
                 <div className="glass-panel" style={{ padding: '3rem', textAlign: 'center', color: 'var(--text-secondary)' }}>
@@ -942,7 +978,7 @@ import { API, isKRMarketOpen, fmtPctUs } from '../utils';
                             <span style={{ padding: '0.15rem 0.6rem', borderRadius: '12px', fontSize: '0.75rem', fontWeight: 700,
                               background: t.tx_type === 'buy' ? 'rgba(220,38,38,0.15)' : 'rgba(37,99,235,0.15)',
                               color:      t.tx_type === 'buy' ? '#dc2626' : '#2563eb' }}>
-                              {t.tx_type === 'buy' ? '매수' : '매도'}
+                              {t.tx_type === 'buy' ? '매수' : t.tx_type === 'sell_cancel' ? '매도취소' : '매도'}
                             </span>
                           </td>
                           <td style={{ fontWeight: 600 }}>{t.stock_name}</td>

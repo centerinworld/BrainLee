@@ -29,10 +29,15 @@ from sqlalchemy.orm import Session
 
 import db_compat
 from database import get_db
+from price_freshness import stale_price_status
+from endpoint_swr_cache import swr_endpoint
 from virtual_trading_ledger import (
+    BUY_HALTED_ACCOUNTS,
+    CLOSED_ACCOUNTS,
     InsufficientVirtualCash,
     LIMIT_INSUFFICIENT_CASH,
     OVERDRAFT_TOLERANCE_KRW,
+    has_matching_buy,
     account_summary,
     available_cash,
     max_affordable_quantity,
@@ -167,6 +172,18 @@ def _paper_buy_gate(stock_code: str, strategy: str, qty: int, price: float) -> d
     """Use the same fail-closed gate as the order API before every paper buy."""
     if len(str(stock_code or "")) != 6 or qty <= 0 or price <= 0:
         return {"decision": "BLOCKED_RISK", "reasons": ["invalid paper order inputs"]}
+    if strategy in CLOSED_ACCOUNTS:
+        return {"decision": "BLOCKED_RISK", "reasons": ["closed_account"]}
+    if strategy in BUY_HALTED_ACCOUNTS:
+        return {"decision": "BLOCKED_RISK", "reasons": ["buy_halted"]}
+    _fresh_conn = db_compat.connect_primary_db(timeout=5, readonly=True)
+    try:
+        from price_freshness import stale_price_status
+        _fresh = stale_price_status(_fresh_conn, str(stock_code))
+    finally:
+        _fresh_conn.close()
+    if _fresh["stale"]:
+        return {"decision": "BLOCKED_RISK", "reasons": ["stale_price"], "price_freshness": _fresh}
     # 2026-09-24 수익률 개선: 시장국면 필터·종목/섹터 노출 한도 (virtual_trade_guards.py, 환경변수로 개별 해제 가능)
     try:
         from virtual_trade_guards import check_entry
@@ -185,6 +202,32 @@ def _paper_buy_gate(stock_code: str, strategy: str, qty: int, price: float) -> d
         str(stock_code), "buy", int(qty), float(price), strategy,
         decision_source="strategy_virtual_execution",
     )
+
+
+def _paper_buy_gate_sized(stock_code: str, strategy: str, qty: int, price: float) -> tuple[dict, int]:
+    """`_paper_buy_gate` 판정과 실제로 살 수량. SIZE_REDUCED면 허용 한도까지 줄여 한 번 더 판정한다.
+
+    종목당 한도는 자본의 6%(1억원 계좌 600만원)인데 주문은 300만~1,500만원이라 SIZE_REDUCED가 흔하다.
+    이를 매수 거부로 취급하면 계좌가 한 번도 못 산다 — 전략센터 상위5(2026-09-07 수정),
+    v_recovery(2026-07-30~12-27)에서 실제로 발생했다. 다른 차단 사유는 그대로 거부한다."""
+    gate = _paper_buy_gate(stock_code, strategy, qty, price)
+    if gate.get("decision") != "SIZE_REDUCED":
+        return gate, qty
+    gates = gate.get("gates") or {}
+    caps_krw = []
+    sizing = gates.get("volatility_sizing") or {}
+    if not sizing.get("ok", True) and sizing.get("max_order_krw"):
+        caps_krw.append(float(sizing["max_order_krw"]))
+    liquidity = gates.get("liquidity") or {}
+    if not liquidity.get("ok", True) and liquidity.get("adv_20d"):
+        caps_krw.append(float(liquidity["adv_20d"]) * 0.03)
+    reduced_qty = int(min(caps_krw) // price) if caps_krw else 0
+    if not 0 < reduced_qty < qty:
+        return gate, qty
+    retry_gate = _paper_buy_gate(stock_code, strategy, reduced_qty, price)
+    if retry_gate.get("decision") != "BUY_ALLOWED":
+        return gate, qty
+    return retry_gate, reduced_qty
 
 
 def _investable_cash(conn, strategy: str, seed: float, reserve_pct: float) -> float:
@@ -249,7 +292,16 @@ def _record_virtual_strategy_run(strategy: str, status: str, *, sold: int = 0, b
         conn.close()
 
 
+def _account_totals(rows) -> dict:
+    rows = list(rows)
+    total = {key: sum(row[key] for row in rows) for key in ("initial_cash", "cash", "equity")}
+    initial = total["initial_cash"]
+    return {"accounts": len(rows), **total,
+            "return_pct": round((total["equity"] / initial - 1) * 100, 2) if initial else None}
+
+
 @router.get("/performance")
+@swr_endpoint(("trend", "performance"), 30)
 def get_virtual_performance():
     """Actual paper-account performance and scheduler health by strategy."""
     conn = _db()
@@ -261,7 +313,7 @@ def get_virtual_performance():
         ).fetchall()
         active_rows = conn.execute(
             """SELECT strategy,stock_code,quantity
-               FROM peak_holding WHERE is_active=1"""
+               FROM peak_holding WHERE is_active=1 AND COALESCE(sold_at,'')=''"""
         ).fetchall()
         active_value: dict[str, float] = {}
         active_count: dict[str, int] = {}
@@ -291,6 +343,7 @@ def get_virtual_performance():
                 "cash": round(float(balance or 0)),
                 "equity": round(equity),
                 "return_pct": round((equity / initial - 1) * 100, 2) if initial else None,
+                "closed": key in CLOSED_ACCOUNTS,
                 "active_positions": active_count.get(key, 0),
                 "account_updated_at": updated_at,
                 "last_run_at": run[1] if run else None,
@@ -299,7 +352,10 @@ def get_virtual_performance():
                 "last_bought": int(run[4] or 0) if run else 0,
                 "last_message": run[5] if run else None,
             }
-        return {"ok": True, "strategies": result}
+        return {"ok": True, "strategies": result, "totals": {
+            "operating": _account_totals(row for row in result.values() if not row["closed"]),
+            "closed": _account_totals(row for row in result.values() if row["closed"]),
+        }}
     finally:
         conn.close()
 
@@ -337,7 +393,41 @@ def _safe_float(v, default=0.0) -> float:
 # 2026-10-07(REVIEW_PLAN §23-3, Stock_Strategy S29·§11): 스탁이지를 그대로 따라가는 '미러' 가상계좌.
 # 위험게이트(shadow·노출 한도)·공통 손절·본전 스톱을 적용하지 않고, 스탁이지 기재 가격을 source_price로 함께 저장한다.
 # 운영 계좌(peak·momentum·value)는 기존 규칙 그대로 — 두 계좌 성과 차이가 곧 안전장치 효과.
-MIRROR_STRATEGIES = {"peak_mirror", "momentum_mirror", "value_mirror"}
+MIRROR_STRATEGIES = {"peak_mirror", "momentum_mirror", "value_mirror", "momentum_v2_mirror"}
+
+
+def _trend_buy_advisory_key(strategy: str, stock_code: str, stock_name: str) -> int:
+    """Return a stable signed PostgreSQL int8 key for one strategy/stock pair."""
+    identity = "\x1f".join((str(strategy or ""), str(stock_code or ""), str(stock_name or "")))
+    digest = hashlib.blake2b(identity.encode("utf-8"), digest_size=8).digest()
+    return int.from_bytes(digest, byteorder="big", signed=True)
+
+
+def _lock_trend_buy_identity(conn, *, strategy: str, stock_code: str, stock_name: str) -> None:
+    """Serialize the check/reactivate/insert section for one strategy/stock pair.
+
+    PostgreSQL's transaction-scoped lock is released by the existing commit or
+    rollback on this connection.  SQLite fixtures do not implement the
+    PostgreSQL function, so they intentionally remain a no-op.
+    """
+    if isinstance(conn, _sl.Connection):
+        return
+    conn.execute(
+        "SELECT pg_advisory_xact_lock(?)",
+        (_trend_buy_advisory_key(strategy, stock_code, stock_name),),
+    )
+
+
+def _reject_sold_same_entry_reactivation(dup, *, is_mirror: bool) -> bool:
+    """Apply the anti-repeat rule only to non-mirror strategy accounts.
+
+    A normal strategy must not resurrect a position after a stop/exit.  A
+    StockEasy mirror, however, is a source-of-truth follower: the source can
+    temporarily omit a holding, causing the mirror to sell it, and then
+    present the same source entry again.  Blocking that re-entry permanently
+    leaves the mirror below the site forever.
+    """
+    return bool(dup and not dup[1] and dup[2] and not is_mirror)
 
 
 _SOURCE_PRICE_COLS_OK = False
@@ -592,7 +682,7 @@ def _auto_hardstop_all_strategies(conn) -> int:
         FROM peak_holding ph
         WHERE ph.is_active = 1
           AND ph.strategy != 'gpt_v18'
-          AND ph.strategy NOT IN ('peak_mirror','momentum_mirror','value_mirror')  -- 미러 계좌는 스탁이지 편출만 따름(REVIEW_PLAN §23-3 D-S29-3)
+          AND ph.strategy NOT IN ('peak_mirror','momentum_mirror','value_mirror','momentum_v2_mirror')  -- 미러 계좌는 스탁이지 편출만 따름(REVIEW_PLAN §23-3 D-S29-3)
     """).fetchall()
 
     sold = 0
@@ -634,10 +724,17 @@ def _auto_hardstop_all_strategies(conn) -> int:
             SET is_active=0, sell_price=?, sold_at=?, current_price=?, profit_pct=?, updated_at=?
             WHERE id=?
         """, (cur, now_ts, cur, round(pct, 2), now_ts, h_id))
-        conn.execute("""
+        trade_cursor = conn.execute("""
             INSERT INTO peak_trade (stock_name,tx_type,price,quantity,total_amount,profit,profit_pct,tx_at,strategy)
             VALUES (?,?,?,?,?,?,?,?,?)
         """, (name, "sell", cur, qty_int, round(cur * qty_int), profit, round(pct, 2), now_ts, strategy))
+        # 2026-12-27: 원장으로 산 포지션은 매도대금을 원장에 입금한다(빠져서 손절마다 현금이 사라졌다).
+        if qty_int > 0 and has_matching_buy(conn, strategy, h_id, str(code)):
+            _record_paper_trade(
+                conn, strategy=strategy, side="sell", code=str(code), name=str(name or code),
+                holding_id=int(h_id), qty=qty_int, price=cur, trade_id=int(trade_cursor.lastrowid),
+                occurred_at=now_ts, gross_profit=profit,
+            )
         logger.info(f"[{_stop_kind}] {name} ({strategy}) {pct:.1f}% → 자동청산 {cur:,.0f}원")
         sold += 1
 
@@ -1069,9 +1166,9 @@ def _ensure_peak_holding_reason_columns(conn) -> None:
 
 # ── GET /api/trend/holdings ─────────────────────────────────────
 @router.get("/holdings")
+@swr_endpoint(("trend", "holdings"), 30)
 def get_trend_holdings(
     strategy: str | None = Query(default=None),
-    db: Session = Depends(get_db),
 ):
     conn   = _db()
     _ensure_peak_holding_reason_columns(conn)
@@ -1177,6 +1274,14 @@ def trend_buy(payload: dict):
 
     if not stock_name or not buy_price:
         raise HTTPException(status_code=400, detail="stock_name, buy_price 필수")
+    if strategy in CLOSED_ACCOUNTS:  # 미러는 아래 위험게이트를 거치지 않으므로 여기서 막는다
+        raise HTTPException(status_code=409, detail={
+            "message": "종료된 가상계좌", "decision": "BLOCKED_RISK", "reasons": ["closed_account"],
+        })
+    if strategy in BUY_HALTED_ACCOUNTS:
+        raise HTTPException(status_code=409, detail={
+            "message": "신규 매수를 멈춘 가상계좌", "decision": "BLOCKED_RISK", "reasons": ["buy_halted"],
+        })
 
     conn = _db()
     _ensure_peak_holding_reason_columns(conn)
@@ -1190,13 +1295,42 @@ def trend_buy(payload: dict):
                 stock_code = row[0]
                 break
 
+    # This must precede freshness, active-holding, duplicate, and reactivation
+    # checks so PostgreSQL serializes the complete check-then-write decision.
+    _lock_trend_buy_identity(
+        conn, strategy=strategy, stock_code=stock_code, stock_name=stock_name
+    )
+
+    # Mirror/peak-monitor calls use this endpoint too; freshness must not be
+    # bypassed by the mirror flag.
+    if stock_code:
+        freshness = stale_price_status(conn, stock_code)
+        if freshness["stale"]:
+            conn.close()
+            raise HTTPException(status_code=409, detail={
+                "message": "가격 최신성 부족으로 가상매수 차단",
+                "decision": "BLOCKED_RISK",
+                "reasons": ["stale_price"],
+                "price_freshness": freshness,
+            })
+
+    # 같은 전략·종목의 활성 행은 sold dup 재활성화보다 먼저 확인한다.
+    # 그렇지 않으면 다른 활성 entry가 이미 있어도 dup을 되살려 두 행이 동시에
+    # 활성화될 수 있다(특히 mirror가 일시적인 편출 뒤 재등장할 때).
+    active_same_stock = conn.execute(
+        "SELECT id FROM peak_holding "
+        "WHERE strategy=? AND is_active=1 "
+        "AND (stock_name=? OR (? <> '' AND stock_code=?)) LIMIT 1",
+        (strategy, stock_name, stock_code or "", stock_code or ""),
+    ).fetchone()
+
     # 중복 방지
     dup = conn.execute(
         "SELECT id, is_active, sold_at FROM peak_holding WHERE stock_name=? AND entry_date=? AND strategy=?",
         (stock_name, entry_date, strategy)
     ).fetchone()
-    if dup and not dup[1] and dup[2]:
-        # 2026-10-08: 이미 매도(sold_at 있음)한 같은 편입일 보유를 다시 활성화하지 않는다.
+    if _reject_sold_same_entry_reactivation(dup, is_mirror=is_mirror):
+        # 2026-10-08: 일반 전략은 이미 매도(sold_at 있음)한 같은 편입일 보유를 다시 활성화하지 않는다.
         # 공통 손절이 판 뒤 스탁이지에 아직 남아 있으면 모니터가 같은 편입일로 다시 매수를 보내고, 예전엔 여기서
         # is_active=1로 되살려(위험게이트도 건너뜀) → 다시 손절 → 같은 날 반복 매도(10-08 value 6종목 3~6회, 6~7월 peak 85행)였다.
         conn.close()
@@ -1205,6 +1339,13 @@ def trend_buy(payload: dict):
             "reasons": ["already_sold_same_entry"],
         })
     if dup:
+        if active_same_stock and int(active_same_stock[0]) != int(dup[0]):
+            conn.close()
+            raise HTTPException(status_code=409, detail={
+                "message": "같은 전략·종목의 활성 보유가 이미 있음",
+                "decision": "BLOCKED_RISK",
+                "reasons": ["already_active_same_stock"],
+            })
         conn.execute(
             "UPDATE peak_holding SET is_active=1, current_price=?, "
             "stock_code=COALESCE(stock_code,?), "
@@ -1217,10 +1358,7 @@ def trend_buy(payload: dict):
         conn.commit(); conn.close()
         return {"status": "ok", "stock_name": stock_name}
 
-    active = conn.execute(
-        "SELECT id FROM peak_holding WHERE stock_name=? AND is_active=1 AND strategy=?",
-        (stock_name, strategy)
-    ).fetchone()
+    active = active_same_stock
     if not active:
         gate = {"decision": "BUY_ALLOWED"} if is_mirror else _paper_buy_gate(stock_code, strategy, quantity, buy_price)
         if gate["decision"] != "BUY_ALLOWED":
@@ -2018,7 +2156,7 @@ def execute_gc_now():
         qty = int(ticket // cur)
         if qty <= 0:
             continue
-        gate = _paper_buy_gate(code, GC_STRATEGY, qty, cur)
+        gate, qty = _paper_buy_gate_sized(code, GC_STRATEGY, qty, cur)
         if gate["decision"] != "BUY_ALLOWED":
             logger.warning("[V12-GC 매수차단] %s %s", code, gate["decision"])
             continue
@@ -2416,7 +2554,7 @@ def execute_cm_now():
         qty = int(ticket // cur)
         if qty <= 0:
             continue
-        gate = _paper_buy_gate(code, CM_STRATEGY, qty, cur)
+        gate, qty = _paper_buy_gate_sized(code, CM_STRATEGY, qty, cur)
         if gate["decision"] != "BUY_ALLOWED":
             logger.warning("[V-CM 매수차단] %s %s", code, gate["decision"])
             continue
@@ -2735,7 +2873,7 @@ def execute_rec_now():
         qty = int(ticket // cur)
         if qty <= 0:
             continue
-        gate = _paper_buy_gate(code, REC_STRATEGY, qty, cur)
+        gate, qty = _paper_buy_gate_sized(code, REC_STRATEGY, qty, cur)
         if gate["decision"] != "BUY_ALLOWED":
             logger.warning("[V-REC 매수차단] %s %s", code, gate["decision"])
             continue
@@ -3146,7 +3284,7 @@ def execute_turnover_now(payload: dict | None = None):
             (strat,),
         ).fetchall()
     }
-    cands = _turnover_fetch_candidates(conn)
+    cands = [] if strat in CLOSED_ACCOUNTS else _turnover_fetch_candidates(conn)
     for c in cands:
         if active_after_sell >= TURNOVER_MAX_POS:
             break
@@ -3579,8 +3717,40 @@ def _combo_parse_trades(trades_json_raw: str) -> list[dict]:
     return out
 
 
+STRATEGY_CENTER_SIGNAL_MAX_AGE_DAYS = 7
+
+
+def _fresh_replay_signals(conn, trades: list, row, run_prefix: str, latest_date: str) -> tuple[str, list, list]:
+    """저장된 재실행 결과에서 '새 신호'를 고른다 → (신호 기준일, 매수, 매도). row=(trades_json, end_date).
+
+    2026-12-27: run의 end_date는 확정가격 컷(with_confirmed_end) 때문에 latest_date보다 1~2일 앞선다.
+    "오늘 날짜" 신호만 찾으면 영원히 0건 → 같은 접두사의 직전 run end 뒤부터 이번 run의 end까지를 새 신호로 본다."""
+    stored_end = str(row[1])[:10] if row and len(row) > 1 and row[1] else None
+    run_end = min(stored_end, latest_date) if stored_end else latest_date
+    since = (_date.fromisoformat(run_end) - _timedelta(days=1)).isoformat()  # end를 모르면 최신일 신호만
+    if (_date.fromisoformat(latest_date) - _date.fromisoformat(run_end)).days > STRATEGY_CENTER_SIGNAL_MAX_AGE_DAYS:
+        since = run_end
+        logger.warning("[가상매매 신호] %s run end %s가 최신일 %s보다 너무 오래돼 신호를 쓰지 않음",
+                       run_prefix, run_end, latest_date)
+    elif stored_end:
+        prev = conn.execute(
+            "SELECT MAX(end_date) FROM backtest_runs WHERE name LIKE ? AND status='done' AND end_date<?",
+            (f"{run_prefix}%", run_end),
+        ).fetchone()
+        if prev and prev[0]:
+            floor = _date.fromisoformat(run_end) - _timedelta(days=STRATEGY_CENTER_SIGNAL_MAX_AGE_DAYS)
+            since = max(_date.fromisoformat(str(prev[0])[:10]), floor).isoformat()
+    fresh = [t for t in trades if since < t["date"] <= run_end]
+    # 창 안에 같은 종목의 매수·매도가 섞이면 마지막 상태만 따른다(같은 창을 다시 봐도 새 보유를 옛 매도로 팔지 않게).
+    last_buy = {t["code"]: t["date"] for t in sorted(fresh, key=lambda t: t["date"]) if t["side"] == "buy"}
+    last_sell = {t["code"]: t["date"] for t in sorted(fresh, key=lambda t: t["date"]) if t["side"] == "sell"}
+    return (run_end,
+            [t for t in fresh if t["side"] == "buy" and last_sell.get(t["code"], "") <= t["date"]],
+            [t for t in fresh if t["side"] == "sell" and last_buy.get(t["code"], "") < t["date"]])
+
+
 def _combo_refresh_component(conn, component_key: str, latest_date: str) -> dict:
-    """컴포넌트 전략을 2020-03-01~latest_date로 재실행해 latest_date 당일 발생한
+    """컴포넌트 전략을 2020-03-01~latest_date로 재실행해 직전 실행 이후의 새
     매수/매도 신호만 추출. 프로세스 캐시로 하루 1회만 재계산(콤보 여러 개가
     같은 컴포넌트를 공유해도 중복실행 방지, 컴포넌트 1개당 1~20초 소요)."""
     cached = _combo_component_cache.get(component_key)
@@ -3589,11 +3759,10 @@ def _combo_refresh_component(conn, component_key: str, latest_date: str) -> dict
     fn, kwargs, _stop = COMBO_COMPONENTS[component_key]
     run_name = f"LIVE_COMBO_SRC_{component_key}_{latest_date}"
     run_id = fn("2020-03-01", latest_date, run_name=run_name, **kwargs)
-    row = conn.execute("SELECT trades_json FROM backtest_runs WHERE run_id=?", (run_id,)).fetchone()
+    row = conn.execute("SELECT trades_json, end_date FROM backtest_runs WHERE run_id=?", (run_id,)).fetchone()
     trades = _combo_parse_trades(row[0]) if row and row[0] else []
-    buys_today = [t for t in trades if t["side"] == "buy" and t["date"] == latest_date]
-    sells_today = [t for t in trades if t["side"] == "sell" and t["date"] == latest_date]
-    result = {"date": latest_date, "buys": buys_today, "sells": sells_today, "run_id": run_id}
+    _, buys, sells = _fresh_replay_signals(conn, trades, row, f"LIVE_COMBO_SRC_{component_key}_", latest_date)
+    result = {"date": latest_date, "buys": buys, "sells": sells, "run_id": run_id}
     _combo_component_cache[component_key] = result
     return result
 
@@ -3872,7 +4041,7 @@ def execute_combo_now(combo_key: str):
         qty = int(min(effective_ticket, avail_cash) // cur)
         if qty <= 0:
             continue
-        gate = _paper_buy_gate(code, combo_key, qty, cur)
+        gate, qty = _paper_buy_gate_sized(code, combo_key, qty, cur)
         if gate["decision"] != "BUY_ALLOWED":
             logger.warning("[%s 매수차단] %s %s", combo_key, code, gate["decision"])
             continue
@@ -3964,6 +4133,12 @@ STRATEGY_CENTER_PAPER_ENGINES = {
     "v1_value": (_bt.run_backtest_value, {"per_stock": 10_000_000, "max_positions": 10}),
     "minervini": (_bt.run_backtest_minervini_trend_template, {"per_stock": 10_000_000, "max_positions": 10}),
 }
+# 선정에서만 뺀다(2026-12-27 사용자 결정). 어댑터는 남겨 두어 기존 보유는 매도 전용으로 관리된다.
+# 근거: docs "STOCK_STRATEGY_DIAGNOSIS_20261227" — 2021-04~2023 손실/저성과, 구간별 상위 3건을 빼면 손실,
+# 실제 가상계좌 손실. 다시 넣으려면 여기서 지운다.
+# sector_focus: 후보가 현재 시점에 고른 70종목(_SECTOR_GROUPS)이라 백테스트 순위가 부풀어 있다 — 시점별 업종 상위로
+# 바꾸면 CAGR 16.1→4.6% (KOSPI 15.0%). 후보를 시점 기준으로 만들기 전까지 뺀다.
+STRATEGY_CENTER_SELECTION_HOLD = frozenset({"golden_cross", "contract_momentum", "sector_focus"})
 _strategy_center_paper_cache: dict[str, dict] = {}
 
 
@@ -3993,7 +4168,8 @@ def _select_strategy_center_top_five(*, strict: bool = True) -> list[dict]:
     for row in matrix.get("strategies") or []:
         key = str(row.get("strategy") or "")
         governance = row.get("governance") or {}
-        if key not in STRATEGY_CENTER_PAPER_ENGINES or governance.get("tier") == "retired":
+        if (key not in STRATEGY_CENTER_PAPER_ENGINES or key in STRATEGY_CENTER_SELECTION_HOLD
+                or governance.get("tier") == "retired"):
             continue
         metrics = governance.get("metrics") or {}
         average_return = metrics.get("average_return_pct")
@@ -4021,6 +4197,13 @@ def _select_strategy_center_top_five(*, strict: bool = True) -> list[dict]:
     return selected
 
 
+def _strategy_center_fill_price(trade: dict, latest_date: str) -> float:
+    """지난 날짜의 신호는 그날 가격으로 소급 체결하지 않는다 → 0(호출자가 현재가 폴백)."""
+    if str(trade.get("date") or latest_date) < latest_date:
+        return 0.0
+    return float(trade.get("price") or 0)
+
+
 def _strategy_center_refresh_signal(conn, source_strategy: str, latest_date: str) -> dict:
     # F05 fix (2026-09-12, docs/claude_handoff_strategy_code_findings_20260912.md):
     # the cache key used to be source_strategy+date only, with no way to tell that the
@@ -4039,13 +4222,16 @@ def _strategy_center_refresh_signal(conn, source_strategy: str, latest_date: str
     if cached:
         return cached
     run_id = fn("2020-03-01", latest_date, run_name=f"LIVE_STRATEGY_CENTER_{source_strategy}_{latest_date}", **kwargs)
-    row = conn.execute("SELECT trades_json FROM backtest_runs WHERE run_id=?", (run_id,)).fetchone()
+    row = conn.execute("SELECT trades_json, end_date FROM backtest_runs WHERE run_id=?", (run_id,)).fetchone()
     trades = _combo_parse_trades(row[0]) if row and row[0] else []
+    run_end, buys, sells = _fresh_replay_signals(
+        conn, trades, row, f"LIVE_STRATEGY_CENTER_{source_strategy}_", latest_date)
     result = {
         "date": latest_date,
+        "signal_date": run_end,
         "run_id": run_id,
-        "buys": [trade for trade in trades if trade["side"] == "buy" and trade["date"] == latest_date],
-        "sells": [trade for trade in trades if trade["side"] == "sell" and trade["date"] == latest_date],
+        "buys": buys,
+        "sells": sells,
     }
     _strategy_center_paper_cache[cache_key] = result
     return result
@@ -4082,7 +4268,8 @@ def _execute_strategy_center_paper(selected: dict, latest_date: str, *, allow_ne
         # (오늘 최신 "종가")로 다시 채우면 원 백테스트가 낸 신호와 가상계좌의 체결 시각·
         # 가격이 달라진다 — 신호가 이미 알고 있는 체결가를 그대로 쓴다. 그 값이 없거나
         # 비정상일 때만(예: 구버전 신호 포맷) 최신가로 보수적 폴백한다.
-        sell_price_by_code = {str(item["code"]): float(item.get("price") or 0) for item in signals["sells"]}
+        sell_price_by_code = {str(item["code"]): _strategy_center_fill_price(item, latest_date)
+                              for item in signals["sells"]}
 
         holdings = conn.execute(
             """SELECT id,stock_code,stock_name,quantity,buy_price
@@ -4147,7 +4334,7 @@ def _execute_strategy_center_paper(selected: dict, latest_date: str, *, allow_ne
             # (see the matching sell-side fix above) instead of re-fetching today's latest
             # close, which can diverge from the D+1-open price the signal was actually
             # generated against.
-            price = float(buy.get("price") or 0)
+            price = _strategy_center_fill_price(buy, latest_date)
             if price <= 0:
                 price = _combo_current_price(conn, code)
             if price <= 0:
@@ -4161,28 +4348,7 @@ def _execute_strategy_center_paper(selected: dict, latest_date: str, *, allow_ne
             qty = int(min(available, STRATEGY_CENTER_PAPER_TICKET_KRW) // price)
             if qty <= 0:
                 continue
-            gate = _paper_buy_gate(code, paper_strategy, qty, price)
-            if gate.get("decision") == "SIZE_REDUCED":
-                # 2026-09-07 발견·수정: 고정 티켓(STRATEGY_CENTER_PAPER_TICKET_KRW=1천만원)이
-                # volatility_sizing 게이트의 종목당 리스크한도(자본×1.2%÷가정손절20%=자본의 6%,
-                # 1억원 계좌 기준 600만원)를 구조적으로 항상 초과해 SIZE_REDUCED가 사실상 매번
-                # 뜨는데, 이 루프가 "정확히 BUY_ALLOWED"만 받아들여 SIZE_REDUCED를 매수 거부로
-                # 취급하고 있었음 — 6개 전략센터 상위5 가상계좌가 설정 이후 단 한 번도 매수를
-                # 못 한 근본 원인. 게이트가 제시한 허용 한도로 수량을 줄여 재확인하도록 수정.
-                caps_krw = []
-                vs_gate = (gate.get("gates") or {}).get("volatility_sizing") or {}
-                if not vs_gate.get("ok", True) and vs_gate.get("max_order_krw"):
-                    caps_krw.append(float(vs_gate["max_order_krw"]))
-                liq_gate = (gate.get("gates") or {}).get("liquidity") or {}
-                if not liq_gate.get("ok", True) and liq_gate.get("adv_20d"):
-                    caps_krw.append(float(liq_gate["adv_20d"]) * 0.03)
-                if caps_krw:
-                    reduced_qty = int(min(caps_krw) // price)
-                    if 0 < reduced_qty < qty:
-                        retry_gate = _paper_buy_gate(code, paper_strategy, reduced_qty, price)
-                        if retry_gate.get("decision") == "BUY_ALLOWED":
-                            qty = reduced_qty
-                            gate = retry_gate
+            gate, qty = _paper_buy_gate_sized(code, paper_strategy, qty, price)
             if gate.get("decision") != "BUY_ALLOWED":
                 logger.warning("[%s 매수차단] %s %s", paper_strategy, code, gate.get("decision"))
                 continue
@@ -4193,7 +4359,8 @@ def _execute_strategy_center_paper(selected: dict, latest_date: str, *, allow_ne
                    (stock_code,stock_name,sector,buy_price,current_price,quantity,entry_date,hold_days,profit_pct,is_active,strategy,detected_at,updated_at,entry_reason_text,entry_reason_json,entry_reason_updated_at)
                    VALUES (?,?,?,?,?,?,?,0,0.0,1,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,?,?,CURRENT_TIMESTAMP)""",
                 (code, name, "", price, price, qty, today, paper_strategy, reason,
-                 json.dumps({"source_strategy": source_strategy, "rank": selected["rank"], "reason": reason}, ensure_ascii=False)),
+                 json.dumps({"source_strategy": source_strategy, "rank": selected["rank"], "reason": reason,
+                             "signal_date": buy.get("date")}, ensure_ascii=False)),
             )
             trade_cursor = conn.execute(
                 """INSERT INTO peak_trade
@@ -4314,8 +4481,13 @@ def execute_strategy_center_top_five_now() -> dict:
 
 @router.get("/strategy-center/top-five")
 def get_strategy_center_top_five_status():
-    """Expose the live matrix selection and each paper account's latest heartbeat."""
-    selected = _select_strategy_center_top_five()
+    """Expose the live matrix selection and each paper account's latest heartbeat.
+
+    상태 조회는 실행 경로가 아니므로 실행가능 전략이 부족해도 500(+긴 트레이스백)을 내지 않고,
+    선택된 만큼을 돌려주며 부족 여부를 ok/shortfall로 알린다. 실제 실행(execute_*)은 기존대로
+    strict 선택/부족 시 신규매수 제한 정책을 따른다.
+    """
+    selected = _select_strategy_center_top_five(strict=False)
     performance = get_virtual_performance().get("strategies") or {}
     for item in selected:
         item["performance"] = performance.get(item["strategy"], {
@@ -4330,7 +4502,14 @@ def get_strategy_center_top_five_status():
             "last_bought": 0,
             "last_message": None,
         })
-    return {"ok": True, "selection_source": "strategy_center_matrix", "strategies": selected}
+    shortfall = max(0, STRATEGY_CENTER_PAPER_COUNT - len(selected))
+    return {
+        "ok": shortfall == 0,
+        "selection_source": "strategy_center_matrix",
+        "expected_count": STRATEGY_CENTER_PAPER_COUNT,
+        "shortfall": shortfall,
+        "strategies": selected,
+    }
 
 
 def _strategy_center_normalize_signal_rows(rows: list[dict], side: str, limit: int) -> list[dict]:

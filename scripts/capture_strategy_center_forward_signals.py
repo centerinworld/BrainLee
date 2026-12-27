@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import inspect
 import json
 import sys
 from datetime import datetime
@@ -18,8 +19,14 @@ from live_signal_tracker import register_signal  # noqa: E402
 
 ALLOWED_STRATEGIES = {
     "v_gc", "v_contract_momentum",
+    # 독립 슬리브 후보의 구성요소. 두 전략은 동일한 prospective 원장에
+    # 등록하되, 감사 시 strategy_id/version별로 분리해 판정한다.
+    "v2", "sector_focus", "sc_v2", "sc_sector_focus",
     # sc_* 접두사 전략센터 운용 전략 (peak_holding strategy 이름 그대로)
     "ai_combo", "sc_v10", "sc_v5", "sc_v8", "sc_v11",
+    # 2026-12-27: 상위5 선정에 들 수 있는 나머지 전략센터 계좌(빠지면 매수해도 표본이 안 쌓인다)
+    "sc_earnings_conviction", "sc_golden_cross", "sc_minervini", "sc_se_momentum",
+    "sc_v1_value", "sc_contract_momentum",
 }
 
 # 전략 → strategy_regime_policy.strategy_family 매핑
@@ -31,6 +38,16 @@ _STRATEGY_FAMILY = {
     "v_contract_momentum": "momentum",
     "ai_combo": "momentum",
     "sc_v8": "momentum",
+    "v2": "momentum",
+    "sector_focus": "breakout",
+    "sc_v2": "momentum",
+    "sc_sector_focus": "breakout",
+    "sc_earnings_conviction": "momentum",
+    "sc_golden_cross": "breakout",
+    "sc_minervini": "breakout",
+    "sc_se_momentum": "momentum",
+    "sc_v1_value": "deep_value_recovery",
+    "sc_contract_momentum": "momentum",
 }
 # 가상운용 엔진(routes/trend.py)에서 전략별 신호·체결 규칙을 담은 함수·상수 접두사.
 # 이 소스가 바뀌면 strategy_version이 바뀌고, forward 표본은 버전별로 따로 집계된다.
@@ -42,13 +59,38 @@ _VERSION_SCOPE = {
     "sc_v5": ("V5_", "_v5_", "sc_v5"),
     "sc_v8": ("V8_", "_v8_", "sc_v8"),
     "sc_v11": ("V11_", "_v11_", "sc_v11"),
+    "v2": ("V2_", "_v2_", "v2"),
+    "sector_focus": ("SECTOR_", "_sector_", "sector_focus"),
+    "sc_v2": ("V2_", "_v2_", "sc_v2"),
+    "sc_sector_focus": ("SECTOR_", "_sector_", "sc_sector_focus"),
 }
+
+
+def _strategy_center_engine_parts(strategy: str) -> list[str]:
+    """sc_* 계좌의 지문 재료: 백테스트 엔진 모듈 소스 + 파라미터 + 신호·체결 함수.
+    (2026-12-27) 접두사 매칭만으로는 아무것도 안 잡혀 전부 빈 해시(e3b0c44298fc)였다."""
+    if not strategy.startswith("sc_"):
+        return []
+    from routes import trend
+
+    engine = trend.STRATEGY_CENTER_PAPER_ENGINES.get(strategy[3:])
+    if not engine:
+        return []
+    fn, kwargs = engine
+    return [
+        Path(inspect.getsourcefile(inspect.unwrap(fn))).read_text(encoding="utf-8"),
+        json.dumps(kwargs, sort_keys=True, default=str),
+        # 서버가 재시작 전이면 trend는 옛 모듈일 수 있다 → 있는 함수만
+        *(inspect.getsource(getattr(trend, name)) for name in (
+            "_fresh_replay_signals", "_strategy_center_refresh_signal", "_strategy_center_fill_price",
+            "_execute_strategy_center_paper") if hasattr(trend, name)),
+    ]
 
 
 def strategy_version(strategy: str) -> str:
     """전략 코드·파라미터 지문(표본 분리용). routes/trend.py + paper_execution.py 해당 구간 해시."""
     prefixes = _VERSION_SCOPE.get(strategy, ())
-    parts = []
+    parts = _strategy_center_engine_parts(strategy)
     for rel in ("routes/trend.py", "paper_execution.py"):
         path = ROOT / rel
         if not path.exists():

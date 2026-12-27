@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sqlite3
+import threading
 import time
 from collections import Counter
 from datetime import datetime, timedelta
@@ -13,17 +15,36 @@ from fastapi import APIRouter, Query
 
 import db_compat
 from config import IS_POSTGRES
+from signal_data_gate import read_series_preferred
+from endpoint_swr_cache import (
+    BoundedTTLMap,
+    SWR_CACHE_MAX_BYTES,
+    SWR_CACHE_MAX_ENTRIES,
+    SWR_CACHE_MAX_ENTRY_BYTES,
+    swr_endpoint,
+)
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 CHERRY_CHANNEL_PREFIX = "체리형부"
 ANALYST_LOOKBACK_DAYS = 365
 MAX_INLINE_ANALYST_PDF_PREVIEWS = 1
-_PORTFOLIO_COMPARE_CACHE: dict[int, tuple[float, dict[str, Any]]] = {}
+_PORTFOLIO_COMPARE_CACHE = BoundedTTLMap(
+    max_entries=SWR_CACHE_MAX_ENTRIES,
+    max_bytes=SWR_CACHE_MAX_BYTES,
+    max_entry_bytes=SWR_CACHE_MAX_ENTRY_BYTES,
+)
 _PORTFOLIO_COMPARE_CACHE_TTL_SEC = 300
+_PORTFOLIO_COMPARE_REFRESHING: set[int] = set()
+_PORTFOLIO_COMPARE_REFRESH_LOCK = threading.Lock()
 # 2026-09-29: /company/{code}가 텍스트 근거 스캔+동료기업 비교+DB 재기록(_persist_profile)까지
 # 매 GET마다 다시 계산해 종목 분석 페이지에서 평균 15~18초가 걸림(전체 로딩 지연의 주범 중 하나로
 # 사용자가 지적) — 리포트/메시지 텍스트는 하루 안에 자주 안 바뀌므로 종목당 캐시로 재계산을 줄인다.
-_COMPANY_INTEL_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_COMPANY_INTEL_CACHE = BoundedTTLMap(
+    max_entries=SWR_CACHE_MAX_ENTRIES,
+    max_bytes=SWR_CACHE_MAX_BYTES,
+    max_entry_bytes=SWR_CACHE_MAX_ENTRY_BYTES,
+)
 _COMPANY_INTEL_CACHE_TTL_SEC = 600
 
 
@@ -275,24 +296,20 @@ def _load_stock_row(conn: sqlite3.Connection, stock_code: str) -> sqlite3.Row | 
 
 
 def _load_recent_financial_snapshot(conn: sqlite3.Connection, stock_code: str) -> dict[str, Any]:
-    row = conn.execute(
-        """
-        SELECT year, quarter, revenue, operating_profit, net_income
-        FROM financial_data
-        WHERE stock_code=? AND is_annual=0 AND report_type='CFS'
-        ORDER BY year DESC, quarter DESC
-        LIMIT 1
-        """,
-        (stock_code,),
-    ).fetchone()
-    if not row:
+    basis, rows = read_series_preferred(
+        conn, stock_code, is_annual=False, limit=1,
+        columns=("revenue", "operating_profit", "net_income"),
+    )
+    if not rows:
         return {}
+    row = rows[0]
     return {
         "year": int(row["year"]),
         "quarter": int(row["quarter"]),
         "revenue_억": _krw_to_eok(row["revenue"]),
         "operating_profit_억": _krw_to_eok(row["operating_profit"]),
         "net_income_억": _krw_to_eok(row["net_income"]),
+        "report_basis": basis,
     }
 
 
@@ -1197,6 +1214,34 @@ def compare_portfolio_holdings(limit: int = Query(30, ge=1, le=100)):
     cached = _PORTFOLIO_COMPARE_CACHE.get(limit)
     if cached and time.monotonic() - cached[0] < _PORTFOLIO_COMPARE_CACHE_TTL_SEC:
         return cached[1]
+    if cached:
+        _refresh_portfolio_compare(limit)
+        return cached[1]
+    payload = _build_portfolio_compare(limit)
+    _PORTFOLIO_COMPARE_CACHE[limit] = (time.monotonic(), payload)
+    return payload
+
+
+def _refresh_portfolio_compare(limit: int) -> None:
+    """Refresh an expired portfolio comparison without delaying the GET."""
+    with _PORTFOLIO_COMPARE_REFRESH_LOCK:
+        if limit in _PORTFOLIO_COMPARE_REFRESHING:
+            return
+        _PORTFOLIO_COMPARE_REFRESHING.add(limit)
+
+    def _run() -> None:
+        try:
+            _PORTFOLIO_COMPARE_CACHE[limit] = (time.monotonic(), _build_portfolio_compare(limit))
+        except Exception:
+            logger.exception("portfolio comparison background refresh failed (limit=%s)", limit)
+        finally:
+            with _PORTFOLIO_COMPARE_REFRESH_LOCK:
+                _PORTFOLIO_COMPARE_REFRESHING.discard(limit)
+
+    threading.Thread(target=_run, daemon=True, name=f"PortfolioCompareRefresh-{limit}").start()
+
+
+def _build_portfolio_compare(limit: int) -> dict[str, Any]:
     conn = db_compat.connect_primary_db(timeout=15, row_factory=sqlite3.Row)
     try:
         holding_rows = conn.execute(
@@ -1284,13 +1329,13 @@ def compare_portfolio_holdings(limit: int = Query(30, ge=1, le=100)):
             "summary": summary,
             "items": items,
         }
-        _PORTFOLIO_COMPARE_CACHE[limit] = (time.monotonic(), payload)
         return payload
     finally:
         conn.close()
 
 
 @router.get("/cherry-family/status")
+@swr_endpoint(("company-intelligence", "cherry-family-status"), 300)
 def get_cherry_family_status():
     conn = db_compat.connect_primary_db(timeout=15, row_factory=sqlite3.Row)
     try:

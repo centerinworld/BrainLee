@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sqlite3
 import sys
 from pathlib import Path
@@ -23,6 +24,7 @@ if __package__ in (None, ""):
 import config
 from db_utils import connect_stock_db
 from collectors.kiwoom_collector import KiwoomCollector
+from api_rate_limiter import api_limiter
 
 logger = logging.getLogger(__name__)
 
@@ -49,12 +51,20 @@ def _ensure_table() -> None:
                 credit_ratio REAL,
                 short_balance REAL,
                 data_source TEXT DEFAULT 'kiwoom_ka10013',
-                collected_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                collected_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 UNIQUE(stock_code, dt)
             )
             """
         )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_mbd_code ON margin_balance_daily(stock_code, dt)")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS stock_page_views (
+                stock_code TEXT PRIMARY KEY,
+                last_viewed_at TIMESTAMP NOT NULL
+            )
+            """
+        )
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS kiwoom_margin_daily (
@@ -101,6 +111,122 @@ def _ensure_table() -> None:
         conn.close()
 
 
+def _norm_dt(value: Any) -> str:
+    """Make compact and ISO dates comparable for rotation ordering."""
+    return re.sub(r"[^0-9]", "", str(value or ""))[:8]
+
+
+def _select_margin_codes(conn, limit: int) -> list[str]:
+    """Select daily-priority codes plus an oldest-covered-first rotation.
+
+    The old query was a permanent market-cap top-N slice.  This keeps the
+    existing request cap, but makes the cap a work budget: priority names are
+    always first, then every eligible common stock is ordered by oldest
+    available credit observation.  Thus a code below the cap cannot starve.
+    """
+    universe_rows = conn.execute(
+        """
+        SELECT stock_code, MAX(market_cap) AS market_cap
+          FROM stock_universe
+         WHERE market IN ('KOSPI','KOSDAQ','유가증권','코스닥')
+           -- KRX imports leave either type column NULL for valid common
+           -- stocks.  Filtering for an exact label silently dropped those
+           -- codes from the rotation (including watched names).  Exclude
+           -- only explicit non-common security labels instead.
+           AND COALESCE(stock_type, '') NOT IN ('ETF','ETN','우선주')
+           AND COALESCE(kind_stkcert_nm, '') NOT LIKE '%우선주%'
+           AND COALESCE(kind_stkcert_nm, '') NOT IN ('ETF','ETN')
+           AND LENGTH(stock_code)=6
+         GROUP BY stock_code
+        """
+    ).fetchall()
+    universe = {
+        str(row[0]).upper(): (float(row[1] or 0),)
+        for row in universe_rows
+        if row and re.fullmatch(r"[0-9A-Z]{6}", str(row[0] or "").upper())
+    }
+    if not universe:
+        return []
+    # Preferred shares are excluded from the market-wide rotation, but a
+    # preferred share the user explicitly watches/holds must still be
+    # collected (ka10013 serves them; e.g. 004365 had stopped since 06-19).
+    priority_eligible = set(universe)
+    try:
+        for row in conn.execute(
+            """
+            SELECT DISTINCT stock_code FROM stock_universe
+             WHERE market IN ('KOSPI','KOSDAQ','유가증권','코스닥')
+               AND (COALESCE(stock_type, '') = '우선주'
+                    OR COALESCE(kind_stkcert_nm, '') LIKE '%우선주%')
+               AND LENGTH(stock_code)=6
+            """
+        ).fetchall():
+            code = str(row[0] or "").upper()
+            if re.fullmatch(r"[0-9A-Z]{6}", code):
+                priority_eligible.add(code)
+    except Exception:
+        pass
+
+    # Order the rotation by when a code was last *collected*.  ka10013 only
+    # returns days with credit activity, so a code whose balance went to 0
+    # keeps an old dt forever; ordering by dt made those codes win the
+    # oldest-first rotation every day and starved active ones.
+    latest: dict[str, str] = {}
+    for table, date_cols in (
+        ("margin_balance_daily", ("dt",)),
+        ("kiwoom_margin_daily", ("base_date",)),
+        ("kiwoom_credit_balance", ("updated_at", "dt")),
+    ):
+        try:
+            cur = conn.execute(f"SELECT * FROM {table} LIMIT 0")
+            columns = {str(d[0]).lower() for d in (cur.description or [])}
+        except Exception:
+            continue
+        for date_col in date_cols:
+            if date_col not in columns:
+                continue
+            try:
+                rows = conn.execute(
+                    f"SELECT stock_code, MAX({date_col}) FROM {table} GROUP BY stock_code"
+                ).fetchall()
+            except Exception:
+                continue
+            for row in rows:
+                code = str(row[0] or "").upper()
+                value = _norm_dt(row[1])
+                if code in priority_eligible and value > latest.get(code, ""):
+                    latest[code] = value
+
+    priority: list[str] = []
+    for table in ("watchlist", "portfolio", "buy_candidates"):
+        try:
+            rows = conn.execute(
+                f"SELECT DISTINCT stock_code FROM {table} WHERE stock_code IS NOT NULL"
+            ).fetchall()
+        except Exception:
+            continue
+        for row in rows:
+            code = str(row[0] or "").upper()
+            if code in priority_eligible and code not in priority:
+                priority.append(code)
+    try:
+        rows = conn.execute(
+            "SELECT stock_code FROM stock_page_views ORDER BY last_viewed_at DESC"
+        ).fetchall()
+        for row in rows:
+            code = str(row[0] or "").upper()
+            if code in priority_eligible and code not in priority:
+                priority.append(code)
+    except Exception:
+        pass
+
+    rotation = sorted(
+        (code for code in universe if code not in priority),
+        key=lambda code: (latest.get(code, "00000000"), -universe[code][0], code),
+    )
+    return (priority + rotation)[: max(10, int(limit))]
+
+
 def _to_num(v: Any) -> float:
     try:
         if v is None:
@@ -123,6 +249,9 @@ def _extract_rows(rows: Any) -> list[dict]:
 
 def _parse_margin_row(data: dict) -> dict:
     row = {}
+    # Keep the source row so downstream readers can distinguish shr_rt from
+    # remn_rt instead of guessing from the normalized numeric columns.
+    row["raw_json"] = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     row["dt"] = str(data.get("dt") or data.get("base_dt") or "").strip()
     # 응답 포맷 가변: 가장 흔한 key 후보들을 순차 매핑
     row["credit_balance"] = _to_num(data.get("crdt_bal") or data.get("credit_bal") or data.get("siny_bal") or data.get("jango"))
@@ -161,6 +290,8 @@ def _fetch_history(collector: KiwoomCollector, stock_code: str) -> tuple[list[di
     base_url = collector.base_url.rstrip("/")
     for api_id, endpoint in API_CANDIDATES:
         try:
+            if not api_limiter.wait("KIWOOM", caller="kiwoom_margin_collector._fetch_history"):
+                return [], None, "rate_limited"
             url = f"{base_url}{endpoint}"
             headers = collector._auth_headers(api_id=api_id)
             # 일부 TR은 stkinfo 공용 URI를 사용하므로 공통 파라미터를 넉넉히 전달
@@ -191,11 +322,26 @@ def _fetch_history(collector: KiwoomCollector, stock_code: str) -> tuple[list[di
                 continue
 
             parsed_rows = [_parse_margin_row(e) for e in entries]
-            parsed_rows = [
+            parsed_rows = [p for p in parsed_rows if p["dt"]]
+            nonzero_rows = [
                 p for p in parsed_rows
-                if p["dt"] and not all(abs(p[k]) < 1e-12 for k in p if k != "dt")
+                if not all(abs(p[k]) < 1e-12 for k in p if k not in ("dt", "raw_json"))
             ]
-            if not parsed_rows:
+            if nonzero_rows:
+                # 2026-12-01: 잔고가 최근 0으로 상환된 종목은 최신 행들이 전부 0이다.
+                # 0행을 모두 버리면 마지막 비0 날짜에서 수집이 '정체'된 것처럼 보였다
+                # (대원강업 10-07, 신풍제약 11-23 등 44종목). 최신 비0 날짜 이후의
+                # 0행은 실제 0잔고 관측이므로 유지한다.
+                newest_nonzero = max(p["dt"] for p in nonzero_rows)
+                parsed_rows = [
+                    p for p in parsed_rows
+                    if p in nonzero_rows or p["dt"] > newest_nonzero
+                ]
+            elif parsed_rows:
+                # 잔고가 실제로 0인 종목: 이력 전체를 쌓지 않고 최신 1행만 '0 as-of'로 저장해
+                # 과거 잔고가 화면에 계속 남는 정체를 막는다.
+                parsed_rows = parsed_rows[:1]
+            else:
                 continue
             return parsed_rows, api_id, json.dumps(raw, ensure_ascii=False)[:4000]
         except Exception:
@@ -213,17 +359,7 @@ def collect_kiwoom_margin_daily(limit: int = 300) -> dict:
     conn = connect_stock_db(timeout=30)
     conn.execute("PRAGMA busy_timeout=30000")
     try:
-        rows = conn.execute(
-            """
-            SELECT stock_code
-            FROM stock_universe
-            WHERE stock_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'
-            ORDER BY market_cap DESC
-            LIMIT ?
-            """,
-            (max(10, int(limit)),),
-        ).fetchall()
-        codes = [r[0] for r in rows]
+        codes = _select_margin_codes(conn, limit)
     finally:
         conn.close()
 
@@ -306,13 +442,14 @@ def collect_kiwoom_margin_daily(limit: int = 300) -> dict:
                     """,
                     (
                         code, dt_val, p["credit_balance"], p["credit_amount"], p["credit_ratio"],
-                        p["credit_buy_balance"], p["credit_sell_balance"], None,
+                        p["credit_buy_balance"], p["credit_sell_balance"], p.get("raw_json"),
                     ),
                 )
                 rows_written += 1
             saved += 1
-            if i % 20 == 0:
-                conn.commit()
+            # 종목마다 즉시 커밋: API 대기 중 열린 트랜잭션이 idle-in-transaction
+            # 타임아웃에 끊겨 전체가 롤백되던 문제(6/19 이후 신용잔고 정체 원인) 방지
+            conn.commit()
 
         conn.commit()
         top_reasons = sorted(reason_count.items(), key=lambda x: x[1], reverse=True)[:5]

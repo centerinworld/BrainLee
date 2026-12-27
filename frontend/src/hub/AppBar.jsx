@@ -7,7 +7,7 @@ import { onLinkClick } from './router';
 export default function AppBar({ current, onMenu, showMenu, isAdmin, onLogout }) {
   const items = [
     { key: 'info', label: 'Stock Info', href: MODULES.info.path, spa: true },
-    { key: 'key', label: 'Key Indicator', href: KEY_INDICATOR_URL, external: true },
+    { key: 'key', label: 'Key Indicator', href: KEY_INDICATOR_URL, external: false },
     { key: 'lab', label: 'Stock Lab', href: MODULES.lab.path, spa: true },
     // 2026-09-27: Stock LLM도 다른 모듈과 같은 AppBar+왼쪽 사이드바 셸 안에서 연다(hub/StockLlmView.jsx, 실제 화면은 iframe).
     { key: 'llm', label: 'Stock LLM', href: MODULES['stock-llm'].path, spa: true },
@@ -29,6 +29,7 @@ export default function AppBar({ current, onMenu, showMenu, isAdmin, onLogout })
         ))}
       </nav>
       <span className="appbar-spacer" />
+      <a className="appbar-tab" href="/info/feedback_board" onClick={(e) => onLinkClick(e, '/info/feedback_board')}>개선 요청</a>
       <a className={`appbar-tab admin${current === 'admin' ? ' active' : ''}`} href={MODULES.admin.path}
          onClick={(e) => onLinkClick(e, MODULES.admin.path)}>관리자</a>
       {isAdmin && (

@@ -19,6 +19,7 @@ routes/global_macro.py의 범용 global_macro_data 저장소를 그대로 재사
   HIGH    — 실제 공식 소스에서 정기 수집 중
   PENDING — 코드는 있으나 설정 대기 또는 미구현
   BLOCKED — 소스 접근 자체가 막힘
+  RESTRICTED — 거래소가 해당 항목 공개를 제한(수집 불가, 구현 대기 아님)
 가짜 값으로 채우지 않고, 데이터 없는 국가는 값 없이 상태만 정직하게 반환한다.
 """
 from db_compat import connect_primary_db
@@ -34,11 +35,11 @@ COUNTRIES = [
     {"code": "KR", "label": "한국", "flag": "🇰🇷", "indicator": "KR_FOREIGN_FLOW_USD",
      "freq": "DAILY", "confidence": "HIGH", "note": "KRX/KIS 실측 — price_history 외국인 순매수 집계"},
     {"code": "TW", "label": "대만", "flag": "🇹🇼", "indicator": "TW_FOREIGN_FLOW_USD",
-     "freq": "DAILY", "confidence": "BLOCKED", "note": "TWSE 접속 차단(WAF 307) — 대체 소스 확보 전까지 수집 불가"},
+     "freq": "DAILY", "confidence": "HIGH", "note": "TWSE 공식 공개 JSON(BFI82U) — 외국인·중국 본토 투자자 순매수(외국계 자기매매 제외), TWD를 USD로 환산"},
     {"code": "JP", "label": "일본", "flag": "🇯🇵", "indicator": "JP_FOREIGN_FLOW_USD",
      "freq": "WEEKLY", "confidence": "HIGH", "note": "MOF(재무성) 공개 주간 CSV 실측 — 대내증권투자 주식 순매수"},
     {"code": "CN", "label": "중국(북향자금)", "flag": "🇨🇳", "indicator": "CN_NORTHBOUND_FLOW_USD",
-     "freq": "DAILY", "confidence": "PENDING", "note": "HKEX 순매수 데이터 엔드포인트 미확정 — 수집기 미구현"},
+     "freq": "DAILY", "confidence": "RESTRICTED", "note": "HKEX가 2024-04부터 북향 실시간 매수·매도 거래대금 공개를 중단(장 마감 후 합계만 공개) — 순매수 산출 근거 미확인으로 수집하지 않음"},
     {"code": "IN", "label": "인도", "flag": "🇮🇳", "indicator": "IN_FPI_FLOW_USD",
      "freq": "DAILY", "confidence": "HIGH", "note": "NSDL 공개 리포트, 주식(Equity) 순투자 기준"},
     {"code": "HK", "label": "홍콩(남향자금)", "flag": "🇭🇰", "indicator": "HK_MAINLAND_SOUTHBOUND_FLOW_USD",

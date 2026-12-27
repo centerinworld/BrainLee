@@ -97,6 +97,29 @@ class SectionBuilderTests(unittest.TestCase):
             out = cr._sector_semiconductor(conn, HANA_MICRON)
             self.assertTrue(out["is_member"])
             self.assertGreaterEqual(len(out["peer_members"]), 5)
+            # 중복 없음(2026-10-21 수정 — LATEST_MEMBERSHIPS_SQL 로 날짜별 중복 제거).
+            codes = [p["stock_code"] for p in out["peer_members"]]
+            self.assertEqual(len(codes), len(set(codes)), "같은 종목이 중복 노출됐다")
+            for peer in out["peer_members"]:
+                self.assertIn("provisional", peer)
+                self.assertIn("evidence_source", peer)
+
+    def test_semiconductor_sector_section_flags_report_sourced_members_as_provisional(self) -> None:
+        """2026-10-21 외부 검토(P2): 리포트 원문 근거로 승격한 멤버는 DART 직접근거 멤버와
+        구분돼야 한다(같은 'verified'라도 confidence·provisional 로 등급이 다르다)."""
+        with isolated_schema(migrate=False) as (conn, _schema):
+            _skip_if_missing(conn, HANA_MICRON, "하나마이크론")
+            out = cr._sector_semiconductor(conn, HANA_MICRON)
+            by_code = {p["stock_code"]: p for p in out["peer_members"]}
+            for code in ("036540", "061970"):  # SFA반도체, LB세미콘
+                if code not in by_code:  # pragma: no cover - 운영 비교군 구성이 바뀐 경우
+                    continue
+                self.assertTrue(by_code[code]["provisional"])
+                self.assertNotIn("DART", by_code[code]["evidence_source"] or "")
+            for code in ("033640", "067310"):  # 네패스, 하나마이크론(DART 직접근거)
+                if code not in by_code:  # pragma: no cover
+                    continue
+                self.assertFalse(by_code[code]["provisional"])
 
     def test_medtech_sector_section_declares_the_known_data_gap(self) -> None:
         out = cr._sector_medtech()
@@ -154,6 +177,67 @@ class StoreAndRetrieveTests(unittest.TestCase):
             for key in cr.COMMON_SECTIONS + (cr.SECTOR_SECTION_KEY,):
                 self.assertEqual(second["sections"][key]["revision_no"], first["sections"][key]["revision_no"])
                 self.assertEqual(second["sections"][key]["change_kind"], "unchanged")
+
+    def test_content_reverting_to_an_older_revision_does_not_crash(self) -> None:
+        """2026-10-21 실측 결함(298380 에이비엘바이오) + 같은 날 외부 검토 2차 반영: A→B→A —
+        콘텐츠가 과거 revision과 같은 값으로 되돌아올 수 있다(예: header의 PER/PBR이 매일
+        바뀌다 며칠 전 값과 우연히 같아짐). 1차 수정은 크래시만 막았는데(`UNIQUE(stock_code,
+        section_key, content_hash)` 위반 방지), "현재"가 여전히 B를 가리켜서(= 2차 검토가
+        지적한 버그) `get_current_report()`가 돌아온 값(A)이 아니라 더 과거 상태(B)를
+        계속 보여주고 있었다. migration 0005(`is_current` 포인터)로 고쳤다 — 되돌아오면
+        포인터도 그 과거 revision으로 되돌린다.
+        """
+        with isolated_schema() as (conn, schema):
+            from agi.db import qualify
+
+            sections_t = qualify(schema, "company_report_sections")
+            first = cr.generate_and_store_report(conn, HANA_MICRON, trigger_reason="test", schema=schema)
+            conn.commit()
+            revision_a = first["sections"]["header"]["revision_no"]
+            hash_a = conn.execute(
+                f"SELECT content_hash FROM {sections_t} WHERE stock_code = ? AND section_key = 'header' "
+                f"AND revision_no = ?",
+                (HANA_MICRON, revision_a),
+            ).fetchone()["content_hash"]
+
+            # "B" 상태를 수동으로 끼워 넣는다(실제로는 analyst_pdf_extracts 갱신 등으로
+            # 생겼을 상태) — content_hash 만 다르면 되므로 가짜 해시를 쓴다. 실제
+            # `generate_and_store_report()`가 새 revision을 만들 때처럼 is_current 포인터도
+            # B로 넘겨, "지금 B가 현재다"라는 실제 운영 상태를 그대로 재현한다.
+            conn.execute(
+                f"UPDATE {sections_t} SET is_current = ? "
+                f"WHERE stock_code = ? AND section_key = 'header' AND is_current = ?",
+                (False, HANA_MICRON, True),
+            )
+            conn.execute(
+                f"INSERT INTO {sections_t} (stock_code, template_kind, section_key, revision_no, "
+                f"content_hash, content_json, change_kind, trigger_reason, generated_at, is_current) "
+                f"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (HANA_MICRON, cr.TEMPLATE_SEMICONDUCTOR, "header", revision_a + 1,
+                 "fakehash_state_b", "{}", "updated", "test-fake-b", "2026-10-20T07:00:00", True),
+            )
+            conn.commit()
+            # get_current_report()가 지금 B를 가리키는지 먼저 확인(재현 확인) — 이게 안
+            # 맞으면 아래 "A로 돌아왔는지" 검사가 아무 의미도 없다.
+            before = cr.get_current_report(conn, HANA_MICRON, schema=schema)
+            self.assertEqual(before["sections"]["header"]["content_hash"], "fakehash_state_b")
+
+            # 다시 조립하면(실제 데이터는 그대로이므로) header 는 "A"로 되돌아간 값을 다시
+            # 계산한다 — 크래시하지 않고 과거 revision(A)을 그대로 "unchanged"로 보고해야
+            # 하고, get_current_report()도 다시 A(hash_a)를 돌려줘야 한다(2차 검토 지적).
+            second = cr.generate_and_store_report(conn, HANA_MICRON, trigger_reason="test-revert", schema=schema)
+            conn.commit()
+            self.assertEqual(second["sections"]["header"]["change_kind"], "unchanged")
+            self.assertEqual(second["sections"]["header"]["revision_no"], revision_a)
+            rows = conn.execute(
+                f"SELECT COUNT(*) AS c FROM {sections_t} WHERE stock_code = ? AND section_key = 'header'",
+                (HANA_MICRON,),
+            ).fetchone()
+            self.assertEqual(rows["c"], 2, "중복 삽입 없이 기존 2행(A, B)만 있어야 한다")
+
+            report = cr.get_current_report(conn, HANA_MICRON, schema=schema)
+            self.assertEqual(report["sections"]["header"]["content_hash"], hash_a)
+            self.assertEqual(report["sections"]["header"]["revision_no"], revision_a)
 
 
 if __name__ == "__main__":  # pragma: no cover

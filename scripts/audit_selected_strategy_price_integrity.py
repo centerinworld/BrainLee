@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+import argparse
 import sys
 from collections import defaultdict, deque
 from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
+# The workspace root contains a legacy config.py.  This audit must always use
+# runtime/config.py and therefore the PostgreSQL primary, regardless of cwd.
+if not sys.path or sys.path[0] != str(ROOT):
     sys.path.insert(0, str(ROOT))
 
 from db_utils import connect_stock_db  # noqa: E402
@@ -144,7 +147,70 @@ def _ledger_has_confirmed_delisting_recovery(
     return False
 
 
-def audit(candidates: dict | None = None) -> dict:
+def register_component_artifacts(components: list[dict]) -> None:
+    """기간별 보유창 감사 결과를 price·survivorship·corporate_action 근거로 등록한다."""
+    for item in components:
+        survivorship_findings = [row for row in item["contaminated"] if _is_survivorship(row)]
+        corporate_action_findings = [row for row in item["contaminated"] if not _is_survivorship(row)]
+        price_jump_ratio = (
+            len(_distinct_windows(corporate_action_findings)) / item["holding_windows"]
+            if item["holding_windows"] else 0.0
+        )
+        price_jump_ok = price_jump_ratio <= PRICE_JUMP_CONTAMINATION_THRESHOLD
+        # A completed component with zero trades has zero market-data exposure:
+        # there is no holding window that could cross a bad price, listing end,
+        # or corporate action. Treat that component as a documented vacuous
+        # pass while retaining the strategy-level requirement for at least one
+        # holding window across its full multi-period suite.
+        no_exposure = item["holding_windows"] == 0
+        passed = not survivorship_findings and price_jump_ok
+        register_artifact(item["run_hash"], "price_integrity", passed, {
+            "strategy": item["strategy"],
+            "suite_hash": item["suite_hash"],
+            "period": item["period"],
+            "holding_windows": item["holding_windows"],
+            "no_exposure": no_exposure,
+            "contaminated_windows": len(_distinct_windows(item["contaminated"])),
+            "price_jump_window_contamination_ratio": round(price_jump_ratio, 4),
+            "price_jump_contamination_threshold": PRICE_JUMP_CONTAMINATION_THRESHOLD,
+            "checks": [
+                "unusable_price_jump",
+                "asof_security_master_entry",
+                "listing_interval_end",
+            ],
+            "examples": item["contaminated"][:20],
+        })
+        register_artifact(
+            item["run_hash"], "survivorship_integrity",
+            not survivorship_findings,
+            {
+                "holding_windows": item["holding_windows"],
+                "no_exposure": no_exposure,
+                "findings": len(survivorship_findings),
+                "examples": survivorship_findings[:20],
+            },
+        )
+        register_artifact(
+            item["run_hash"], "corporate_action_integrity",
+            price_jump_ok,
+            {
+                "holding_windows": item["holding_windows"],
+                "no_exposure": no_exposure,
+                "findings": len(corporate_action_findings),
+                "contaminated_windows": len(_distinct_windows(corporate_action_findings)),
+                "window_contamination_ratio": round(price_jump_ratio, 4),
+                "threshold": PRICE_JUMP_CONTAMINATION_THRESHOLD,
+                "examples": corporate_action_findings[:20],
+            },
+        )
+
+
+def register_suite_integrity(strategy: str, suite_hash: str) -> None:
+    """선택 전 후보 suite의 근거를 먼저 등록한다 — 선택 뒤에 등록하면 그 사이 'legacy'로 선정에서 빠진다."""
+    register_component_artifacts(audit({strategy: suite_hash}, persist=False)["components"])
+
+
+def audit(candidates: dict | None = None, *, persist: bool = True) -> dict:
     """candidates={strategy: suite_hash}를 주면 선택 전 후보 suite를 같은 기준으로 평가만 한다
     (아티팩트 등록·latest 파일 기록 없음). 재실행 스크립트가 선택 교체 게이트로 쓴다(2026-09-28)."""
     conn = connect_stock_db(readonly=True)
@@ -287,60 +353,8 @@ def audit(candidates: dict | None = None) -> dict:
             })
     finally:
         conn.close()
-    for item in ([] if candidates else component_artifacts):
-        survivorship_findings = [row for row in item["contaminated"] if _is_survivorship(row)]
-        corporate_action_findings = [row for row in item["contaminated"] if not _is_survivorship(row)]
-        price_jump_ratio = (
-            len(_distinct_windows(corporate_action_findings)) / item["holding_windows"]
-            if item["holding_windows"] else 0.0
-        )
-        price_jump_ok = price_jump_ratio <= PRICE_JUMP_CONTAMINATION_THRESHOLD
-        # A completed component with zero trades has zero market-data exposure:
-        # there is no holding window that could cross a bad price, listing end,
-        # or corporate action. Treat that component as a documented vacuous
-        # pass while retaining the strategy-level requirement for at least one
-        # holding window across its full multi-period suite.
-        no_exposure = item["holding_windows"] == 0
-        passed = not survivorship_findings and price_jump_ok
-        register_artifact(item["run_hash"], "price_integrity", passed, {
-            "strategy": item["strategy"],
-            "suite_hash": item["suite_hash"],
-            "period": item["period"],
-            "holding_windows": item["holding_windows"],
-            "no_exposure": no_exposure,
-            "contaminated_windows": len(_distinct_windows(item["contaminated"])),
-            "price_jump_window_contamination_ratio": round(price_jump_ratio, 4),
-            "price_jump_contamination_threshold": PRICE_JUMP_CONTAMINATION_THRESHOLD,
-            "checks": [
-                "unusable_price_jump",
-                "asof_security_master_entry",
-                "listing_interval_end",
-            ],
-            "examples": item["contaminated"][:20],
-        })
-        register_artifact(
-            item["run_hash"], "survivorship_integrity",
-            not survivorship_findings,
-            {
-                "holding_windows": item["holding_windows"],
-                "no_exposure": no_exposure,
-                "findings": len(survivorship_findings),
-                "examples": survivorship_findings[:20],
-            },
-        )
-        register_artifact(
-            item["run_hash"], "corporate_action_integrity",
-            price_jump_ok,
-            {
-                "holding_windows": item["holding_windows"],
-                "no_exposure": no_exposure,
-                "findings": len(corporate_action_findings),
-                "contaminated_windows": len(_distinct_windows(corporate_action_findings)),
-                "window_contamination_ratio": round(price_jump_ratio, 4),
-                "threshold": PRICE_JUMP_CONTAMINATION_THRESHOLD,
-                "examples": corporate_action_findings[:20],
-            },
-        )
+    if persist and not candidates:
+        register_component_artifacts(component_artifacts)
     result = {
         "checked_at": datetime.now().isoformat(timespec="seconds"),
         "policy_version": POLICY_VERSION,
@@ -351,6 +365,11 @@ def audit(candidates: dict | None = None) -> dict:
         "failed": sum(item["status"] == "failed" for item in strategies),
         "no_trade_evidence": sum(item["status"] == "no_trade_evidence" for item in strategies),
         "strategies": strategies,
+        # Expose per-period evidence to controlled candidate audits.  The
+        # selected-registry path still registers these rows as before; callers
+        # auditing an unselected suite can now persist the same component-level
+        # gates without duplicating the window logic.
+        "components": component_artifacts,
     }
     result["threshold_sensitivity"] = [
         {
@@ -370,4 +389,10 @@ def audit(candidates: dict | None = None) -> dict:
 
 
 if __name__ == "__main__":
-    print(json.dumps(audit(), ensure_ascii=False, indent=2))
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--no-persist", action="store_true",
+        help="read-only audit: skip artifact registration and latest output file",
+    )
+    args = parser.parse_args()
+    print(json.dumps(audit(persist=not args.no_persist), ensure_ascii=False, indent=2))

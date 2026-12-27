@@ -13,6 +13,7 @@ routes/backtest.py — 백테스트 API
 
 import json
 import logging
+from btfix_runsets import is_allowed
 import math
 import sqlite3 as _sqlite3
 import threading
@@ -26,10 +27,13 @@ from fastapi import APIRouter, HTTPException, Query
 from merged_simulator import MergeConfig, persist_merged_run, pnl_concentration, simulate_merged_account
 from run_registry import derive_status, register_run_set, registry as selected_registry, select_run
 from security_master import resolve_security
-from strategy_governance import apply_governance_decision, classify_strategy, summarize_governance
+from strategy_governance import attach_readiness, apply_governance_decision, classify_strategy, summarize_governance
+from strategy_linkage import audit_official_suite_linkage
+from strategy_center_audit import summarize_audit
 from w5_overlay import _apply_w5_overlay, _latest_w5_label, _w5_rows
 from config import IS_POSTGRES
 from db_compat import connect_primary_db
+from endpoint_swr_cache import endpoint_swr_cache, swr_endpoint
 from strategy_research_guard import (
     STATUS_USABLE,
     apply_strategy_research_verdict,
@@ -50,6 +54,9 @@ RESEARCH_SUMMARY_PATH = Path("/Volumes/Realtek_NVME/stock_dashboard/runtime/rese
 QUALITY_FACTOR_VALIDATION_PATH = Path("/Volumes/Realtek_NVME/stock_dashboard/runtime/research_outputs/new_quality_factor_validation_20260726.json")
 QUALITY_OVERLAY_SWEEP_PATH = Path("/Volumes/Realtek_NVME/stock_dashboard/runtime/research_outputs/quality_overlay_sweep_20260726.json")
 QUALITY_OVERLAY_MONTHLY_BACKTEST_PATH = Path("/Volumes/Realtek_NVME/stock_dashboard/runtime/research_outputs/quality_overlay_monthly_backtest_20260726.json")
+REVALIDATION_PATH = Path("/Volumes/Realtek_NVME/stock_dashboard/runtime/research_outputs/strategy_center_revalidation_latest.json")
+INTEGRITY_AUDIT_PATH = Path("/Volumes/Realtek_NVME/stock_dashboard/runtime/research_outputs/strategy_center_integrity_latest.json")
+FORWARD_VALIDATION_PATH = Path("/Volumes/Realtek_NVME/stock_dashboard/runtime/research_outputs/forward_validation_latest.json")
 
 
 class _DatabaseRouter:
@@ -58,8 +65,14 @@ class _DatabaseRouter:
 
     @staticmethod
     def connect(database, *args, **kwargs):
+        bt_readonly = bool(__import__("os").environ.get("BT_FILE_SINK_DIR")) or is_allowed(__import__("os").environ.get("BT_RUN_SET_ID"))
         if IS_POSTGRES and str(database) == DB_PATH:
-            return connect_primary_db(timeout=float(kwargs.get("timeout", 30)))
+            return connect_primary_db(timeout=float(kwargs.get("timeout", 30)), readonly=bt_readonly)
+        if bt_readonly and str(database) != ":memory:":
+            from pathlib import Path as _Path
+            readonly_kwargs = dict(kwargs)
+            readonly_kwargs["uri"] = True
+            return _sqlite3.connect(_Path(database).expanduser().resolve().as_uri() + "?mode=ro", *args, **readonly_kwargs)
         return _sqlite3.connect(database, *args, **kwargs)
 
 
@@ -831,9 +844,10 @@ STRATEGY_LABELS = {
     "megatrend":           "V-MEGATREND 구조테마추종",
     "earnings_conviction": "V-EARNINGS 실적가속 집중배분",
     "moonshot_turnaround": "V-MOONSHOT 턴어라운드 대박발굴",
-    "contract_momentum":   "V-CONTRACT 해외수주 모멘텀",
+    "contract_momentum":   "★V-CONTRACT 해외수주 모멘텀",
     "earnings_supply_discovery": "V-DISCOVERY 공급+실적 발굴",
     "minervini": "V-MINERVINI 추세템플릿",
+    "rank_accumulation": "V-ACCUM 상대순위 매집(보조)",
 }
 
 STRATEGY_DESC = {
@@ -861,7 +875,8 @@ STRATEGY_DESC = {
     "earnings_conviction": "★V-EARNINGS 실적가속 집중배분 (2026-07-22 신규→2026-07-22 3차 절대증가액 전환): 사용자 지적 2건 — ①\"삼성전자/SK하이닉스가 역대급 이익을 내는데 왜 편입이 늦나, 비중을 늘려야 하지 않나\" ②\"산술평균이 아니라 수익 극대화가 목표. 점수높고 확실한 종목에 더 집중해야. 매출 급증도 매수신호로 인정해야\". **가격조건 완전 제거**, ①분기 영업이익 YoY 가속(매출YoY 동반양수, 절대영업이익 500억+) 또는 ②매출 YoY 단독 급증(+40%+, 절대매출 500억+, 이익요건 없음 — 적자성장기업 포착) 중 하나로 진입. **핵심 버그 2회 수정**: 1차(%기준 티어+배치정규화)는 초소형 %폭발(경동도시가스 매출 +379,440%)이 절대영업이익 하한을 2000억으로 올려도 SK하이닉스(+157%, 4.5조원 증가)를 랭킹에서 계속 밀어냄 → **랭킹·가중치를 %가 아니라 절대 증가액(억원)으로 전환**(진입자격만 %로 확인, 이후 5,000억원 증가당 가중치 1배씩·최대 3배 상한) — SK하이닉스가 54개 후보 중 정확히 1위(4조5,505억원 증가)로 확인. 포지션수 20→10 축소(균등화 아닌 소수 집중), 배치 내 정규화(평균=1.0) 폐지 — 점수 자체의 절대 크기를 그대로 반영. 매도: 손절-20%/추적손절-30%(이익권)/실적악화청산(YoY 역성장 전환 시)/만료252일. **6기간 KOSPI/KOSDAQ 대비 실측(avg6=+22.61%, 4/6기간 양수)**: 상승장+17.78%(KOSPI+42.88%, 미달) / 하락장-5.39%(KOSPI-20.90%, 방어) / **회복장-21.27%(KOSPI-2.45%, 집중의 하방리스크 — 대폭 미달)** / AI랠리+5.90%(KOSPI+4.25%, 상회) / **최근+50.07%(KOSPI+2.32%, 압도)** / **최신+88.60%(KOSPI+87.29%, 거의 정확히 일치 — 사용자가 지목한 SK하이닉스/삼성전자 사례의 목표기간에서 지수와 사실상 동률 달성)**. SK하이닉스 실제 캡처+270.5%(원본+296.2%의 91%). **정직한 트레이드오프**: 소수 종목 집중배분이라 최고 강세장·회복 구간에서 극적 개선을 냈지만(최근/최신), 회복장처럼 소수 베팅이 어긋나는 구간에서는 이전 버전(균등정규화, avg6 +18.44%, 회복장 -8.27%)보다 변동성이 커지고 손실도 커짐 — '수익 극대화'와 '안정성'은 명백한 트레이드오프이며 이번 재설계는 전자를 우선한 것. 2026-07-27 as-of 시총 리트로핏(min_mktcap_억 컷오프가 현재시총 정적필터였음) 재등록(point_in_time_approx): avg6=+23.29%, 4/6기간 양수 [상승+21.85/하락-5.39/회복-21.27/AI+5.9/최근+50.07/최신+88.6] — 메가캡(SK하이닉스 등)은 어느 시점에도 시총 컷오프를 여유있게 통과해 as-of 전환에도 수치가 거의 유지·소폭 개선됨.",
     "moonshot_turnaround": "★V-MOONSHOT 턴어라운드 종합스코어 대박발굴 (2026-07-23 신규→2026-07-23 2차 발굴개수 우선 재조정): 사용자 지시 \"기존 전략을 그대로 두더라도 핵심종목 1000%씩 오르는 종목의 발굴에 집중하는것도 괜찮다\" + \"1000% 상승하는 종목을 찾는건 정말 중요, 꼭 1000% 안먹어도 중간에 타서 어깨에 나와도 상관없다\" — V-EARNINGS(메가캡 집중배분)와 반대 극단으로, walk-forward 검증된 turnaround-watch(2026-07-19) comprehensive_score(재도전턴어라운드+매출YoY성장+감가상각주도 이익의질, 3신호 0~3점, 검증 lift 2점=1.13~1.23x/3점=1.38x·검증1.63x)를 최초로 실전 백테스트化. TTM 적자 모집단(V-EARNINGS와 겹치지 않는 별개 population) 중 comprehensive_score≥2 + 희석위험(CB/BW/EB 트레일링365일)≤3건인 종목을 최대 **30종목 균등분산**(집중 아님 — 어느 종목이 1000%될지 사전에 알 수 없어 광범위 분산으로 fat-tail 노림) 매수. 손절-35%/추적손절-35%(변동성 큰 모집단 감안 확대, '어깨'에서 청산되는 게 정상 설계) + 만료 500거래일(~2년, 턴어라운드가 무르익는 데 필요한 긴 호흡). **2026-07-23 2차: max_positions 20→30 상향** — 사용자 지시대로 '총수익 극대화'보다 '발굴 개수 극대화' 우선. 실측(연속운용 2020-03~2026-03): 100%+ 대박종목 21건→**28건**으로 증가(예스24+336.7%·인화정공+254.6%·코스맥스+214.8% 등 추가 포착), 1000%+ 2건은 그대로(RF머트리얼즈+1099.3%·데브시스터즈+1023.4%), 6기간 avg6도 18.94%→**22.39%(3/6→4/6기간 양수)**로 개선 — 단 연속운용 총수익은 190.31%→160.97%로 하락(자본이 더 얇게 분산돼 개별 대박 기여도 희석, 정직하게 밝힘). 6기간[상승+101.44/하락-16.67/회복+14.61/AI+1.91/최근-19.95/최신+53.01]. 정직한 한계: 승률 27~53%로 낮고, 특정 구간(최근)은 여전히 큰 손실 — 반드시 30종목 분산 전제, 집중 매수 금지. 2026-07-27 as-of 시총 리트로핏(min_mktcap_억 컷오프가 현재시총 정적필터였음 — 부실기업이 턴어라운드로 몸집이 커진 뒤에야 소급 편입되는 룩어헤드) 재등록(point_in_time_approx): avg6=+7.60%, 3/6기간 양수 [상승+71.47/하락-19.65/회복+4.56/AI-9.79/최근-17.15/최신+16.16] — 4/6→3/6로 하락, 소형주 비중이 큰 모집단 특성상 as-of 전환의 영향을 크게 받음(정직화).",
     "minervini": "V-MINERVINI 추세템플릿 (2026-09-19 신규, 소유자가 GitHub에서 찾은 xang1234/stock-screener[MIT]의 MinerviniScanner 포팅 — 아직 6기간 walk-forward 검증 전, 최초 성공 실행만 확인된 신규 전략): RS강도(종목 6개월수익률이 KOSPI 6개월수익률보다 +15%p↑, 원본은 전체시장 percentile rank인데 이 코드베이스 구조상 KOSPI대비 근사로 대체) + 현재가>50일선>150일선>200일선 + 200일선 20거래일간 1%↑상승 + 52주최저가+30%↑·최고가-25%이내 + Stage2(60거래일 선형회귀 우상향). VCP 패턴(원본 8번째 기준)은 이 저장소에 pandas 기반 패턴인식기가 없어 제외. mktcap_min=500억. 시총 넓은 유니버스 전략이라 price_integrity 정책변경(exclude=True) 이후에야 실행 가능해짐(v4류와 같은 문제였음).",
-    "contract_momentum": "★V-CONTRACT 해외수주 모멘텀 (2026-08-09 신규): 2026-08-09 사용자 지시로 3년내 10배 종목 251개를 상승계기별 카테고리화한 결과 \"대형수주\"(36개, 14.3%) 공시일의 42%(15/36)가 저점 이전 발생 — 선행지표로 활용 가능함을 확인. 원신호는 2026-07-23~24 Codex가 독립 스크립트로 발굴·홀드아웃 검증(학습기<2024-01-01 그리드서치 최적파라미터를 얼려서 검증기 2024-01-01+에 적용 → +154.3%/145건/승률24.8%/PF2.51/MDD-27.9%, 붕괴 없음 확인)했으나 정식 backtest.py 함수로 이식되지 않아 실전(가상매매/콤보)에 연결된 적이 없었음. 매수: dart_contracts 중 \"단일판매/공급계약\"류 공시(해지·거래정지·유동성공급·[첨부추가] 제외) + 계약금액/매출비율≥10% + 해외수주 한정 + 52주 내 상대위치≤1.0 + 종가≥MA20 + 20일평균거래대금≥20억. 공시 다음거래일 시가매수, 동일일 복수신호는 비율·AI점수 내림차순 우선(최대 10포지션, 종목당 1,000만원). 매도: 손절-8%/추적손절-25%(이익10%+발동)/만기240거래일. 이식버전 자체 재검증(원본과 동일분할 학습<2024-01-01/검증≥2024-01-01): 학습+45.8%(47건,승률36%)/검증+163.5%(99건,승률29%) — 절대치는 원본(고정슬롯 vs 원본 dynamic_tickets 차이 추정)과 다르나 방향·안정성 일치. 6기간 avg6=+25.27%(5/6기간 양수) [상승0.0/하락-6.23/회복+31.73/AI+33.12/최근+69.91/최신+23.11] — 상승장(2020~2021)은 dart_contracts 데이터 자체가 희소해 0건. 시총필터 없음(원본 설계 그대로, market_cap_mode=not_applicable). execution_strict.",
+    "rank_accumulation": "가격·거래대금·상승/하락 압력·외국인/기관 수급을 종목별 과거 252거래일 상대순위로 평가하고, 5개 요소 중 3개 이상 상위권인 추세 종목을 표준 엔진으로 매수한다. 고정 60일 상승률·거래대금 배수는 사용하지 않으며 급락·변동성 게이트와 월 신규진입 5건 제한을 적용한다.",
+    "contract_momentum": "★V-CONTRACT 해외수주 모멘텀 (2026-08-09 신규, 표준 엔진·전략센터 승격): 3년내 10배 종목의 상승계기를 조사해 대형수주 공시가 저점 이전에 선행하는 패턴을 확인한 전략. 매수: dart_contracts 중 \"단일판매/공급계약\"류 공시(해지·거래정지·유동성공급·[첨부추가] 제외) + 계약금액/매출비율≥10% + 해외수주 한정 + 52주 내 상대위치≤1.0 + 종가≥MA20 + 20일평균거래대금≥20억. 공시 다음 거래일 시가매수, 동일일 복수신호는 비율·AI점수 내림차순 우선(최대 10포지션, 종목당 1,000만원). 매도: 손절-8%/추적손절-25%(이익10%+발동)/만기400거래일. 기업행위 왜곡 방지를 위해 조정가격을 기본 사용. 조정가격 표준 재검증 최근 1년 +42.43%·MDD -24.15%, 6구간 재검증 4/6 양수·평균 약 +21.4%로 현재 주력 가상매매 후보. 상승장 계약 데이터 희소 구간은 별도 주의. 시총필터 없음(원본 설계 그대로, market_cap_mode=not_applicable). execution_strict.",
 }
 
 # 2026-09-04 결정성 감사: 이전 실행은 동점 종목의 DB 반환 순서와 가변 데이터 보정이
@@ -1058,6 +1073,22 @@ STRATEGY_CONDITIONS = {
         "적합장세": "미검증 — 2026-09-19 신규 등록, 6기간 walk-forward 이전 상태",
         "주의사항": "⚠️2026-09-20 최초 성공 실행만 확인(run_id 9a963c91, 2026-08-15~09-18 1개월, 14거래·승률14.3%·총수익-90.24% — 짧은 구간이라 성과 참고용, 6기간 표준검증 전). RS가 원본(전체시장 percentile rank)이 아니라 KOSPI대비 근사치라 원본만큼 정밀하지 않음.",
     },
+    "rank_accumulation": {
+        "진입조건": "종가>MA60·MA20>MA60 + 60일수익률·거래대금·상승/하락 거래대금비·가격압력·외국인/기관 수급 중 3개 이상이 과거 252거래일 60백분위 이상",
+        "매도조건": "손절 -20% / 추적손절 -30% / 종가<MA120·MA20<MA60 장기추세 붕괴 / 기간 종료 강제청산",
+        "손절선": "-20%",
+        "추가필터": "절대 상승률·거래대금 배수 고정값 없음. 급락·변동성 게이트, 월 신규진입 5건 제한, 조정가격·PIT 거래가능 유니버스·D+1 시가·현금원장 사용",
+        "적합장세": "분할 매집과 상승 압력이 유지되는 추세장",
+        "주의사항": "최근 1년 표준 엔진은 +61.93%·MDD -38.30%였으나 6기간은 3/6 양수·평균 +6.18%로 변동성이 커 단독 운용 승격 보류. 분산·현금비중·추가 OOS 확인 전 가상매매 전용",
+    },
+    "contract_momentum": {
+        "진입조건": "해외 단일판매·공급계약 공시 + 계약금액/매출액 10% 이상 + 52주 상대위치·MA20·20일 평균거래대금 확인",
+        "매도조건": "손절 -8% / 수익권 진입 후 고점대비 -25% 추적손절 / 최대 400거래일",
+        "손절선": "-8%",
+        "추가필터": "공시일 이후 다음 거래일 시가 체결, 해지·거래정지·첨부추가 공시 제외, 실제 현금원장·거래비용·조정가격·as-of 기준 사용",
+        "적합장세": "수주 모멘텀과 실적 기대가 가격에 반영되는 상승·회복장",
+        "주의사항": "조정가격 표준 엔진 재검증 최근 1년 +42.43%·MDD -24.15%, 6구간 4/6 양수·평균 약 +21.4%로 현재 주력 가상매매 후보. 원주가 결과는 기업행위 왜곡 가능성 때문에 승격 근거에서 제외하며, 상승장 계약 데이터 희소 구간은 별도 주의",
+    },
 }
 
 # 표준 기간 레이블 (start_date, end_date) → 표시명
@@ -1077,7 +1108,7 @@ PERIOD_LABELS = {
 }
 
 # 핵심 전략 — V1~V9 + V10복합스코어 + VBR(52W돌파) (레짐적응형은 EX에만)
-ALL_STRATEGIES = ["v_trend", "v1_value", "v2", "v5", "v4", "v10", "v11", "vbr", "v8", "v12", "composite", "golden_cross", "high_profit_compound", "sector_focus", "recovery", "deep_recovery", "low_base_breakout", "turnaround", "extreme_dd_volume", "se_momentum", "megatrend", "earnings_conviction", "moonshot_turnaround", "contract_momentum", "earnings_supply_discovery", "minervini"]
+ALL_STRATEGIES = ["v_trend", "v1_value", "v2", "v5", "v4", "v10", "v11", "vbr", "v8", "v12", "composite", "golden_cross", "high_profit_compound", "contract_momentum", "sector_focus", "recovery", "deep_recovery", "low_base_breakout", "turnaround", "extreme_dd_volume", "se_momentum", "megatrend", "earnings_conviction", "moonshot_turnaround", "earnings_supply_discovery", "minervini", "rank_accumulation"]
 ALL_STRATEGIES_EX = ALL_STRATEGIES + ["regime_adaptive"]
 
 # 핵심 6개 기간 (사용자 지정 — 한국 시장 사이클)
@@ -1112,6 +1143,7 @@ STRATEGY_RUN_FUNCS = {
     "contract_momentum":   "run_backtest_contract_momentum",
     "earnings_supply_discovery": "run_backtest_earnings_supply_discovery",
     "minervini": "run_backtest_minervini_trend_template",
+    "rank_accumulation": "run_backtest_rank_accumulation",
 }
 
 # 표준 6기간 정의 (run-all-matrix용)
@@ -1128,6 +1160,11 @@ STANDARD_PERIODS = [
 @router.get("/strategies")
 def get_strategy_catalog():
     """전략 카탈로그 — V1~V9 상세 설명 테이블용"""
+    validation_summary = {
+        # 조정가격 기준의 최신 재검증 결과. 원주가 결과는 기업행위 왜곡 가능성으로 제외한다.
+        "contract_momentum": "최근 1년 +42.43% · MDD -24.15% · 6구간 4/6 양수 · 평균 약 +21.4%",
+        "rank_accumulation": "최근 1년 +61.93% · MDD -38.30% · 6구간 3/6 양수 · 평균 +6.18% · 가상매매 전용",
+    }
     result = []
     for key in ALL_STRATEGIES:
         cond = STRATEGY_CONDITIONS.get(key, {})
@@ -1141,6 +1178,7 @@ def get_strategy_catalog():
             "filter":    cond.get("추가필터", ""),
             "market_fit":cond.get("적합장세", ""),
             "warning":   cond.get("주의사항", ""),
+            "recent_validation": validation_summary.get(key, ""),
         })
     return {"strategies": result}
 
@@ -1338,6 +1376,7 @@ def _assemble_strategy_research_summary_payload(
 
 
 @router.get("/strategy-research/summary")
+@swr_endpoint(("backtest", "strategy-research", "summary"), 300)
 def get_strategy_research_summary():
     raw_text = None
     parse_error = None
@@ -1451,8 +1490,20 @@ async def rebuild_strategy_research():
 
 @router.get("/matrix")
 def get_backtest_matrix(include_legacy: bool = Query(False)):
+    return endpoint_swr_cache.get(
+        ("backtest-matrix", bool(include_legacy)),
+        lambda: _compute_backtest_matrix(bool(include_legacy)),
+        ttl=900,
+    )
+
+
+def _compute_backtest_matrix(include_legacy: bool):
     """선택 registry의 run_hash만 반환한다. 레거시는 감사 요청에서만 포함한다."""
-    conn = _db()
+    # Matrix is a read-only report endpoint.  Using the normal connection here
+    # unnecessarily participates in the write pool and can surface transient
+    # gateway 502s while a backtest writer holds a lock; keep this path on the
+    # PostgreSQL read-only connection used by the rest of the report reads.
+    conn = connect_primary_db(timeout=30, readonly=True)
     conn.row_factory = _sl.Row
     # 선택 suite의 검증 상태는 manifest 생성 당시의 스냅샷이 아니라 현재
     # component artifact로 계산해야 한다. 감사 후 artifact가 추가/수정되어도
@@ -1461,6 +1512,8 @@ def get_backtest_matrix(include_legacy: bool = Query(False)):
     registry_rows = selected_registry(
         DB_PATH, report_type="strategy_center", include_verification=True
     )
+    official_linkage = audit_official_suite_linkage(conn, registry_rows)
+    linkage_by_run = {item["run_hash"]: item for item in official_linkage["items"]}
     selected_hashes = {row["run_hash"] for row in registry_rows}
     component_to_suite = {
         row["run_hash"]: row["suite_hash"] for row in conn.execute(
@@ -1617,6 +1670,9 @@ def get_backtest_matrix(include_legacy: bool = Query(False)):
                 "run_hash": display_hash,
                 "component_run_hash": run_hash if suite_hash else None,
             },
+            "official_linkage": linkage_by_run.get(run_hash, {
+                "status": "unlinked", "reason": "missing_artifact",
+            }),
         }
 
     ordered = [matrix[s] for s in ALL_STRATEGIES if s in matrix]
@@ -1642,6 +1698,22 @@ def get_backtest_matrix(include_legacy: bool = Query(False)):
     for strategy in ordered:
         strategy["governance"] = apply_governance_decision(
             strategy["strategy"], classify_strategy(strategy.get("periods") or {}))
+        # Phase 2 is fail-closed until each selected strategy has a recorded
+        # same-fingerprint replay comparison. This does not fabricate a pass.
+        suite_hash = next(
+            (row.get("methodology", {}).get("run_hash")
+             for row in (strategy.get("periods") or {}).values()
+             if row.get("methodology", {}).get("run_hash")),
+            None,
+        )
+        strategy["governance"]["reproducibility_status"] = (
+            "passed" if official_linkage["linked"] else "unverified"
+        )
+        blockers = strategy["governance"].setdefault("promotion_blockers", [])
+        if not official_linkage["linked"] and "official_suite_artifact_unlinked" not in blockers:
+            blockers.append("official_suite_artifact_unlinked")
+        strategy["governance"] = attach_readiness(
+            strategy["strategy"], strategy["governance"], strategy.get("periods") or {})
     tier_order = {
         "live_eligible": 0, "paper_core": 1, "offensive_satellite": 2,
         "validation_queue": 3, "retired": 4,
@@ -1665,7 +1737,186 @@ def get_backtest_matrix(include_legacy: bool = Query(False)):
         "governance": governance,
         "w5_distribution_label": w5_label,
         "auto_trading_allowed": False,
+        "official_linkage": official_linkage,
     }
+
+
+@router.get("/strategy-center-audit")
+@swr_endpoint(("backtest", "strategy-center-audit"), 300)
+def get_strategy_center_audit():
+    """Audit selected Strategy Center suites without changing their selection.
+
+    Historical returns remain visible in the matrix, but this endpoint marks
+    suites that need a repaired-data/methodology rerun before they can be used
+    as evidence.  It intentionally reads PostgreSQL only and never promotes a
+    run or writes an artifact.
+    """
+    conn = _db()
+    try:
+        conn.row_factory = _sl.Row
+        registry_rows = selected_registry(
+            DB_PATH, report_type="strategy_center", include_verification=True
+        )
+        registry = {row["strategy"]: row for row in registry_rows}
+        members = conn.execute(
+            """SELECT sr.strategy, sr.run_hash AS suite_hash, sr.selected_by, sr.note,
+                      m.run_hash, s.market_cap_mode, s.universe_version,
+                      r.end_date, r.total_return_pct
+                 FROM selected_run_registry sr
+                 JOIN backtest_run_set_members m ON m.suite_hash=sr.run_hash
+                 JOIN backtest_run_specs s ON s.run_hash=m.run_hash
+                 JOIN backtest_runs r ON r.run_id=s.run_id
+                WHERE sr.report_type='strategy_center'
+                ORDER BY sr.strategy, r.end_date"""
+        ).fetchall()
+        artifact_rows = conn.execute(
+            """SELECT m.suite_hash, a.artifact_type, a.passed
+                 FROM backtest_run_set_members m
+                 JOIN selected_run_registry sr ON sr.run_hash=m.suite_hash
+                 LEFT JOIN run_verification_artifacts a ON a.run_hash=m.run_hash
+                WHERE sr.report_type='strategy_center'"""
+        ).fetchall()
+        artifacts = {}
+        for suite_hash, artifact_type, passed in artifact_rows:
+            if artifact_type is not None and not bool(passed):
+                artifacts.setdefault(suite_hash, set()).add(artifact_type)
+
+        grouped = {}
+        for strategy, suite_hash, selected_by, note, run_hash, cap, universe, end_date, ret in members:
+            item = grouped.setdefault(strategy, {
+                "strategy": strategy,
+                "suite_hash": suite_hash,
+                "selected_by": selected_by,
+                "note": note,
+                "period_count": 0,
+                "positive_periods": 0,
+                "returns": [],
+                "latest_end_date": None,
+                "market_cap_modes": set(),
+                "universe_versions": set(),
+                "failed_artifacts": sorted(artifacts.get(suite_hash, set())),
+            })
+            item["period_count"] += 1
+            if ret is not None:
+                item["returns"].append(float(ret))
+                if float(ret) > 0:
+                    item["positive_periods"] += 1
+            if end_date and (item["latest_end_date"] is None or str(end_date) > str(item["latest_end_date"])):
+                item["latest_end_date"] = end_date
+            item["market_cap_modes"].add(cap)
+            item["universe_versions"].add(universe)
+
+        audit_rows = []
+        for strategy, item in grouped.items():
+            returns = item.pop("returns")
+            item["average_return_pct"] = round(sum(returns) / len(returns), 2) if returns else None
+            item["market_cap_mode"] = ", ".join(sorted(str(v) for v in item.pop("market_cap_modes") if v))
+            item["universe_version"] = ", ".join(sorted(str(v) for v in item.pop("universe_versions") if v))
+            item["reproducibility_status"] = _reproducibility_status(conn, item["suite_hash"])
+            item["verification_status"] = (registry.get(strategy, {}).get("verification") or {}).get("status", "legacy")
+            audit_rows.append(item)
+
+        result = summarize_audit(audit_rows)
+        result["selected_suite_count"] = len(registry_rows)
+        result["period_cell_count"] = sum(item["period_count"] for item in audit_rows)
+        result["latest_selected_end_date"] = max(
+            (item["latest_end_date"] for item in audit_rows if item["latest_end_date"]),
+            default=None,
+        )
+        result["repair_candidates"] = [
+            item["strategy"] for item in result["items"]
+            if item["audit"]["status"] == "revalidate_after_repair"
+        ]
+        result["methodology_queue"] = [
+            item["strategy"] for item in result["items"]
+            if item["audit"]["status"] == "blocked_by_methodology"
+        ]
+        result["promising_but_blocked_count"] = len(result["promising_but_blocked"])
+        result["latest_revalidation"] = None
+        if REVALIDATION_PATH.exists():
+            try:
+                result["latest_revalidation"] = json.loads(REVALIDATION_PATH.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                logger.warning("[strategy-center-audit] latest revalidation artifact unreadable")
+        result["latest_integrity_audit"] = None
+        if INTEGRITY_AUDIT_PATH.exists():
+            try:
+                result["latest_integrity_audit"] = json.loads(INTEGRITY_AUDIT_PATH.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                logger.warning("[strategy-center-audit] latest integrity artifact unreadable")
+        return result
+    finally:
+        conn.close()
+
+
+@router.get("/forward-validation")
+def get_forward_validation():
+    """Expose the latest prospective validation artifact without promoting it.
+
+    The scheduler owns signal capture and outcome calculation.  This endpoint is
+    intentionally read-only and serves the exact artifact used by the audit so
+    the frontend cannot drift from the gate's source of truth.
+    """
+    base = {
+        "ok": False,
+        "status": "not_started",
+        "checked_at": None,
+        "policy": {
+            "horizon_days": 20,
+            "min_signals": 30,
+            "min_calendar_days": 90,
+            "no_automatic_live_approval": True,
+        },
+        "strategies": [],
+    }
+    if not FORWARD_VALIDATION_PATH.exists():
+        return base
+    try:
+        payload = json.loads(FORWARD_VALIDATION_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError) as exc:
+        logger.warning("[forward-validation] artifact unreadable: %s", exc)
+        return {**base, "status": "unreadable"}
+
+    strategies = payload.get("strategies") if isinstance(payload, dict) else None
+    strategies = strategies if isinstance(strategies, list) else []
+    statuses = {str(item.get("status")) for item in strategies if isinstance(item, dict)}
+    if "early_fail" in statuses:
+        status = "early_fail"
+    elif strategies and all(str(item.get("status")) == "passed" for item in strategies if isinstance(item, dict)):
+        status = "passed"
+    else:
+        status = "collecting"
+    return {
+        "ok": True,
+        "status": status,
+        "checked_at": payload.get("checked_at"),
+        "policy": payload.get("policy") or base["policy"],
+        "strategies": _json_safe(strategies),
+    }
+
+
+def _reproducibility_status(conn, run_hash: str | None) -> str:
+    """Return suite-level replay evidence without treating partial evidence as a pass."""
+    if not run_hash:
+        return "not_checked"
+    rows = conn.execute(
+        """SELECT m.run_hash, a.passed
+             FROM backtest_run_set_members m
+             LEFT JOIN run_verification_artifacts a
+               ON a.run_hash=m.run_hash AND a.artifact_type='reproducibility'
+            WHERE m.suite_hash=?""", (run_hash,)
+    ).fetchall()
+    if not rows:
+        row = conn.execute(
+            """SELECT passed FROM run_verification_artifacts
+                WHERE run_hash=? AND artifact_type='reproducibility'""", (run_hash,)
+        ).fetchone()
+        return "passed" if row and bool(row[0]) else "not_checked"
+    if len(rows) == 6 and all(row[1] is not None and bool(row[1]) for row in rows):
+        return "passed"
+    if any(row[1] is not None and not bool(row[1]) for row in rows):
+        return "failed"
+    return "partial"
 
 
 @router.get("/registry")
@@ -1751,6 +2002,14 @@ def simulate_strategy_combination(payload: dict):
 
 @router.get("/combinations/list")
 def list_strategy_combinations():
+    return endpoint_swr_cache.get(
+        ("backtest-combinations-list",),
+        _compute_strategy_combinations,
+        ttl=900,
+    )
+
+
+def _compute_strategy_combinations():
     """등록된 병합계좌(combined) run 목록 — 전략센터 조합 탭 소스 (2026-07-18).
 
     2026-07-28 정리: 과거엔 최근 20개 run을 전부 반환해 프론트가 "이전 실험(참고용)" 회색
@@ -2015,6 +2274,7 @@ def _verdict_label(verdict: str) -> dict:
 
 
 @router.get("/experiment-ledger")
+@swr_endpoint(("backtest", "experiment-ledger"), 300)
 def get_experiment_ledger(strategy_key: str | None = Query(None), limit: int = Query(300)):
     """전략센터 수익률 개선 실험/검증 이력 (signal_experiment_ledger).
     2026-07-28 신설 — 사용자 지시: '수익률 개선을 위해 검증했던 내용을 기록해달라'.
@@ -2108,6 +2368,14 @@ def get_monthly_picks(
     top_n: int = Query(5, ge=1, le=20),
     sizing: str = Query("vol_inv", description="equal|score|vol_inv"),
 ):
+    return endpoint_swr_cache.get(
+        ("backtest-monthly-picks", signal_date, int(top_n), sizing),
+        lambda: _compute_monthly_picks(signal_date, int(top_n), sizing),
+        ttl=300,
+    )
+
+
+def _compute_monthly_picks(signal_date, top_n, sizing):
     """
     Codex 후보 전략 (strong_trend_material_stop20) 기준 월별 종목 후보.
     2026-06-22 재검토 결과: 5년 OOS -10.6%, MDD -51.2%로 실매매 보류.

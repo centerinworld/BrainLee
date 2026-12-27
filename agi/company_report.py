@@ -68,24 +68,48 @@ def classify_template(conn, stock_code: str) -> str:
     if row is not None:
         return TEMPLATE_SEMICONDUCTOR
 
+    # stock_universe.sector_large에는 산업분류와 거래소 소속부가 섞인
+    # 레거시 값이 있다(예: 중견기업부/벤처기업부). 산업 템플릿 판정은
+    # 최신 taxonomy snapshot의 industry 노드를 우선하고, 해당 근거가
+    # 없을 때만 레거시 컬럼으로 보완한다.
+    try:
+        from sector_taxonomy import LATEST_MEMBERSHIPS_SQL
+
+        industry_rows = _rows(
+            conn,
+            f"SELECT n.name FROM ({LATEST_MEMBERSHIPS_SQL}) m "
+            "JOIN sector_taxonomy_nodes n ON n.node_key=m.node_key "
+            "WHERE m.stock_code=? AND n.dimension='industry' "
+            "ORDER BY m.is_primary DESC, m.confidence DESC, n.name",
+            (stock_code,),
+        )
+        canonical_industries = " ".join(
+            str(row.get("name") or "") for row in industry_rows
+        )
+    except Exception:
+        # AGI 보고서 생성은 taxonomy 마이그레이션 전에도 공통 섹션을
+        # 제공해야 하므로, 정본 조회 실패 시 기존 fail-soft 경로를 유지한다.
+        canonical_industries = ""
+
     universe = _row(
         conn, "SELECT stock_name, sector_large, sector_mid FROM stock_universe WHERE stock_code = ?", (stock_code,)
     )
     stock_name = str((universe or {}).get("stock_name") or "")
     sector_large = str((universe or {}).get("sector_large") or "")
     sector_mid = str((universe or {}).get("sector_mid") or "")
-    if "금융" in sector_large:
+    industry_text = canonical_industries or f"{sector_mid} {sector_large}"
+    if "금융" in industry_text:
         return TEMPLATE_FINANCIAL_HOLDING
-    if "의료" in sector_large:
+    if any(key in industry_text for key in ("의료", "정밀기기", "제약")):
         return TEMPLATE_MEDTECH
-    if "반도체" in sector_mid:
+    if "반도체" in industry_text:
         return TEMPLATE_SEMICONDUCTOR
 
     # (2026-10-13 2차) 통신/유틸리티 — SK텔레콤 리포트: 투자논리의 중심이 배당(DPS 발표
     # 시점·배당수익률)이다. 업종명 매칭을 order_backlog 존재 여부보다 먼저 본다 —
     # order_backlog 는 조선·건설뿐 아니라 통신 장비·인프라 계약도 섞여 있다(실측: SK텔레콤도
     # 행이 있다). 업종이 분명하면 그 업종 템플릿이 우선한다.
-    if any(key in sector_mid or key in sector_large for key in ("통신", "유틸리티", "전력", "가스")):
+    if any(key in industry_text for key in ("통신", "유틸리티", "전력", "가스", "전기/가스")):
         return TEMPLATE_DIVIDEND_UTILITY
     # 지주회사·복합기업 SOTP — LG화학 리포트: 사업부+자회사 지분가치를 따로 더해 밸류에이션.
     if stock_name.endswith(("홀딩스", "지주")) or "지주" in sector_mid:
@@ -149,13 +173,29 @@ def section_header(conn, stock_code: str) -> dict[str, Any]:
 
 def section_financials(conn, stock_code: str, *, quarters: int = 4) -> dict[str, Any]:
     """최근 N개 분기(연결 CFS 우선, 없으면 별도 OFS)를 오래된→최신 순으로 돌려준다."""
+    try:
+        preferred = _row(
+            conn,
+            "SELECT config_value FROM stock_collection_config "
+            "WHERE stock_code = ? AND config_key = 'preferred_report_type' LIMIT 1",
+            (stock_code,),
+        )
+        preferred_basis = (preferred or {}).get("config_value")
+    except Exception:
+        # 구형/격리 스키마에는 설정 테이블이 없을 수 있다. 이 경우
+        # 기존의 CFS 우선 정책으로 fail-soft 한다.
+        preferred_basis = None
+
+    _cfs_clause = "report_type = 'CFS' OR report_type IS NULL"
+    _first_clause = "report_type = 'OFS'" if preferred_basis == "OFS" else f"({_cfs_clause})"
     rows = _rows(
         conn,
         "SELECT year, quarter, report_type, revenue, operating_profit, net_income FROM financial_data "
-        "WHERE stock_code = ? AND NOT is_annual AND report_type = 'CFS' ORDER BY year DESC, quarter DESC LIMIT ?",
+        f"WHERE stock_code = ? AND NOT is_annual AND {_first_clause} "
+        "ORDER BY year DESC, quarter DESC LIMIT ?",
         (stock_code, quarters),
     )
-    basis = "CFS"
+    basis = "OFS" if preferred_basis == "OFS" else "CFS"
     if not rows:
         rows = _rows(
             conn,
@@ -264,14 +304,33 @@ def section_sector_specific(conn, stock_code: str, template_kind: str) -> dict[s
 
 
 def _sector_semiconductor(conn, stock_code: str) -> dict[str, Any]:
+    # `stock_sector_membership_v2`는 재실행마다 그날 snapshot_date로 새 행을 쌓는다(과거
+    # 행을 지우지 않음) — 날짜 필터 없이 그냥 읽으면 같은 종목이 여러 날짜·상태로 중복
+    # 노출된다. `routes/sector_taxonomy.py`가 쓰는 것과 같은 "소스별 최신 snapshot만"
+    # 패턴(`sector_taxonomy.LATEST_MEMBERSHIPS_SQL`)으로 중복을 없앤다(2026-10-21 발견).
+    from sector_taxonomy import LATEST_MEMBERSHIPS_SQL
+
     peers = _rows(
         conn,
-        "SELECT m.stock_code, u.stock_name, m.status, m.confidence FROM stock_sector_membership_v2 m "
+        f"SELECT m.stock_code, u.stock_name, m.status, m.confidence, m.evidence_json FROM ({LATEST_MEMBERSHIPS_SQL}) m "
         "JOIN sector_taxonomy_nodes n ON n.node_key = m.node_key JOIN stock_universe u ON u.stock_code = m.stock_code "
         "WHERE n.dimension = 'peer_group' AND n.name LIKE ? AND m.is_primary = 1 "
         "ORDER BY m.status, u.stock_name",
         ("%OSAT%",),
     )
+    # 2026-10-21 외부 검토(P2): 'verified' 라도 근거 등급이 다를 수 있다(DART 제품명
+    # 직접근거 vs 애널리스트 리포트 서술 근거) — evidence_json의 provisional 플래그를
+    # 그대로 숨기지 말고 peer_members 각 항목에 노출해서, 화면이 "확정 검증"과 "리포트
+    # 근거·재확인 전 잠정"을 구분해 보여줄 수 있게 한다(status 값 자체는 바꾸지 않음 —
+    # taxonomy 전체에 새 enum을 추가하는 건 이 보고서 모듈 범위를 넘는 더 큰 변경이다).
+    for peer in peers:
+        evidence = peer.pop("evidence_json", None)
+        try:
+            evidence = json.loads(evidence) if isinstance(evidence, str) else (evidence or {})
+        except (TypeError, ValueError):
+            evidence = {}
+        peer["provisional"] = bool(evidence.get("provisional", False))
+        peer["evidence_source"] = evidence.get("source")
     is_member = any(p["stock_code"] == stock_code for p in peers)
     return {
         "peer_group": "OSAT(반도체 후공정 패키징·테스트) 비교군",
@@ -417,29 +476,69 @@ def generate_and_store_report(
     result: dict[str, dict] = {}
     for section_key, content in sections.items():
         content_hash = _canonical_hash(content)
-        latest = conn.execute(
+        # "현재" 는 revision_no 최댓값이 아니라 `is_current` 포인터다(migration 0005) —
+        # A→B→A(콘텐츠가 과거 revision과 같은 값으로 복귀, 예: header의 PER/PBR이 매일
+        # 바뀌다 며칠 전 값과 우연히 같아짐, 실측: 298380 에이비엘바이오)에서도 "현재"가
+        # 실제 관측값을 가리키게 하려면 포인터를 필요시 과거 revision으로 되돌려야 한다
+        # — MAX(revision_no)만 보면 그 자리에 남은 더 과거 상태(B)가 계속 "현재"로 보인다
+        # (2026-10-21 외부 검토로 발견).
+        current = conn.execute(
             f"SELECT revision_no, content_hash FROM {sections_t} "
+            f"WHERE stock_code = ? AND section_key = ? AND is_current = ?",
+            (stock_code, section_key, True),
+        ).fetchone()
+        if current is not None and current["content_hash"] == content_hash:
+            result[section_key] = {"revision_no": current["revision_no"], "change_kind": "unchanged"}
+            continue
+        latest = conn.execute(
+            f"SELECT revision_no FROM {sections_t} "
             f"WHERE stock_code = ? AND section_key = ? ORDER BY revision_no DESC LIMIT 1",
             (stock_code, section_key),
         ).fetchone()
-        if latest is not None and latest["content_hash"] == content_hash:
-            result[section_key] = {"revision_no": latest["revision_no"], "change_kind": "unchanged"}
+        # 콘텐츠가 과거 어느 revision과 해시가 같으면(복귀) 새 행을 만들지 않고(여전히
+        # `UNIQUE(stock_code, section_key, content_hash)`가 막는다) 포인터만 그 행으로
+        # 되돌린다 — 새 revision_no 를 쓰지 않으므로 이력 순서도 그대로 보존된다.
+        reverted_to = conn.execute(
+            f"SELECT revision_no FROM {sections_t} WHERE stock_code = ? AND section_key = ? "
+            f"AND content_hash = ? LIMIT 1",
+            (stock_code, section_key, content_hash),
+        ).fetchone()
+        if reverted_to is not None:
+            conn.execute(
+                f"UPDATE {sections_t} SET is_current = ? "
+                f"WHERE stock_code = ? AND section_key = ? AND is_current = ?",
+                (False, stock_code, section_key, True),
+            )
+            conn.execute(
+                f"UPDATE {sections_t} SET is_current = ? "
+                f"WHERE stock_code = ? AND section_key = ? AND revision_no = ?",
+                (True, stock_code, section_key, reverted_to["revision_no"]),
+            )
+            result[section_key] = {"revision_no": reverted_to["revision_no"], "change_kind": "unchanged"}
             continue
         revision_no = (latest["revision_no"] + 1) if latest is not None else 1
         change_kind = "updated" if latest is not None else "new"
         conn.execute(
+            f"UPDATE {sections_t} SET is_current = ? "
+            f"WHERE stock_code = ? AND section_key = ? AND is_current = ?",
+            (False, stock_code, section_key, True),
+        )
+        conn.execute(
             f"INSERT INTO {sections_t} "
             f"(stock_code, template_kind, section_key, revision_no, content_hash, content_json, "
-            f" change_kind, trigger_reason, generated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            f" change_kind, trigger_reason, generated_at, is_current) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (stock_code, template_kind, section_key, revision_no, content_hash,
-             json.dumps(content, ensure_ascii=False, default=str), change_kind, trigger_reason, now),
+             json.dumps(content, ensure_ascii=False, default=str), change_kind, trigger_reason, now, True),
         )
         result[section_key] = {"revision_no": revision_no, "change_kind": change_kind}
     return {"stock_code": stock_code, "template_kind": template_kind, "sections": result}
 
 
 def get_current_report(conn, stock_code: str, *, schema: str | None = None) -> dict | None:
-    """공개 조회(무부작용) — 각 섹션의 최신 revision 만 모아서 돌려준다."""
+    """공개 조회(무부작용) — 각 섹션의 **현재 포인터**(`is_current`, migration 0005)가 가리키는
+    revision만 모아서 돌려준다. (최댓값 revision_no가 아니다 — A→B→A 복귀 후에는 둘이 다를
+    수 있다. 2026-10-21 외부 검토로 발견.)
+    """
     reports_t = qualify(schema, "company_reports")
     sections_t = qualify(schema, "company_report_sections")
     meta = conn.execute(
@@ -449,13 +548,14 @@ def get_current_report(conn, stock_code: str, *, schema: str | None = None) -> d
         return None
     rows = _rows(
         conn,
-        f"SELECT DISTINCT ON (section_key) section_key, revision_no, content_json, change_kind, generated_at "
-        f"FROM {sections_t} WHERE stock_code = ? ORDER BY section_key, revision_no DESC",
-        (stock_code,),
+        f"SELECT section_key, revision_no, content_hash, content_json, change_kind, generated_at "
+        f"FROM {sections_t} WHERE stock_code = ? AND is_current = ?",
+        (stock_code, True),
     )
     sections = {
         r["section_key"]: {
             "revision_no": r["revision_no"],
+            "content_hash": r["content_hash"],
             "content": json.loads(r["content_json"]),
             "change_kind": r["change_kind"],
             "generated_at": str(r["generated_at"]),

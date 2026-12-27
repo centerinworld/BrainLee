@@ -564,3 +564,12 @@ def test_doc_and_parse_reason_provenance_fail_closed(monkeypatch, tmp_path):
     reasons = {d["note"] for d in res["decisions"]}
     assert any("parse_reason" in r for r in reasons) and "doc_provenance_invalid" in reasons
     assert _open(db).execute("SELECT COUNT(*) FROM financial_data").fetchone()[0] == 0
+
+
+import pytest as _pytest_canon
+
+
+@_pytest_canon.fixture(autouse=True)
+def _canonical_write_on(monkeypatch):
+    """정본 쓰기는 기본 동결(CANONICAL_WRITE=0). 정본 동기화를 검증하는 이 파일은 명시적으로 켠다."""
+    monkeypatch.setenv("CANONICAL_WRITE", "1")

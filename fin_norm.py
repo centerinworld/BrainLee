@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import os
 import sys
 from functools import lru_cache
 from pathlib import Path
@@ -33,9 +34,171 @@ sys.path.insert(0, str(_ROOT / "scripts" / "review"))
 import fiscal_period  # noqa: E402
 
 RAW_DART = Path("/Volumes/Realtek_NVME/stock_dashboard/data_raw/dart_fnltt")
-FLOW_IS = ("revenue", "operating_profit", "net_income")
+RAW_WRITER_ALLOWLIST = frozenset({
+    "scripts/ops/legacy_dart_recollect.py",
+    "data_collector.py",  # 세션A ba3e696: 정식 data_raw/dart_fnltt 수집 경로
+})
+
+def _dart_key_raw_path(code: str, by: int, bq: int, fs: str) -> Path:
+    """Raw filing path for a **DART key** (bsns_year, report position); no fiscal conversion.
+    Accepts legacy annual-q0 naming for q4."""
+    path = RAW_DART / str(code) / f"{int(by)}_{int(bq)}_{fs}.json.gz"
+    if path.exists() or int(bq) != 4:
+        return path
+    return RAW_DART / str(code) / f"{int(by)}_0_{fs}.json.gz"
+
+
+def dart_raw_path(code: str, y: int, q: int, fs: str) -> Path:
+    """Raw filing path for a **fiscal key** (DB convention): converts to the DART key exactly once.
+    Raw files are named by DART bsns_year (docs/FINANCIAL_STATEMENTS.md section 2-7)."""
+    by, bq = dart_key_for_fiscal(str(code), int(y), int(q))
+    return _dart_key_raw_path(code, by, bq, fs)
+
+
+def assert_raw_write_path(path, *, writer: str | None = None) -> Path:
+    """Reject research/test writes into the authoritative DART raw tree."""
+    p = Path(path).resolve()
+    root = RAW_DART.resolve()
+    if root == p or root in p.parents:
+        if writer not in RAW_WRITER_ALLOWLIST:
+            raise PermissionError(f"raw DART write denied: {p}")
+    return p
+FLOW_IS = ("revenue", "operating_profit", "gross_profit", "cost_of_sales",
+           "pretax_income", "tax_expense", "discontinued_ops_income",
+           "interest_expense", "net_income")
+
+def preferred_financial_account_ids(field, fs):
+    """Canonical account-id priority shared by DART financial collectors."""
+    if field == "revenue": return ("ifrs-full_Revenue", "dart_Revenue")
+    if field == "net_income":
+        return (("ifrs-full_ProfitLossAttributableToOwnersOfParent", "ifrs-full_ProfitLoss")
+                if str(fs) == "CFS" else ("ifrs-full_ProfitLoss", "ifrs-full_ProfitLossAttributableToOwnersOfParent"))
+    if field == "operating_profit": return ("dart_OperatingIncomeLoss", "ifrs-full_OperatingIncomeLoss")
+    if field == "gross_profit": return ("ifrs-full_GrossProfit", "ifrs_GrossProfit")
+    if field == "cost_of_sales": return ("ifrs-full_CostOfSales", "ifrs_CostOfSales")
+    if field == "pretax_income": return ("ifrs-full_ProfitLossBeforeTax", "ifrs_ProfitLossBeforeTax", "dart_ProfitLossBeforeTax")
+    if field == "discontinued_ops_income": return ("ifrs-full_ProfitLossFromDiscontinuedOperations", "ifrs_ProfitLossFromDiscontinuedOperations", "dart_ProfitLossFromDiscontinuedOperations")
+    if field == "tax_expense": return ("ifrs-full_IncomeTaxExpenseContinuingOperations", "ifrs-full_IncomeTaxExpenseBenefit",
+                                        "ifrs-full_IncomeTaxExpense", "dart_IncomeTaxExpense")
+    if field == "interest_expense": return ("ifrs-full_InterestExpense", "dart_InterestExpenseFinanceExpense", "dart_InterestExpense")
+    if field == "capex": return ("ifrs-full_PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities",)
+    return ()
+
+
+def raw_account(code, y, q, fs, account_id, col="thstrm_amount"):
+    """Return one explicitly requested DART account value, with shared loss sign."""
+    path = dart_raw_path(code, y, q, fs)
+    if not path.exists(): return None
+    try:
+        payload = gzip.decompress(path.read_bytes())
+    except gzip.BadGzipFile:
+        payload = path.read_bytes()
+    rows = json.loads(payload)
+    for row in rows:
+        if row.get("account_id") != account_id or row.get("sj_div") not in ("IS", "CIS"):
+            continue
+        value = row.get(col)
+        if value in (None, "", "-"): return None
+        try:
+            value = float(str(value).replace(",", ""))
+        except (TypeError, ValueError): return None
+        if value > 0 and account_id in ("dart_OperatingIncomeLoss", "ifrs-full_OperatingIncomeLoss", "ifrs-full_ProfitLoss", "ifrs-full_ProfitLossAttributableToOwnersOfParent") and is_loss_label(row.get("account_nm") or ""):
+            value = -value
+        return value
+    return None
 FLOW_CF = ("operating_cf", "investing_cf", "financing_cf")
 BS = ("total_assets", "total_liabilities", "total_equity")
+
+
+def cfs_balance_identity_gap(assets, liabilities, parent_equity, nci=0):
+    """Return assets - liabilities - parent equity - non-controlling interest."""
+    if any(value is None for value in (assets, liabilities, parent_equity)):
+        return None
+    return float(assets) - float(liabilities) - float(parent_equity) - float(nci or 0)
+
+_RAW_ANOMALY_CACHE = {}
+
+
+def raw_guard_enabled() -> bool:
+    """Return whether anomalous raw values should be fail-closed.
+
+    Production is fail-closed by default; set ``FIN_RAW_GUARD=0`` only for an
+    explicitly requested diagnostic run.
+    """
+    return os.environ.get("FIN_RAW_GUARD", "1") != "0"
+
+
+def raw_anomaly(code: str, y: int, q: int, fs: str, field: str):
+    """Return a structured suspicion for a malformed BS source value, or None.
+
+    This is deliberately conservative: only BS rows with all required values
+    are structurally checked, and scale checks need a nearby non-zero filing.
+    """
+    key = (str(code), int(y), int(q), str(fs), str(field))
+    if key in _RAW_ANOMALY_CACHE:
+        return _RAW_ANOMALY_CACHE[key]
+    if field not in BS:
+        _RAW_ANOMALY_CACHE[key] = None
+        return None
+    by, bq = dart_key_for_fiscal(str(code), int(y), int(q))
+    cur = _extract(str(code), by, bq, fs, "thstrm_amount")
+    raw_path = RAW_DART / str(code) / f"{by}_{bq}_{fs}.json.gz"
+    try:
+        payload = gzip.decompress(raw_path.read_bytes())
+        source_rows = json.loads(payload)
+    except Exception:
+        source_rows = []
+    account_ids = {
+        "total_assets": "ifrs-full_Assets",
+        "total_liabilities": "ifrs-full_Liabilities",
+        # Structural identity uses total equity, not parent-attributable equity.
+        "total_equity": "ifrs-full_Equity",
+    }
+    account_id = account_ids[field]
+    rcept_no = next((r.get("rcept_no") for r in source_rows if r.get("rcept_no")), None)
+    value = cur.get(dart_key(field, fs))
+    if value in (None, ""):
+        _RAW_ANOMALY_CACHE[key] = None
+        return None
+    value = float(value)
+    # Same filing accounting identity.  Extracted balance-sheet values are
+    # already normalized by financial_rereview_20261002.extract().
+    assets = cur.get("total_assets")
+    liabilities = cur.get("total_liabilities")
+    # The accounting identity uses total equity (including NCI), even though
+    # the public CFS ``total_equity`` metric is parent equity.
+    equity = cur.get("equity_total")
+    if assets is not None and liabilities is not None and equity is not None:
+        if abs(float(assets) - float(liabilities) - float(equity)) > 2_000_000:
+            reason = {"code": "RAW_STRUCTURAL_SUSPECT", "field": field,
+                      "account_id": account_id, "unit": "raw",
+                      "rcept_no": rcept_no,
+                      "detail": "assets != liabilities + equity"}
+            _RAW_ANOMALY_CACHE[key] = reason
+            return reason
+    # Compare against adjacent fiscal filings; a single filing that is >=
+    # 1000x a nearby non-zero value is treated as a scale suspect.
+    nearby = []
+    for nq in (max(0, int(q) - 1), int(q) + 1, 0):
+        if nq == int(q):
+            continue
+        nby, nbq = dart_key_for_fiscal(str(code), int(y), nq)
+        npath = RAW_DART / str(code) / f"{nby}_{nbq}_{fs}.json.gz"
+        if not npath.exists():
+            continue
+        nv = _extract(str(code), nby, nbq, fs, "thstrm_amount").get(dart_key(field, fs))
+        if nv not in (None, "") and float(nv) != 0:
+            nearby.append((float(nv), nby, nbq))
+    if nearby and min(abs(value / nv) for nv, _, _ in nearby) >= 1000:
+        nv, nby, nbq = min(nearby, key=lambda x: abs(value / x[0]))
+        reason = {"code": "RAW_SCALE_SUSPECT", "field": field,
+                  "account_id": account_id, "unit": "raw",
+                  "rcept_no": rcept_no,
+                  "detail": f"adjacent {nby}_{nbq} ratio={value / nv:.3g}"}
+        _RAW_ANOMALY_CACHE[key] = reason
+        return reason
+    _RAW_ANOMALY_CACHE[key] = None
+    return None
 
 
 # ── 1) 회계 키 ─────────────────────────────────────────────────────────────
@@ -93,7 +256,11 @@ def cf_three_month(cum_q, cum_prev, quarter: int):
 # ── 3) 연결/별도·계정 키 ────────────────────────────────────────────────────
 def dart_key(field: str, fs: str) -> str:
     """정본 필드 → extract() 키. 순이익·자본: 연결 = 지배, 별도 = 전체."""
-    m = {"revenue": "revenue", "operating_profit": "operating_profit", "total_assets": "total_assets",
+    m = {"revenue": "revenue", "operating_profit": "operating_profit",
+         "gross_profit": "gross_profit", "cost_of_sales": "cost_of_sales",
+         "pretax_income": "pretax_income", "tax_expense": "tax_expense",
+         "discontinued_ops_income": "discontinued_ops_income",
+         "interest_expense": "interest_expense", "total_assets": "total_assets",
          "total_liabilities": "total_liabilities", "operating_cf": "ocf", "investing_cf": "icf", "financing_cf": "fcf",
          "capex": "capex"}
     if field in m:
@@ -113,11 +280,103 @@ def pick_fs(values_by_fs: dict, wanted: str):
 # ── 5) 원문 읽기 ────────────────────────────────────────────────────────────
 @lru_cache(maxsize=200000)
 def _extract(code: str, y: int, q: int, fs: str, col: str) -> dict:
+    """(y, q) is the **DART key** (callers convert with dart_key_for_fiscal). 2026-12-06: fde68ef routed this
+    through dart_raw_path (fiscal key), converting non-December filers a second time (one year early)."""
     from financial_rereview_20261002 import extract
-    p = RAW_DART / code / f"{y}_{q}_{fs}.json.gz"
+    p = _dart_key_raw_path(code, y, q, fs)
     if not p.exists():
         return {}
-    return extract(json.loads(gzip.decompress(p.read_bytes())), col)
+    try:
+        with gzip.open(p, "rt", encoding="utf-8") as fh:
+            return extract(json.load(fh), col)
+    except gzip.BadGzipFile:
+        with p.open("r", encoding="utf-8") as fh:
+            return extract(json.load(fh), col)
+
+
+@lru_cache(maxsize=50000)
+def is_loss_label(label: str) -> bool:
+    """True only for standalone loss labels, excluding 이익/손익 composites."""
+    import re as _re
+    lab = label or ""
+    return bool(_re.search(r"(영업|당기|분기|반기)순?손실$", lab)) and "이익" not in lab and "손익" not in lab
+
+
+CANONICAL_FIN_FIELDS = ("revenue", "operating_profit", "gross_profit", "cost_of_sales",
+                        "pretax_income", "tax_expense", "discontinued_ops_income", "interest_expense", "net_income",
+                        "total_assets", "total_liabilities", "total_equity")
+
+
+def _canonical_cash(rows, col):
+    """Return BS cash, or the explicit CF ending balance as a fallback."""
+    bs_account_priority = (
+        "ifrs-full_CashAndCashEquivalents",
+        "dart_CashAndDuefromBanks",
+        "dart_CashAndCashEquivalents",
+    )
+    for account_id in bs_account_priority:
+        for row in rows:
+            if (str(row.get("sj_div") or "").upper() != "BS"
+                    or row.get("account_id") != account_id):
+                continue
+            value = row.get(col)
+            if value in (None, "", "-"):
+                continue
+            try:
+                return float(str(value).replace(",", ""))
+            except (TypeError, ValueError):
+                continue
+    # Only this explicit ending-balance concept is safe in CF.  The standard
+    # cash concept is also used for net-change/beginning-balance rows there.
+    for row in rows:
+        if (str(row.get("sj_div") or "").upper() != "CF"
+                or row.get("account_id") != "dart_CashAndCashEquivalentsAtEndOfPeriodCf"):
+            continue
+        value = row.get(col)
+        if value in (None, "", "-"):
+            continue
+        try:
+            return float(str(value).replace(",", ""))
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def canonical_values_from_rows(rows, fs: str, col: str = "thstrm_amount") -> dict:
+    """The values raw() would read from a saved DART file, computed from in-memory rows.
+
+    Writers that parse DART responses by account-name keywords (data_collector) let
+    statement-of-changes-in-equity columns and 부채와자본총계 overwrite totals
+    (067630 equity, 054220 NI = NCI column). They must take these fields from here.
+    """
+    import re as _re
+    from financial_rereview_20261002 import extract
+    if isinstance(rows, dict):
+        rows = rows.get("list") or []
+    rows = [r for r in (rows or []) if isinstance(r, dict)]
+    ext = extract(rows, col)
+    loss = set()
+    for r in rows:
+        lab = _re.sub(r"\s", "", r.get("account_nm") or "")
+        if r.get("sj_div") in ("IS", "CIS") and is_loss_label(lab):
+            try:
+                v = float(str(r.get(col) or "").replace(",", ""))
+            except ValueError:
+                continue
+            if v > 0:
+                loss.add(v)
+    out = {}
+    for field in CANONICAL_FIN_FIELDS:
+        v = ext.get(dart_key(field, fs))
+        if v is None:
+            continue
+        if v > 0 and field in ("operating_profit", "net_income") and v in loss:
+            v = -v
+        out[field] = v
+    cash = _canonical_cash(rows, col)
+    if cash is not None:
+        out["cash"] = cash
+    return out
 
 
 @lru_cache(maxsize=50000)
@@ -130,7 +389,7 @@ def _loss_amounts(code: str, y: int, q: int, fs: str, col: str) -> frozenset:
     out = set()
     for r in json.loads(gzip.decompress(p.read_bytes())):
         lab = _re.sub(r"\s", "", r.get("account_nm") or "")
-        if r.get("sj_div") in ("IS", "CIS") and _re.search(r"(영업|당기|분기|반기)순?손실$", lab) and "이익" not in lab and "손익" not in lab:
+        if r.get("sj_div") in ("IS", "CIS") and is_loss_label(lab):
             try:
                 v = float(str(r.get(col) or "").replace(",", ""))
             except ValueError:
@@ -145,6 +404,8 @@ def raw(code: str, y: int, q: int, fs: str, field: str, col: str = "thstrm_amoun
     영업이익·순이익: 원문 라벨이 '…손실'이고 금액이 양수면 손실이므로 음수로(2026-10-11)."""
     by, bq = dart_key_for_fiscal(code, y, q)
     v = _extract(code, by, bq, fs, col).get(dart_key(field, fs))
+    if col == "thstrm_amount" and raw_guard_enabled() and raw_anomaly(code, y, q, fs, field):
+        return None
     if v is not None and v > 0 and field in ("operating_profit", "net_income") and v in _loss_amounts(code, by, bq, fs, col):
         return -v
     return v
@@ -162,7 +423,11 @@ def raw_currency(code: str, y: int, q: int, fs: str):
     p = RAW_DART / code / f"{by}_{bq}_{fs}.json.gz"
     if not p.exists():
         return None
-    rows = json.loads(gzip.decompress(p.read_bytes()))
+    try:
+        payload = gzip.decompress(p.read_bytes())
+    except gzip.BadGzipFile:
+        payload = p.read_bytes()
+    rows = json.loads(payload)
     return (rows[0].get("currency") or None) if rows else None
 
 

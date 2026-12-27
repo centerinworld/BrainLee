@@ -25,16 +25,61 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts" / "review"))
 from compare_db_vs_fnguide_raw_20261003 import RAW, parse_code  # noqa: E402
 from db_compat import connect_primary_db  # noqa: E402
+from write_protection import safe_update  # noqa: E402
 import fin_norm as fn  # noqa: E402
 from financial_rereview_20261002 import extract  # noqa: E402
+from owner_raw_check import line_value  # noqa: E402
 
 RAW_DART = Path("/Volumes/Realtek_NVME/stock_dashboard/data_raw/dart_fnltt")
 _spec = importlib.util.spec_from_file_location("apply_ofs_extra", ROOT / "scripts" / "review" / "apply_ofs_extra_20261009.py")
 _ofs = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_ofs)
 SRC = ROOT / "research_outputs" / "financial_rereview_20261002"
-FD = {"revenue": "revenue", "operating_profit": "operating_profit", "total_assets": "total_assets", "total_liabilities": "total_liabilities"}
+FD = {"revenue": "revenue", "operating_profit": "operating_profit", "total_assets": "total_assets", "total_liabilities": "total_liabilities",
+      "gross_profit": "gross_profit", "cost_of_sales": "cost_of_sales", "pretax_income": "pretax_income", "tax_expense": "tax_expense"}
 CF = {"operating_cf": "ocf", "investing_cf": "icf", "financing_cf": "fcf", "capex": "capex"}
+RESTATED_LINE_FIELDS = ("gross_profit", "cost_of_sales", "pretax_income", "tax_expense")
+
+
+def restated_line_values(payload, fs):
+    """Read only unambiguous IS lines from a next-year comparative column."""
+    rows = payload.get("list") if isinstance(payload, dict) else payload
+    rows = [r for r in (rows or []) if isinstance(r, dict) and r.get("sj_div") in ("IS", "CIS")]
+    values = {}
+    for field in RESTATED_LINE_FIELDS:
+        candidates = []
+        for row in rows:
+            account = str(row.get("account_id") or "")
+            label = "".join(str(row.get("account_nm") or "").split())
+            if (field == "gross_profit" and (account.endswith("_GrossProfit") or label in ("매출총이익", "매출총이익(손실)", "매출총손익"))) or \
+               (field == "cost_of_sales" and (account.endswith("_CostOfSales") or label == "매출원가")) or \
+               (field == "pretax_income" and (account.endswith("_ProfitLossBeforeTax") or "법인세비용차감전" in label)) or \
+               (field == "tax_expense" and (account.endswith(("_IncomeTaxExpense", "_IncomeTaxExpenseBenefit", "_IncomeTaxExpenseContinuingOperations")) or label in ("법인세비용", "법인세비용(수익)", "법인세비용(이익)", "법인세수익", "법인세수익(비용)"))):
+                try:
+                    candidates.append(float(row.get("frmtrm_amount")))
+                except (TypeError, ValueError):
+                    pass
+        if len(set(candidates)) > 1:
+            continue
+        value = line_value(rows, field, fs, "frmtrm_amount")
+        if value is not None:
+            values[field] = value
+    return values
+
+
+def _backup_rows(conn, source, backup, ids, run_id):
+    """Copy rows by the columns shared with an older backup table."""
+    source_cols = [d[0] for d in conn.execute(f"SELECT * FROM {source} WHERE false").description]
+    backup_cols = [d[0] for d in conn.execute(f"SELECT * FROM {backup} WHERE false").description]
+    data_cols = [c for c in source_cols if c in backup_cols and c != "run_id"]
+    if "run_id" not in backup_cols:
+        raise RuntimeError(f"backup table {backup} lacks run_id")
+    placeholders = ",".join("?" * len(ids))
+    conn.execute(
+        f"INSERT INTO {backup} ({','.join(data_cols)},run_id) "
+        f"SELECT {','.join(data_cols)}, ? FROM {source} WHERE id IN ({placeholders})",
+        [run_id] + list(ids),
+    )
 
 
 def close(a, b):
@@ -65,8 +110,13 @@ def main():
     for p in RAW_DART.glob("*/20[1-2][0-9]_0_*.json.gz"):
         y1, _, fs = p.name[:-8].split("_")
         k = (p.parent.name, int(y1) - 1, fs)
-        v = extract(json.loads(gzip.decompress(p.read_bytes())), "frmtrm_amount")
+        payload = json.loads(gzip.decompress(p.read_bytes()))
+        v = extract(payload, "frmtrm_amount")
         d = prev.setdefault(k, {})
+        # If the line is absent/ambiguous, remove any stale extracted value so it cannot write.
+        for field in RESTATED_LINE_FIELDS:
+            d.pop(field, None)
+        v.update(restated_line_values(payload, fs))
         for f, x in v.items():  # 칸 단위 보충: jsonl에 비어 있는 칸(예: 비지배 없는 회사의 ni_parent)만
             if d.get(f) is None:
                 d[f] = x
@@ -157,9 +207,9 @@ def main():
         ids = sorted({p[1] for p in rows})
         for i in range(0, len(ids), 1000):
             ch = ids[i:i + 1000]
-            conn.execute(f"INSERT INTO {tbl}_backup_restated_20261004 SELECT *, ? FROM {tbl} WHERE id IN ({','.join('?' * len(ch))})", [run_id] + ch)
+            _backup_rows(conn, tbl, f"{tbl}_backup_restated_20261004", ch, run_id)
         for _, rid, code, y, fs, f, old, new, by in rows:
-            conn.execute(f"UPDATE {tbl} SET {f}=?, updated_at=? WHERE id=?", (new, now, rid))
+            safe_update(conn, tbl, int(rid), {f: new}, writer=__name__)
         conn.execute(f"SELECT setval('{log}_id_seq', (SELECT COALESCE(MAX(id),1) FROM {log}))")
         conn.executemany(f"""INSERT INTO {log}(fixed_at,row_id,stock_code,year,quarter,is_annual,report_type,field_name,old_value,new_value,fix_rule,source,run_id)
                              VALUES (?,?,?,?,0,1,?,?,?,?,?,?,?)""",
@@ -250,9 +300,9 @@ def rederive_q4(conn, plan, run_id, now, write=True):
         ids = sorted({c[1] for c in ch})
         for i in range(0, len(ids), 1000):
             part = ids[i:i + 1000]
-            conn.execute(f"INSERT INTO {tbl}_backup_restated_20261004 SELECT *, ? FROM {tbl} WHERE id IN ({','.join('?' * len(part))})", [run_id] + part)
+            _backup_rows(conn, tbl, f"{tbl}_backup_restated_20261004", part, run_id)
         for _, rid, c, old, v, *_ in ch:
-            conn.execute(f"UPDATE {tbl} SET {c}=?, updated_at=? WHERE id=?", (v, now, rid))
+            safe_update(conn, tbl, int(rid), {c: v}, writer=__name__)
         conn.execute(f"SELECT setval('{log}_id_seq', (SELECT COALESCE(MAX(id),1) FROM {log}))")
         conn.executemany(f"""INSERT INTO {log}(fixed_at,row_id,stock_code,year,quarter,is_annual,report_type,field_name,old_value,new_value,fix_rule,source,run_id)
                              VALUES (?,?,?,?,4,0,?,?,?,?,?,?,?)""",

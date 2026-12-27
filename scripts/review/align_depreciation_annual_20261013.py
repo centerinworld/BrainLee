@@ -21,6 +21,12 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts" / "review"))
 from db_compat import connect_primary_db  # noqa: E402
 import fin_norm as fn  # noqa: E402
+from depreciation_rules import depreciation_values  # noqa: E402
+from reporting_currency_guard import (  # noqa: E402
+    decisions_from_connection,
+    depreciation_held_codes,
+    summary_line,
+)
 
 OUT = ROOT / "research_outputs" / "financial_rereview_20261002"
 T = 2e6
@@ -34,16 +40,14 @@ def _cf_rows(code, y, fs):
 
 
 def dep_sum(rows, col):
-    """현금흐름표 조정 '감가상각' 행들의 합(무형·대손·상각후원가 제외). 행이 없으면 None."""
-    import re
-    vals = []
-    for r in rows or []:
-        nm = r.get("account_nm") or ""
-        if r.get("sj_div", "CF") == "CF" and "감가상각" in nm and not re.search(r"무형|대손|상각후원가", nm):
-            try:
-                vals.append(abs(float(str(r.get(col) or "").replace(",", ""))))
-            except ValueError:
-                pass
+    """현금흐름표 조정 '감가상각'(유형·사용권·투자부동산·운휴자산) 행들의 합(무형·대손·상각후원가·계약원가·이연·선급 제외). 행이 없으면 None.
+    2026-10-21 구체화: '감가상각' 문자열만 보면 '사용권자산상각비'·'투자부동산상각비'·'유형자산상각비'·'운휴자산상각비'처럼
+    '감가'가 빠진 표기를 놓쳐 과소집계된다(FnGuide 대조 78.2%→90.5%, 002380 등 실측). 포함 자산군 키워드로 넓히고 배제어를 보강했다."""
+    rows = [r for r in rows or [] if r.get("sj_div", "CF") == "CF"]
+    vals = depreciation_values(
+        rows,
+        lambda row: float(str(row.get(col) or "").replace(",", "")),
+    )
     return sum(vals) if vals else None
 
 
@@ -66,10 +70,20 @@ def classify(v, raw, comp):
     return "기타(legacy·FnGuide 수집값 등)"
 
 
+def fx_held(conn):
+    """외화 보고 종목(stock_collection_config fs_quirk:reporting_currency) 전체 — 본문/원문 값이 환산 전 원통화일 위험이 있어 적용 거부.
+    2026-10-21: 하드코딩 6개 목록이 900110·008700을 놓쳐 운영 DB에 191배·569,358배짜리 원통화 오염이 들어간 사고 후 전체 질의로 교체."""
+    return depreciation_held_codes(decisions_from_connection(conn))
+
+
 def main():
     conn = connect_primary_db(timeout=300, readonly=True)
+    decisions = decisions_from_connection(conn)
+    held = depreciation_held_codes(decisions)
+    print(summary_line(decisions))
+    print(f"보고통화 보류 {len(held)}종목 — 감가상각 정렬 대상에서 제외")
     cells = conn.execute("SELECT DISTINCT stock_code, year, report_type FROM cash_flow_data WHERE is_annual AND depreciation IS NOT NULL AND year BETWEEN 2016 AND 2022").fetchall()
-    fails = [{"stock_code": r[0], "year": r[1], "fs": r[2]} for r in cells]
+    fails = [{"stock_code": r[0], "year": r[1], "fs": r[2]} for r in cells if r[0] not in held]
     out, st = [], collections.Counter()
     for r in fails:
         code, y, fs = r["stock_code"], int(r["year"]), r["fs"]
@@ -115,8 +129,18 @@ def sync_components(csv_path=OUT / "reviewed_cells_depreciation_align_20261013.c
     print(f"구성요소 갱신 {n}행 ({run_id})")
 
 
+def guard_only():
+    """Print the live dynamic hold set without reading or writing financial rows."""
+    conn = connect_primary_db(timeout=300, readonly=True)
+    decisions = decisions_from_connection(conn)
+    print(summary_line(decisions))
+    print(f"보고통화 보류 {len(depreciation_held_codes(decisions))}종목 — dry-run only, DB writes 0")
+
+
 if __name__ == "__main__":
-    if "--sync-components" in sys.argv:
+    if "--guard-only" in sys.argv:
+        guard_only()
+    elif "--sync-components" in sys.argv:
         sync_components()
     else:
         main()

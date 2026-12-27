@@ -77,7 +77,7 @@ def repair(day: str, db_path: Path = DB_PATH) -> dict[str, Any]:
                 (etf.ticker, day),
             ).fetchone()
             previous_count = int(previous[0]) if previous else None
-            issue = response_quality_issue(rows, previous_count)
+            issue = response_quality_issue(rows, previous_count, etf.ticker, day)
             if issue:
                 save_failure(conn, day, etf, "error", issue)
                 result["rejected"] += 1

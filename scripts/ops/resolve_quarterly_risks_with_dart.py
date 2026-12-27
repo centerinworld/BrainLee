@@ -2,14 +2,22 @@
 from __future__ import annotations
 
 from db_compat import connect_primary_db
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts" / "review"))
+from depreciation_rules import depreciation_values
 import argparse
 import sqlite3
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
 import OpenDartReader as odr
+from write_protection import safe_collector_update
 
 DB = "/Volumes/Realtek_NVME/stock_dashboard/runtime/stock.db"
 ENV_PATH = "/Volumes/Realtek_NVME/stock_dashboard/runtime/.env"
@@ -47,11 +55,32 @@ def safe_float(v) -> Optional[float]:
         return None
 
 
+def _financial_rows(df) -> list[Mapping]:
+    """Return mapping-shaped financial rows from DART's varied payloads.
+
+    OpenDartReader normally returns a DataFrame, but a malformed/partial
+    response can contain scalar items in a list-like payload.  Those items
+    are not account rows and must not reach the account parsers.
+    """
+    if df is None:
+        return []
+    try:
+        if hasattr(df, "to_dict"):
+            rows = df.to_dict("records")
+        elif isinstance(df, Mapping):
+            rows = [df]
+        elif isinstance(df, (list, tuple)):
+            rows = df
+        else:
+            return []
+    except (AttributeError, TypeError, ValueError):
+        return []
+    return [row for row in rows if isinstance(row, Mapping)]
+
+
 def account_value(df, include: list[str], exclude: list[str] | None = None) -> Optional[float]:
-    if df is None or len(df) == 0:
-        return None
     exclude = exclude or []
-    for _, r in df.iterrows():
+    for r in _financial_rows(df):
         nm = str(r.get("account_nm", "")).replace(" ", "")
         if not nm:
             continue
@@ -66,27 +95,20 @@ def account_value(df, include: list[str], exclude: list[str] | None = None) -> O
 
 
 def depreciation_value(df) -> Optional[float]:
-    if df is None or len(df) == 0:
-        return None
-    vals = []
-    for _, r in df.iterrows():
-        nm = str(r.get("account_nm", "")).replace(" ", "")
-        if "감가상각" in nm:
-            v = safe_float(r.get("thstrm_amount"))
-            if v is not None:
-                vals.append(v)
+    """C14 공통 계정 규칙으로 현금흐름 조정 감가상각을 합산한다."""
+    vals = depreciation_values(
+        _financial_rows(df),
+        lambda row: safe_float(row.get("thstrm_amount")),
+    )
     if not vals:
         return None
-    # 감가상각비 + 무형자산상각비 등이 별도인 경우 합산
     return sum(vals)
 
 
 def capex_value(df) -> Optional[float]:
-    if df is None or len(df) == 0:
-        return None
     keys = ["유형자산의취득", "무형자산의취득", "유무형자산의취득", "취득"]
     vals = []
-    for _, r in df.iterrows():
+    for r in _financial_rows(df):
         nm = str(r.get("account_nm", "")).replace(" ", "")
         if not any(k in nm for k in keys):
             continue
@@ -201,12 +223,12 @@ def collect_targets(conn: sqlite3.Connection, years_from: int, years_to: int, li
 
 
 def upsert_cf_row(conn: sqlite3.Connection, stock_code: str, year: int, quarter: int, is_annual: int, report_type: str,
-                  vals: dict[str, Optional[float]], run_id: str) -> int:
+                  vals: dict[str, Optional[float]], run_id: str) -> dict:
     # 2026-10-04: 비12월 결산은 DART 표기(bsns_year)와 DB 회계 키가 달라 같은 키로 쓰면 다른 기간을 덮는다 → 건너뜀
     try:
         import fiscal_period as _fp
         if _fp.fiscal_month(stock_code) != 12:
-            return 0
+            return {"row_id": 0, "protected_fields": [], "skipped": True}
     except Exception:
         pass
     existing = conn.execute(
@@ -222,7 +244,7 @@ def upsert_cf_row(conn: sqlite3.Connection, stock_code: str, year: int, quarter:
     if existing:
         row_id = int(existing["id"])
         updates = []
-        params = []
+        field_updates = {}
         for f in ("operating_cf", "investing_cf", "financing_cf", "capex", "cash_end", "depreciation"):
             nv = vals.get(f)
             ov = safe_float(existing[f])
@@ -230,25 +252,25 @@ def upsert_cf_row(conn: sqlite3.Connection, stock_code: str, year: int, quarter:
                 continue
             if ov is None or abs(ov - nv) > 1:
                 updates.append(f"{f}=?")
-                params.append(nv)
+                field_updates[f] = nv
                 log_fix(conn, row_id, stock_code, year, quarter, is_annual, report_type, f, ov, nv, run_id)
 
         if existing["value_type"] != "cumulative":
-            updates.append("value_type='cumulative'")
-        updates.append("data_source='dart_api_unified'")
-        updates.append("created_at=CURRENT_TIMESTAMP")
-        if updates:
-            conn.execute(
-                f"UPDATE cash_flow_data SET {', '.join(updates)} WHERE id=?",
-                (*params, row_id),
-            )
-        return row_id
+            field_updates["value_type"] = "cumulative"
+        result = safe_collector_update(conn, "cash_flow_data", row_id, field_updates)
+        if not result.get("protected_fields"):
+            safe_collector_update(conn, "cash_flow_data", row_id, {
+                "data_source": "dart_api_unified",
+                "created_at": datetime.now().isoformat(timespec="seconds"),
+            })
+        return {"row_id": row_id, "protected_fields": result.get("protected_fields", [])}
 
-    conn.execute(
+    inserted = conn.execute(
         """
         INSERT INTO cash_flow_data
         (stock_code,year,quarter,is_annual,report_type,operating_cf,investing_cf,financing_cf,capex,cash_end,depreciation,value_type,data_source)
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+        RETURNING id
         """,
         (
             stock_code, year, quarter, bool(is_annual), report_type,
@@ -257,7 +279,7 @@ def upsert_cf_row(conn: sqlite3.Connection, stock_code: str, year: int, quarter:
             "cumulative", "dart_api_unified",
         ),
     )
-    return int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+    return {"row_id": int(inserted.fetchone()[0]), "protected_fields": []}
 
 
 def fetch_dart_finstate(dart, stock_code: str, year: int, rprt_code: str, report_type: str):
@@ -298,6 +320,7 @@ def run(args) -> int:
     key_idx = 0
     ok, fail = 0, 0
     touched = 0
+    protected_skips = 0
     details = []
 
     for t in targets:
@@ -309,14 +332,16 @@ def run(args) -> int:
                 vals = parse_cashflow(df) if df is not None else {}
                 if not vals:
                     continue
-                upsert_cf_row(conn, t.stock_code, t.year, q, 0, t.report_type, vals, run_id)
-                touched += 1
+                outcome = upsert_cf_row(conn, t.stock_code, t.year, q, 0, t.report_type, vals, run_id)
+                touched += 0 if outcome.get("skipped") else 1
+                protected_skips += len(outcome.get("protected_fields", []))
 
             df_ann = fetch_dart_finstate(dart, t.stock_code, t.year, report_codes[4], t.report_type)
             vals_ann = parse_cashflow(df_ann) if df_ann is not None else {}
             if vals_ann:
-                upsert_cf_row(conn, t.stock_code, t.year, 4, 1, t.report_type, vals_ann, run_id)
-                touched += 1
+                outcome = upsert_cf_row(conn, t.stock_code, t.year, 4, 1, t.report_type, vals_ann, run_id)
+                touched += 0 if outcome.get("skipped") else 1
+                protected_skips += len(outcome.get("protected_fields", []))
 
             ok += 1
             details.append((t.stock_code, t.year, t.report_type, t.cause, "OK"))
@@ -340,9 +365,20 @@ def run(args) -> int:
         "ok": ok,
         "fail": fail,
         "rows_touched": touched,
+        "protected_skipped": protected_skips,
         "report": str(out),
         "run_id": run_id,
     })
+    try:
+        from collection_health import record_collection_outcome
+        record_collection_outcome(
+            "DART_CF위험군재수집", attempted=len(targets), inserted=0,
+            status="success" if fail == 0 else "failed",
+            details={"updated": touched, "protected_skipped": protected_skips},
+            exit_code=0 if fail == 0 else 1,
+        )
+    except Exception as exc:
+        print(f"collection health recording failed: {exc}")
     return 0
 
 

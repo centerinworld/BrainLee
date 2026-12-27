@@ -266,6 +266,7 @@ def simulate_merged_account(
     position_sector: dict[str, str] = {}
     pyramid_add_counts: dict[str, int] = {}
     events: list[dict] = []
+    equity_curve: list[dict] = []
     merged_duplicate_signals = 0
     # 2026-07-29: 병합계좌 안정성(MDD) 지표 신규 — 지금까지 total_return_pct만 보고
     # "안정성"은 개별 컴포넌트 백테스트의 max_drawdown_pct(있는 것만)로 추정할 수밖에 없었음.
@@ -449,6 +450,7 @@ def simulate_merged_account(
                 events.append({"date": day, "stock_code": code, "side": "buy", "status": "rejected", "reason": reason, "contributors": contributors, "priority": chosen.priority})
 
         day_equity = portfolio.equity(marks)
+        equity_curve.append({"date": day, "equity": float(day_equity)})
         if day_equity > equity_peak:
             equity_peak = day_equity
         elif equity_peak > 0:
@@ -491,6 +493,7 @@ def simulate_merged_account(
         "strategy_capital_used": strategy_capital_used,
         "position_sector": position_sector,
         "mark_prices": marks,
+        "equity_curve": equity_curve,
     }
 
 

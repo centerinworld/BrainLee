@@ -10,11 +10,16 @@ Exit code != 0 on any failed check (scheduler `_run_job_safe` records it).
 from __future__ import annotations
 
 import sys
+import argparse
+import json
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
+
+from db_compat import connect_primary_db
+from build_strategy_research_dataset import build_strategy_research_dataset
 
 CANON = "strategy_feature_snapshot"
 STAGE = "strategy_feature_snapshot_stage"
@@ -30,10 +35,38 @@ def _alert(text: str) -> None:
         print("alert failed:", exc, file=sys.stderr)
 
 
-def main() -> int:
-    from db_compat import connect_primary_db
-    from build_strategy_research_dataset import build_strategy_research_dataset
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dry-run", action="store_true", help="build in memory and compare with canonical; no DB writes")
+    parser.add_argument("--plan-output", help="optional JSON path for dry-run comparison details")
+    args = parser.parse_args(argv)
 
+    conn = connect_primary_db(readonly=True)
+    if args.dry_run:
+        result, frame = build_strategy_research_dataset(
+            snapshot_table=STAGE, adjust_jumps=True, legit_only=True, ttm_valuation=True,
+            persist=False, output_json=None, return_frame=True,
+        )
+        old = conn.execute(
+            f"SELECT snapshot_date, stock_code, per FROM {CANON}"
+        ).fetchall()
+        old_by_key = {(str(d), str(c)): (float(p) if p is not None else None) for d, c, p in old}
+        changed = []
+        for row in frame[["snapshot_date", "stock_code", "per"]].itertuples(index=False):
+            key = (str(row.snapshot_date)[:10], str(row.stock_code))
+            new_per = float(row.per) if row.per == row.per else None
+            old_per = old_by_key.get(key)
+            if key not in old_by_key or (old_per is None) != (new_per is None) or (old_per is not None and abs(old_per - new_per) > max(1e-9, abs(old_per) * 1e-9)):
+                changed.append({"snapshot_date": key[0], "stock_code": key[1], "old_per": old_per, "new_per": new_per})
+        out = {"mode": "dry_run", "db_writes": 0, "canonical_rows": len(old), "candidate_rows": len(frame),
+               "changed_rows": len(changed), "candidate_report": result, "changes": changed}
+        if args.plan_output:
+            Path(args.plan_output).write_text(json.dumps(out, ensure_ascii=False, indent=2, allow_nan=False))
+        print(json.dumps({k: v for k, v in out.items() if k != "changes"}, ensure_ascii=False, default=str))
+        conn.close()
+        return 0
+
+    conn.close()
     conn = connect_primary_db()
     conn.execute(f"DROP TABLE IF EXISTS {STAGE}")
     conn.commit()

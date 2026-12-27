@@ -196,7 +196,7 @@ def _attach_dilution(snapshots: pd.DataFrame) -> pd.DataFrame:
         text("""
         SELECT stock_code, disclosed_at, event_type, issue_amount, dilution_pct,
                rcept_no, report_nm
-        FROM dilution_events
+        FROM dilution_events_current
         WHERE event_type IN ('CB','BW','EB','RIGHTS','RIGHTS_BONUS','유상증자')
           AND COALESCE(risk_amount_status, 'amount_confirmed') != 'not_amount_applicable'
           AND COALESCE(report_nm, '') NOT LIKE '%정정%'

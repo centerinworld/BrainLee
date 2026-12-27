@@ -55,6 +55,7 @@
 | `V-RECOVERY` (`_loop_rec_20m`) | 활성 | 장중 20분 V-RECOVERY 낙폭반등 가상매매 |
 | `V-CONTRACT` (`_loop_cm_20m`) | 활성 | 장중 20분 V-CONTRACT-MOMENTUM 해외수주 모멘텀 가상매매(2026-08-09) |
 | `전방검증체크` (`_loop_forward_validation_check`) | 활성 | 매일 06:10 라이브 가상매매 실측으로 forward_validation 아티팩트 재평가(2026-08-13) |
+| `전진검증신호등록` (`_loop_forward_validation_capture`) | 활성 | 평일 16:40 전략센터 전진신호 등록 → 사후성과 계산 → 전진검증 감사 독립 체인(2026-10-18) |
 | `전략센터상위5가상매매` (`_loop_combo_daily`) | 활성 | 매일 18:35 전략센터 현재 상위 5개를 재선정해 가상매매 |
 | `키움연결체크` (`_loop_kiwoom_health`) | 활성 | 키움 REST 연결 상태 점검(장중 10분) |
 | `키움IP감시` (`_loop_kiwoom_ip_watch`) | 활성 | 24시간 10분마다 공인 IP 변경 감시 → 변경 시 키움 인증 재확인+텔레그램 알림 |
@@ -108,7 +109,7 @@
 | `키움대량체결` (`_loop_kiwoom_large_trade_rank`) | 활성 | 장중 10분 키움 ka00190 대량체결 원본 순위 |
 | `카페시그널주간` (`_loop_cafe_signal_weekly`) | 활성 | 매주 월요일 07:10 지표상회 카페 종목/섹터 시그널 구조화 |
 | `카페시그널월간` (`_loop_cafe_signal_monthly`) | 활성 | 매월 1일 07:15 지표상회 카페 월간 시그널 구조화 |
-| `체리형부최신채널` (`_loop_cherry_latest_channel`) | 활성 | 매일 08:45 @Brianlee4 최신 체리형부 문서 증분 수집 |
+| `체리형부최신채널` (`_loop_cherry_latest_channel`) | 활성 | 매일 09:10 @Brianlee4 최신 체리형부 문서 증분 수집 (08:30 수집기 09:05 종료 실측 후) |
 | `체리형부패밀리학습` (`_loop_cherry_family_learning`) | 활성 | 매일 09:05 체리형부 family 등록상태 확인 + 재학습 로그 저장 |
 | `퀀트지표트리거` (`_loop_quant_indicator_signal`) | 활성 | 매일 07:40 지표 이상치 → 관련 종목 매수 후보 텔레그램 |
 | `거시지표백테스트` (`_loop_macro_indicator_backtest`) | 활성 | 매주 월요일 07:50 거시지표×섹터 후보 검증 |

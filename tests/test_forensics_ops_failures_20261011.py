@@ -133,6 +133,7 @@ def test_classify_yoy_spike_verdicts():
 def test_classify_yoy_spike_reports_internal_consistency():
     # annual == sum of its own quarters -> the whole year is shifted, not just the annual row
     r = fx.classify_yoy_spike(13717.0, 34.0, annual_억=13717.0, quarterly_sum_억=13717.0)
+    assert r["verdict"] == "internally_consistent_growth"
     assert r["detail"]["internal_consistency"] == "annual_equals_quarters"
     r2 = fx.classify_yoy_spike(733730501.0, 925.0, annual_억=733730501.0, quarterly_sum_억=452.6)
     assert r2["detail"]["internal_consistency"] == "annual_differs_from_quarters"
@@ -234,13 +235,30 @@ def test_financial_case_evidence_reads_the_live_report_shapes():
     rows = [
         {"year": 2026, "is_annual": True, "report_type": "CFS", "revenue": 2.0e13},
         {"year": 2027, "is_annual": True, "report_type": "CFS", "revenue": 8.0e16},
-        {"year": 2027, "is_annual": False, "report_type": "CFS", "revenue": 1.0e10},
-        {"year": 2027, "is_annual": False, "report_type": "CFS", "revenue": 2.0e10},
+        {"year": 2027, "quarter": 1, "is_annual": False, "report_type": "CFS", "revenue": 1.0e10},
+        {"year": 2027, "quarter": 2, "is_annual": False, "report_type": "CFS", "revenue": 2.0e10},
+        {"year": 2027, "quarter": 3, "is_annual": False, "report_type": "CFS", "revenue": 3.0e10},
+        {"year": 2027, "quarter": 4, "is_annual": False, "report_type": "CFS", "revenue": 4.0e10},
     ]
     ev = fx.financial_case_evidence(rows, 2027)
     assert ev["annual_cfs"] == 8.0e16
-    assert ev["quarterly_sum_cfs"] == 3.0e10
+    assert ev["quarterly_sum_cfs"] == 1.0e11
     assert ev["prev_annual_cfs"] == 2.0e13
+
+
+def test_financial_case_evidence_requires_four_unambiguous_quarters():
+    partial = [
+        {"year": 2027, "quarter": 1, "is_annual": False, "report_type": "CFS", "revenue": 1.0e10},
+        {"year": 2027, "quarter": 2, "is_annual": False, "report_type": "CFS", "revenue": 2.0e10},
+    ]
+    assert fx.financial_case_evidence(partial, 2027)["quarterly_sum_cfs"] is None
+
+    conflicting = partial + [
+        {"year": 2027, "quarter": 1, "is_annual": False, "report_type": "CFS", "revenue": 9.0e10},
+        {"year": 2027, "quarter": 3, "is_annual": False, "report_type": "CFS", "revenue": 3.0e10},
+        {"year": 2027, "quarter": 4, "is_annual": False, "report_type": "CFS", "revenue": 4.0e10},
+    ]
+    assert fx.financial_case_evidence(conflicting, 2027)["quarterly_sum_cfs"] is None
 
 
 # ──────────────────────────────────────────────────────────────────────────────

@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import collections
+import argparse
 import csv
 import json
 import sys
@@ -23,6 +24,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts" / "review"))
 from db_compat import connect_primary_db  # noqa: E402
 import fin_norm as fn  # noqa: E402
+from depreciation_rules import depreciation_values  # noqa: E402
 
 OUT = ROOT / "research_outputs" / "financial_rereview_20261002"
 T = 2e6
@@ -31,25 +33,24 @@ CF = ("operating_cf", "investing_cf", "financing_cf")
 
 
 def _dep_sum(code, y, fs, col):
-    """현금흐름표 조정 중 이름에 '감가상각'이 들어가는 행들의 합(무형·대손·상각후원가 제외) — FnGuide 2023~24 대조 78%(한 행 31%). 행이 없으면 None."""
+    """C14 공통 계정 규칙(`depreciation_rules.is_depreciation_account`)으로 현금흐름표 조정 감가상각 행들의 합을 구한다 — FnGuide 2023~24 대조 93.15%(2026-10-21 라벨 매칭 보강 후). 행이 없으면 None."""
     import gzip
     import json
-    import re
     p = fn.RAW_DART / code / f"{y}_0_{fs}.json.gz"
     if not p.exists():
         return None
-    vals = []
-    for r in json.loads(gzip.decompress(p.read_bytes())):
-        nm = r.get("account_nm") or ""
-        if r.get("sj_div") == "CF" and "감가상각" in nm and not re.search(r"무형|대손|상각후원가", nm):
-            try:
-                vals.append(abs(float(str(r.get(col) or "").replace(",", ""))))
-            except ValueError:
-                pass
+    rows = [r for r in json.loads(gzip.decompress(p.read_bytes())) if r.get("sj_div") == "CF"]
+    vals = depreciation_values(
+        rows,
+        lambda row: float(str(row.get(col) or "").replace(",", "")),
+    )
     return sum(vals) if vals else None
 
 
 def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--dry-run', action='store_true', help='do not create/insert internal_check_daily rows')
+    args = ap.parse_args()
     conn = connect_primary_db(timeout=900)
     excl = {r[0] for r in conn.execute("""SELECT stock_code FROM stock_collection_config WHERE config_key IN ('fs_quirk:reporting_currency')
         OR (config_key='fs_quirk:fiscal_period' AND config_value LIKE 'REIT%%') UNION SELECT stock_code FROM stock_universe WHERE stock_name LIKE '%%리츠%%'""").fetchall()}
@@ -193,7 +194,8 @@ def main():
             res[(y, area, "explained")] += 1; res[(y, area, "explained:" + rc)] += 1
     now = datetime.now().isoformat(timespec="seconds")
     run = f"internal_chk_{datetime.now():%Y%m%d_%H%M%S}"
-    conn.execute("""CREATE TABLE IF NOT EXISTS internal_check_daily (run_id TEXT, measured_at TEXT, year INT, area TEXT, total INT, passed INT, rate DOUBLE PRECISION, breakdown TEXT)""")
+    if not args.dry_run:
+        conn.execute("""CREATE TABLE IF NOT EXISTS internal_check_daily (run_id TEXT, measured_at TEXT, year INT, area TEXT, total INT, passed INT, rate DOUBLE PRECISION, breakdown TEXT)""")
     rows, summary = [], {}
     for (y, area) in sorted({(k[0], k[1]) for k in res}):
         tot, ok = res[(y, area, "total")], res[(y, area, "pass")]
@@ -204,8 +206,9 @@ def main():
                                   "rate_without_explained": round(100 * (ok - ex) / tot, 3) if tot else None,
                                   "raw_backed": res[(y, area, "raw_backed")], "raw_backed_rate": round(100 * res[(y, area, "raw_backed_pass")] / res[(y, area, "raw_backed")], 3) if res[(y, area, "raw_backed")] else None,
                                   "no_raw_candidate": res[(y, area, "no_raw_candidate")], "fail_by_check": br}
-    conn.executemany("INSERT INTO internal_check_daily VALUES (?,?,?,?,?,?,?,?)", rows)
-    conn.commit()
+    if not args.dry_run:
+        conn.executemany("INSERT INTO internal_check_daily VALUES (?,?,?,?,?,?,?,?)", rows)
+        conn.commit()
     (OUT / f"{run}.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1))
     with open(OUT / f"{run}_fails.csv", "w", newline="") as fh:
         w = csv.writer(fh); w.writerow(["stock_code", "year", "quarter", "fs", "field", "checks"]); w.writerows(fails)

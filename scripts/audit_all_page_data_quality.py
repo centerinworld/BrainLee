@@ -40,40 +40,113 @@ class TableCheck:
     notes: str = ""
 
 
+def _null_safe_key(*columns: str) -> str:
+    """Build a PostgreSQL row key; DISTINCT treats NULL fields as equal."""
+    return f"ROW({', '.join(columns)})"
+
+
+def _conditional_null_safe_key(primary: str, *fallback_columns: str) -> str:
+    """Build one PostgreSQL ROW key for a primary-or-natural-key choice.
+
+    Keep every CASE arm inside the same ROW arity/type.  A scalar
+    ``COALESCE(primary::text, ROW(...))`` is invalid PostgreSQL because text
+    and record have no common type; SQLite's string conversion can hide that
+    error.  When the primary exists, NULL out the natural-key components so
+    rows with the same primary remain duplicates regardless of their payload.
+    """
+    natural = ", ".join(
+        f"CASE WHEN {primary} IS NULL THEN {column} ELSE NULL END"
+        for column in fallback_columns
+    )
+    return (
+        "ROW("
+        f"CASE WHEN {primary} IS NULL THEN 'natural' ELSE 'primary' END, "
+        f"CAST({primary} AS TEXT), {natural}"
+        ")"
+    )
+
+
+def _sqlite_null_safe_component(column: str) -> str:
+    """Encode one SQLite key component without sentinel or delimiter collisions."""
+    return (
+        f"CASE WHEN ({column}) IS NULL THEN 'N:' ELSE "
+        f"'V:' || length(CAST(({column}) AS TEXT)) || ':' || CAST(({column}) AS TEXT) END"
+    )
+
+
+def _sqlite_key_expr(expression: str) -> str:
+    """Replace ROW(...) constructors with SQLite length-prefixed encodings."""
+    output: list[str] = []
+    index = 0
+    upper = expression.upper()
+    while index < len(expression):
+        row_start = upper.find("ROW(", index)
+        if row_start < 0:
+            output.append(expression[index:])
+            break
+        output.append(expression[index:row_start])
+        cursor = row_start + 4
+        depth = 1
+        while cursor < len(expression) and depth:
+            if expression[cursor] == "(":
+                depth += 1
+            elif expression[cursor] == ")":
+                depth -= 1
+            cursor += 1
+        if depth:
+            raise ValueError(f"unclosed ROW constructor: {expression}")
+        body = expression[row_start + 4 : cursor - 1]
+        columns: list[str] = []
+        part_start = 0
+        nested = 0
+        for position, char in enumerate(body):
+            if char == "(":
+                nested += 1
+            elif char == ")":
+                nested -= 1
+            elif char == "," and nested == 0:
+                columns.append(body[part_start:position].strip())
+                part_start = position + 1
+        columns.append(body[part_start:].strip())
+        output.append(" || ".join(_sqlite_null_safe_component(column) for column in columns))
+        index = cursor
+    return "".join(output)
+
+
 CHECKS: list[TableCheck] = [
-    TableCheck("메인 대시보드/차트", "국내 OHLCV", "price_history", "stock_code,date", "date", "stock_code || '|' || date", ("close", "volume"), 2_000_000, 10, "KIS collect_kis_ohlcv.py", "P0"),
-    TableCheck("메인 대시보드/종목검색", "상장종목", "stock_universe", "stock_code,base_date", "COALESCE(base_info_updated_at, updated_at, base_date)", "stock_code || '|' || base_date", ("stock_name", "market"), 2_000, 30, "KRX/Kiwoom stock info", "P0"),
-    TableCheck("시장지표", "공공 일별 시세", "stock_price_daily", "bas_dt,stock_code", "bas_dt", "bas_dt || '|' || stock_code", ("close_price", "volume", "market_cap"), 1_000_000, 10, "public_data_collector.py / KIS fallback", "P1", "페이지/전략의 주 시세 소스는 price_history이며 market_cap은 stock_universe fallback 가능"),
-    TableCheck("시장지표", "투자자별 매매", "investor_trading_daily", "bas_dt,stock_code", "bas_dt", "bas_dt || '|' || stock_code", ("inst_net", "frgn_net"), 1_000_000, 10, "public_data_collector.py / KIS", "P0"),
-    TableCheck("시장지표", "Kiwoom 투자자 수급", "kiwoom_investor_daily", "stock_code,dt", "dt", "stock_code || '|' || dt", ("frgnr_invsr", "orgn", "ind_invsr"), 100_000, 10, "Kiwoom ka10059", "P0"),
-    TableCheck("시장지표", "외국인 보유", "foreign_holding_daily", "bas_dt,stock_code", "bas_dt", "bas_dt || '|' || stock_code", ("frgn_hold_pct",), 1_000_000, 10, "public_data_collector.py / Kiwoom", "P0"),
-    TableCheck("시장지표", "Kiwoom 외국인 지분", "kiwoom_foreign_flow", "stock_code,dt", "dt", "stock_code || '|' || dt", ("weight", "limit_exhaust_rate"), 100_000, 10, "Kiwoom ka10008", "P0"),
-    TableCheck("시장지표", "대차잔고 종목", "short_sell_daily", "bas_dt,stock_code", "bas_dt", "bas_dt || '|' || stock_code", ("borrow_bal_qty", "borrow_bal_amt"), 1_000_000, 10, "collect_short_5years.py / public_data_collector.py", "P0"),
-    TableCheck("시장지표", "대차순위", "short_rank_daily", "bas_dt,isin_cd", "bas_dt", "bas_dt || '|' || COALESCE(isin_cd,stock_code)", ("lnb_rman_stck_cnt", "lnb_bal"), 500_000, 10, "collect_short_5years.py", "P1"),
-    TableCheck("시장지표", "외국인 대차잔고", "short_foreign_balance", "bas_dt", "bas_dt", "bas_dt", ("forg_brw_bal",), 100, 45, "collect_short_5years.py", "P1", "월/시장 단위 보조지표라 종목 일별 테이블과 같은 행수 기준을 적용하지 않음"),
-    TableCheck("시장지표", "월별 대차", "short_monthly_stat", "bas_dt", "bas_dt", "bas_dt", ("lnb_bal",), 100, 90, "collect_short_5years.py", "P1"),
-    TableCheck("시장지표/텐버거", "프로그램 시장", "broker_program_market_daily", "source,dt,market", "dt", "source || '|' || dt || '|' || market", ("prog_net_buy_amt",), 500, 10, "KIS/Kiwoom program collector", "P0"),
-    TableCheck("시장지표/텐버거", "프로그램 종목", "broker_program_stock_daily", "source,stock_code,dt,market_channel", "dt", "source || '|' || stock_code || '|' || dt || '|' || market_channel", ("net_buy_amt_krw",), 50_000, 10, "Kiwoom program collector", "P1"),
-    TableCheck("공시/이벤트/텐버거", "희석 이벤트", "dilution_events", "stock_code,rcept_no", "disclosed_at", "stock_code || '|' || rcept_no", ("event_type",), 10_000, None, "DART dilution collector", "P0", "CB/BW/EB/유무상증자 이벤트 건수와 금액 필드 커버리지를 분리해서 해석"),
-    TableCheck("재무/텐버거/DART Excel", "연결 재무", "financial_data", "stock_code,year,quarter,is_annual,report_type", "year", "stock_code || '|' || year || '|' || quarter || '|' || is_annual || '|' || report_type", ("revenue", "operating_profit"), 40_000, None, "DART/FnGuide batch", "P0"),
-    TableCheck("재무/텐버거/DART Excel", "표준 재무", "canonical_financial_data", "stock_code,year,quarter,is_annual,report_type", "year", "stock_code || '|' || year || '|' || quarter || '|' || is_annual || '|' || report_type", ("revenue", "operating_profit"), 20_000, None, "canonical rebuild", "P1"),
-    TableCheck("재무/텐버거/DART Excel", "현금흐름", "cash_flow_data", "stock_code,year,quarter,is_annual,report_type", "year", "stock_code || '|' || year || '|' || quarter || '|' || is_annual || '|' || report_type", ("operating_cf", "capex"), 20_000, None, "DART cashflow batch", "P0"),
-    TableCheck("재무/텐버거/DART Excel", "표준 현금흐름", "canonical_cashflow_data", "stock_code,year,quarter,is_annual,report_type", "year", "stock_code || '|' || year || '|' || quarter || '|' || is_annual || '|' || report_type", ("operating_cf", "capex"), 20_000, None, "canonical cashflow rebuild", "P1"),
-    TableCheck("재무/텐버거", "매입재료비", "dart_material_purchase", "stock_code,year,report_type", "year", "stock_code || '|' || year || '|' || report_type", ("material_purchase_krw",), 3_000, None, "DART material collector", "P0"),
-    TableCheck("재무/텐버거", "수주잔고", "order_backlog", "stock_code,year,quarter", "year", "stock_code || '|' || year || '|' || quarter", (), 1_000, None, "DART backlog collector", "P0"),
-    TableCheck("재무/텐버거", "세그먼트 매출", "segment_revenue", "stock_code,year,quarter,segment_name", "year", "stock_code || '|' || year || '|' || quarter || '|' || segment_name", ("revenue",), 1_000, None, "DART segment collector", "P0"),
-    TableCheck("고용 페이지", "NPS 월별", "nps_workplace_monthly", "ym,stock_code", "ym", "ym || '|' || stock_code", ("nw_acqzr_cnt", "lss_jnngp_cnt"), 10_000, 75, "employment_monitor.collect_nps_workplace", "P0"),
+    TableCheck("메인 대시보드/차트", "국내 OHLCV", "price_history", "stock_code,date", "date", _null_safe_key("stock_code", "date"), ("close", "volume"), 2_000_000, 10, "KIS collect_kis_ohlcv.py", "P0"),
+    TableCheck("메인 대시보드/종목검색", "상장종목", "stock_universe", "stock_code,base_date", "COALESCE(base_info_updated_at, updated_at, base_date)", _null_safe_key("stock_code", "base_date"), ("stock_name", "market"), 2_000, 30, "KRX/Kiwoom stock info", "P0"),
+    TableCheck("시장지표", "공공 일별 시세", "stock_price_daily", "bas_dt,stock_code", "bas_dt", _null_safe_key("bas_dt", "stock_code"), ("close_price", "volume", "market_cap"), 1_000_000, 10, "public_data_collector.py / KIS fallback", "P1", "페이지/전략의 주 시세 소스는 price_history이며 market_cap은 stock_universe fallback 가능"),
+    TableCheck("시장지표", "투자자별 매매", "investor_trading_daily", "bas_dt,stock_code", "bas_dt", _null_safe_key("bas_dt", "stock_code"), ("inst_net", "frgn_net"), 1_000_000, 10, "public_data_collector.py / KIS", "P0"),
+    TableCheck("시장지표", "Kiwoom 투자자 수급", "kiwoom_investor_daily", "stock_code,dt", "dt", _null_safe_key("stock_code", "dt"), ("frgnr_invsr", "orgn", "ind_invsr"), 100_000, 10, "Kiwoom ka10059", "P0"),
+    TableCheck("시장지표", "외국인 보유", "foreign_holding_daily", "bas_dt,stock_code", "bas_dt", _null_safe_key("bas_dt", "stock_code"), ("frgn_hold_pct",), 1_000_000, 10, "public_data_collector.py / Kiwoom", "P0"),
+    TableCheck("시장지표", "Kiwoom 외국인 지분", "kiwoom_foreign_flow", "stock_code,dt", "dt", _null_safe_key("stock_code", "dt"), ("weight", "limit_exhaust_rate"), 100_000, 10, "Kiwoom ka10008", "P0"),
+    TableCheck("시장지표", "대차잔고 종목", "short_sell_daily", "bas_dt,stock_code", "bas_dt", _null_safe_key("bas_dt", "stock_code"), ("borrow_bal_qty", "borrow_bal_amt"), 1_000_000, 10, "collect_short_5years.py / public_data_collector.py", "P0"),
+    TableCheck("시장지표", "대차순위", "short_rank_daily", "bas_dt,isin_cd", "bas_dt", _null_safe_key("bas_dt", "COALESCE(isin_cd, stock_code)"), ("lnb_rman_stck_cnt", "lnb_bal"), 500_000, 10, "collect_short_5years.py", "P1"),
+    TableCheck("시장지표", "외국인 대차잔고", "short_foreign_balance", "bas_dt", "bas_dt", _null_safe_key("bas_dt"), ("forg_brw_bal",), 100, 45, "collect_short_5years.py", "P1", "월/시장 단위 보조지표라 종목 일별 테이블과 같은 행수 기준을 적용하지 않음"),
+    TableCheck("시장지표", "월별 대차", "short_monthly_stat", "bas_dt", "bas_dt", _null_safe_key("bas_dt"), ("lnb_bal",), 100, 90, "collect_short_5years.py", "P1"),
+    TableCheck("시장지표/텐버거", "프로그램 시장", "broker_program_market_daily", "source,dt,market", "dt", _null_safe_key("source", "dt", "market"), ("prog_net_buy_amt",), 500, 10, "KIS/Kiwoom program collector", "P0"),
+    TableCheck("시장지표/텐버거", "프로그램 종목", "broker_program_stock_daily", "source,stock_code,dt,market_channel", "dt", _null_safe_key("source", "stock_code", "dt", "market_channel"), ("net_buy_amt_krw",), 50_000, 10, "Kiwoom program collector", "P1"),
+    TableCheck("공시/이벤트/텐버거", "희석 이벤트", "dilution_events", "stock_code,rcept_no", "disclosed_at", _null_safe_key("stock_code", "rcept_no"), ("event_type",), 10_000, None, "DART dilution collector", "P0", "CB/BW/EB/유무상증자 이벤트 건수와 금액 필드 커버리지를 분리해서 해석"),
+    TableCheck("재무/텐버거/DART Excel", "연결 재무", "financial_data", "stock_code,year,quarter,is_annual,report_type", "year", _null_safe_key("stock_code", "year", "quarter", "is_annual", "report_type"), ("revenue", "operating_profit"), 40_000, None, "DART/FnGuide batch", "P0"),
+    TableCheck("재무/텐버거/DART Excel", "원장 재무(ledger_reader)", "financial_data", "stock_code,year,quarter,is_annual,report_type", "year", _null_safe_key("stock_code", "year", "quarter", "is_annual", "report_type"), ("revenue", "operating_profit"), 20_000, None, "ledger_reader CFS priority", "P1"),
+    TableCheck("재무/텐버거/DART Excel", "현금흐름", "cash_flow_data", "stock_code,year,quarter,is_annual,report_type", "year", _null_safe_key("stock_code", "year", "quarter", "is_annual", "report_type"), ("operating_cf", "capex"), 20_000, None, "DART cashflow batch", "P0"),
+    TableCheck("재무/텐버거/DART Excel", "원장 현금흐름(ledger_reader)", "cash_flow_data", "stock_code,year,quarter,is_annual,report_type", "year", _null_safe_key("stock_code", "year", "quarter", "is_annual", "report_type"), ("operating_cf", "capex"), 20_000, None, "ledger_reader CFS priority", "P1"),
+    TableCheck("재무/텐버거", "매입재료비", "dart_material_purchase", "stock_code,year,report_type", "year", _null_safe_key("stock_code", "year", "report_type"), ("material_purchase_krw",), 3_000, None, "DART material collector", "P0"),
+    TableCheck("재무/텐버거", "수주잔고", "order_backlog", "stock_code,year,quarter", "year", _null_safe_key("stock_code", "year", "quarter"), (), 1_000, None, "DART backlog collector", "P0"),
+    TableCheck("재무/텐버거", "세그먼트 매출", "segment_revenue", "stock_code,year,quarter,segment_name", "year", _null_safe_key("stock_code", "year", "quarter", "segment_name"), ("revenue",), 1_000, None, "DART segment collector", "P0"),
+    TableCheck("고용 페이지", "NPS 월별", "nps_workplace_monthly", "ym,stock_code", "ym", _null_safe_key("ym", "stock_code"), ("nw_acqzr_cnt", "lss_jnngp_cnt"), 10_000, 75, "employment_monitor.collect_nps_workplace", "P0"),
     # 2026-07-17 수정: min_rows 5,000 → 1,200. DART empSttus는 전 상장사가 아니라 일부만 공시하는
     # 선택적 항목 — financial_data 커버 종목 2,751개 중 실측 커버리지는 1,011개(37%), 종목당 평균 1.3행.
     # 완전 커버 상한이 아니라 collector 재발 회귀를 잡을 수 있는 현재 달성치(1,332행) 근접 하한으로 설정.
-    TableCheck("고용/재무", "DART 임직원", "dart_employee_count", "stock_code,year,reprt_code,acmtn_dscd", "year", "stock_code || '|' || year || '|' || reprt_code || '|' || COALESCE(acmtn_dscd, '')", ("total_emp",), 1_200, None, "DART employee collector", "P1"),
-    TableCheck("컨센서스/종목", "컨센서스", "consensus_targets", "report_idx 또는 자연키", "report_date", "COALESCE(CAST(report_idx AS TEXT), stock_code || '|' || report_date || '|' || securities_firm || '|' || analyst || '|' || report_title || '|' || target_price)", ("target_price",), 1_000, 45, "collect_consensus", "P2", "report_idx가 없는 한경 리포트는 자연키로 중복 판정"),
-    TableCheck("컨센서스/전략센터", "KIS 추정실적 최신", "forward_estimates", "stock_code,period,source", "collected_at", "stock_code || '|' || period || '|' || source", ("eps_원", "per"), 500, 10, "KIS estimate-perform", "P1"),
-    TableCheck("컨센서스/전략센터", "KIS 추정실적 변경이력", "forward_estimate_snapshots", "stock_code,period,source,snapshot_date", "snapshot_date", "COALESCE(stock_code, '') || '|' || COALESCE(period, '') || '|' || COALESCE(source, '') || '|' || COALESCE(snapshot_date, '')", ("eps_원", "per"), 500, 10, "KIS estimate-perform snapshots", "P1"),
-    TableCheck("텐버거", "텐버거 결과", "tenbagger_results", "run_time,stock_code", "run_time", "run_time || '|' || stock_code", ("total_score", "current_price"), 10, 7, "routes/tenbagger run", "P0"),
-    TableCheck("텐버거", "실적 시그널", "earnings_signals", "stock_code,year,quarter,signal_type", "year", "stock_code || '|' || year || '|' || quarter || '|' || signal_type", ("signal_type",), 1, None, "earnings signal scan", "P1"),
-    TableCheck("퀀트 주요지표", "주요지표 시계열", "quant_major_indicator_series", "indicator_key,period,series_name,source_name", "period", "indicator_key || '|' || period || '|' || series_name || '|' || source_name", ("value",), 100, 75, "scripts/ops/quant_indicators_cron.py", "P1"),
-    TableCheck("마켓 레이더", "섹터 가격 캐시", "radar_price_cache", "ticker,rn", "trade_date", "ticker || '|' || rn", ("close",), 100, 30, "market_radar refresh-cache", "P2"),
+    TableCheck("고용/재무", "DART 임직원", "dart_employee_count", "stock_code,year,reprt_code,acmtn_dscd", "year", _null_safe_key("stock_code", "year", "reprt_code", "acmtn_dscd"), ("total_emp",), 1_200, None, "DART employee collector", "P1"),
+    TableCheck("컨센서스/종목", "컨센서스", "consensus_targets", "report_idx 또는 자연키", "report_date", _conditional_null_safe_key("report_idx", "stock_code", "report_date", "securities_firm", "analyst", "report_title", "target_price"), ("target_price",), 1_000, 45, "collect_consensus", "P2", "report_idx가 없는 한경 리포트는 자연키로 중복 판정"),
+    TableCheck("컨센서스/전략센터", "KIS 추정실적 최신", "forward_estimates", "stock_code,period,source", "collected_at", _null_safe_key("stock_code", "period", "source"), ("eps_원", "per"), 500, 10, "KIS estimate-perform", "P1"),
+    TableCheck("컨센서스/전략센터", "KIS 추정실적 변경이력", "forward_estimate_snapshots", "stock_code,period,source,snapshot_date", "snapshot_date", _null_safe_key("stock_code", "period", "source", "snapshot_date"), ("eps_원", "per"), 500, 10, "KIS estimate-perform snapshots", "P1"),
+    TableCheck("텐버거", "텐버거 결과", "tenbagger_results", "run_time,stock_code", "run_time", _null_safe_key("run_time", "stock_code"), ("total_score", "current_price"), 10, 7, "routes/tenbagger run", "P0"),
+    TableCheck("텐버거", "실적 시그널", "earnings_signals", "stock_code,year,quarter,signal_type", "year", _null_safe_key("stock_code", "year", "quarter", "signal_type"), ("signal_type",), 1, None, "earnings signal scan", "P1"),
+    TableCheck("퀀트 주요지표", "주요지표 시계열", "quant_major_indicator_series", "indicator_key,period,series_name,source_name", "period", _null_safe_key("indicator_key", "period", "series_name", "source_name"), ("value",), 100, 75, "scripts/ops/quant_indicators_cron.py", "P1"),
+    TableCheck("마켓 레이더", "섹터 가격 캐시", "radar_price_cache", "ticker,rn", "trade_date", _null_safe_key("ticker", "rn"), ("close",), 100, 30, "market_radar refresh-cache", "P2"),
 ]
 
 
@@ -139,7 +212,16 @@ def audit_one(conn: sqlite3.Connection, check: TableCheck) -> dict:
 
     if check.key_expr:
         try:
-            distinct_keys = q_scalar(conn, f"SELECT COUNT(DISTINCT {check.key_expr}) FROM {check.table}")
+            # PostgreSQL DISTINCT compares composite row values with NULL fields
+            # included: ROW(a, NULL) is a non-NULL composite, and NULL fields
+            # compare equal for DISTINCT.  Direct SQLite connections cannot
+            # execute ROW(...), so they use the collision-free length-prefix path.
+            key_expr = (
+                _sqlite_key_expr(check.key_expr)
+                if isinstance(conn, sqlite3.Connection)
+                else check.key_expr
+            )
+            distinct_keys = q_scalar(conn, f"SELECT COUNT(DISTINCT {key_expr}) FROM {check.table}")
             result["distinct_keys"] = distinct_keys
             dup = rows - distinct_keys
             result["duplicate_keys"] = dup
@@ -210,27 +292,27 @@ def _append_note(result: dict, note: str) -> None:
 
 def apply_dynamic_coverage_notes(conn: sqlite3.Connection, results: list[dict]) -> None:
     """Add DB-derived coverage figures for fields where row count alone is misleading."""
-    canonical_fin = _by_table(results, "canonical_financial_data")
-    if canonical_fin and canonical_fin.get("exists"):
+    ledger_fin = _by_table(results, "financial_data")
+    if ledger_fin and ledger_fin.get("exists"):
         try:
             empty_rows = q_scalar(
                 conn,
                 """
-                SELECT COUNT(*) FROM canonical_financial_data
+                SELECT COUNT(*) FROM financial_data
                 WHERE revenue IS NULL AND operating_profit IS NULL AND net_income IS NULL
                   AND total_assets IS NULL AND total_liabilities IS NULL AND total_equity IS NULL
                   AND capital_stock IS NULL AND eps IS NULL AND bps IS NULL
                   AND dps IS NULL AND roe IS NULL
                 """,
             )
-            canonical_fin["fully_empty_rows"] = empty_rows
+            ledger_fin["fully_empty_rows"] = empty_rows
             if empty_rows:
-                canonical_fin.setdefault("issues", []).append(f"fully_empty_rows:{empty_rows}")
-                canonical_fin["status"] = "unstable_or_needs_review"
-                canonical_fin["severity"] = "high"
+                ledger_fin.setdefault("issues", []).append(f"fully_empty_rows:{empty_rows}")
+                ledger_fin["status"] = "unstable_or_needs_review"
+                ledger_fin["severity"] = "high"
         except Exception as exc:
-            canonical_fin.setdefault("issues", []).append(f"empty_row_check_error:{exc}")
-            canonical_fin["status"] = "unstable_or_needs_review"
+            ledger_fin.setdefault("issues", []).append(f"empty_row_check_error:{exc}")
+            ledger_fin["status"] = "unstable_or_needs_review"
 
     segment = _by_table(results, "segment_revenue")
     if segment and segment.get("exists"):
@@ -272,7 +354,7 @@ def apply_dynamic_coverage_notes(conn: sqlite3.Connection, results: list[dict]) 
                   SUM(CASE WHEN risk_amount_status = 'amount_confirmed' THEN 1 ELSE 0 END),
                   COUNT(DISTINCT CASE WHEN risk_amount_status = 'amount_confirmed' THEN stock_code END),
                   SUM(CASE WHEN risk_amount_status IS NULL THEN 1 ELSE 0 END)
-                FROM dilution_events
+                FROM dilution_events_current
                 """
             ).fetchone()
             pct = (confirmed / applicable * 100) if applicable else 0
@@ -353,15 +435,8 @@ def apply_operational_fallbacks(results: list[dict]) -> None:
         if high_null_amt:
             _covered_by(short_sell, "short_rank_daily.lnb_bal", "종목별 API가 잔고금액을 제공하지 않는 구간은 대차순위 금액 필드로 보완")
 
-    financial = _by_table(results, "financial_data")
-    canonical_fin = _by_table(results, "canonical_financial_data")
-    if financial and financial["status"] != "ok" and canonical_fin and canonical_fin["status"] == "ok":
-        _covered_by(financial, "canonical_financial_data", "raw financial_data 중복 grain은 표준 테이블에서 해소")
-
-    cashflow = _by_table(results, "cash_flow_data")
-    canonical_cash = _by_table(results, "canonical_cashflow_data")
-    if cashflow and cashflow["status"] != "ok" and canonical_cash and canonical_cash["status"] == "ok":
-        _covered_by(cashflow, "canonical_cashflow_data", "raw cash_flow_data 중복 grain은 표준 테이블에서 해소")
+    # Canonical is frozen; audits must report ledger coverage directly and
+    # must not silently downgrade it to a canonical fallback.
 
     radar = _by_table(results, "radar_price_cache")
     if radar and radar["status"] != "ok" and US_MARKET_DB.exists():
@@ -405,10 +480,10 @@ def apply_dataset_contracts(results: list[dict]) -> None:
 
 def audit_hs_trade_lab() -> list[dict]:
     checks = [
-        TableCheck("HS/시그널 영향성", "HS 월간 확정 수출입", "customs_monthly_record", "endpoint,period_ym,hs_code", "CASE WHEN period_ym GLOB '20[0-9][0-9]-[0-1][0-9]' THEN period_ym END", "endpoint || '|' || period_ym || '|' || hs_code || '|' || country_code || '|' || sido_code || '|' || imex_type_code || '|' || nature_code || '|' || unified_nature_code", ("export_value", "import_value"), 1_000_000, 75, "hs_trade_lab/scripts/daily_refresh.py", "P0"),
-        TableCheck("HS/시그널 영향성", "분석2 섹터-HS 캐시", "analysis2_sector_hs_monthly_cache", "sector_key,period_ym,hs_code", "period_ym", "sector_key || '|' || period_ym || '|' || hs_code", ("export_value", "import_value"), 10_000, 75, "rebuild_analysis2_cache.py", "P0"),
-        TableCheck("HS/시그널 영향성", "분석2 기업-HS 캐시", "analysis2_company_hs_monthly_cache", "sector_key,stock_code,period_ym,hs_code,flow_type", "period_ym", "sector_key || '|' || stock_code || '|' || period_ym || '|' || hs_code || '|' || flow_type", ("export_value", "import_value"), 50_000, 75, "rebuild_analysis2_cache.py", "P0"),
-        TableCheck("HS/시그널 영향성", "10일 잠정 수출입", "customs_provisional_10day_record", "dataset_key,category_code,period_ym,period_day", "period_ym", "dataset_key || '|' || category_code || '|' || period_ym || '|' || period_day", ("amount_thousand_usd",), 100, 45, "collect_provisional_10day.py", "P1"),
+        TableCheck("HS/시그널 영향성", "HS 월간 확정 수출입", "customs_monthly_record", "endpoint,period_ym,hs_code", "CASE WHEN period_ym GLOB '20[0-9][0-9]-[0-1][0-9]' THEN period_ym END", _null_safe_key("endpoint", "period_ym", "hs_code", "country_code", "sido_code", "imex_type_code", "nature_code", "unified_nature_code"), ("export_value", "import_value"), 1_000_000, 75, "hs_trade_lab/scripts/daily_refresh.py", "P0"),
+        TableCheck("HS/시그널 영향성", "분석2 섹터-HS 캐시", "analysis2_sector_hs_monthly_cache", "sector_key,period_ym,hs_code", "period_ym", _null_safe_key("sector_key", "period_ym", "hs_code"), ("export_value", "import_value"), 10_000, 75, "rebuild_analysis2_cache.py", "P0"),
+        TableCheck("HS/시그널 영향성", "분석2 기업-HS 캐시", "analysis2_company_hs_monthly_cache", "sector_key,stock_code,period_ym,hs_code,flow_type", "period_ym", _null_safe_key("sector_key", "stock_code", "period_ym", "hs_code", "flow_type"), ("export_value", "import_value"), 50_000, 75, "rebuild_analysis2_cache.py", "P0"),
+        TableCheck("HS/시그널 영향성", "10일 잠정 수출입", "customs_provisional_10day_record", "dataset_key,category_code,period_ym,period_day", "period_ym", _null_safe_key("dataset_key", "category_code", "period_ym", "period_day"), ("amount_thousand_usd",), 100, 45, "collect_provisional_10day.py", "P1"),
     ]
     conn = sqlite3.connect(HS_DB)
     conn.row_factory = sqlite3.Row

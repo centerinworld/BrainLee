@@ -258,7 +258,7 @@ def evaluate_live_data_contract(
 
         dilution = conn.execute(
             """SELECT COUNT(*),COUNT(*) FILTER (WHERE issue_amount IS NULL)
-               FROM dilution_events WHERE stock_code=? AND disclosed_at>=?
+               FROM dilution_events_current WHERE stock_code=? AND disclosed_at>=?
                  AND event_type IN ('CB','BW','EB','RIGHTS','RIGHTS_BONUS')
                  AND COALESCE(risk_amount_status,'amount_confirmed')<>'not_amount_applicable'""",
             (stock_code, (now.date() - timedelta(days=365)).isoformat()),

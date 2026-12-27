@@ -16,6 +16,7 @@ collect_dart_financial_batch.py — DART 전종목 재무제표 배치 수집 (�
   python3 collect_dart_financial_batch.py --missing          # DART 행 없는 종목만
   python3 collect_dart_financial_batch.py --validate         # 검증만 (수집 없음)
   python3 collect_dart_financial_batch.py --limit 50         # 테스트: 50종목만
+  python3 collect_dart_financial_batch.py --codes-file codes.txt  # listed stocks only
 """
 from __future__ import annotations
 
@@ -26,11 +27,14 @@ import csv
 import logging
 import os
 import sqlite3
+import sys
 import time
 from datetime import date
+from pathlib import Path
 
 import pandas as pd
 from env_utils import BASE_DIR
+import fin_norm
 
 logging.basicConfig(
     level=logging.INFO,
@@ -117,6 +121,9 @@ def _parse_finstate(df: pd.DataFrame) -> dict:
         "capital_stock": None, "eps": None, "bps": None,
     }
 
+    preferred_op = tuple(fin_norm.preferred_financial_account_ids("operating_profit", "CFS"))
+    preferred_ni = tuple(fin_norm.preferred_financial_account_ids("net_income", "CFS"))
+    canonical_hits = {"operating_profit": [], "net_income": []}
     for _, row in df.iterrows():
         sj  = str(row.get("sj_nm", "")).replace(" ", "")
         acc = str(row.get("account_nm", "")).replace(" ", "")
@@ -131,7 +138,8 @@ def _parse_finstate(df: pd.DataFrame) -> dict:
         if "손익계산서" in sj:
             for keywords, field in _IS_MAP:
                 if field == "net_income":
-                    if any(x in acc for x in ("비지배", "주당", "총포괄", "지배기업")):
+                    account_id = str(row.get("account_id") or "")
+                    if account_id not in preferred_ni and any(x in acc for x in ("비지배", "주당", "총포괄", "지배기업")):
                         continue
                 if field == "revenue":
                     # "매출총이익", "매출원가", "영업외수익", "금융수익" 등 오매핑 차단
@@ -149,6 +157,12 @@ def _parse_finstate(df: pd.DataFrame) -> dict:
                     if not any(kw in acc for kw in keywords):
                         continue
 
+                if field in canonical_hits:
+                    preferred = preferred_op if field == "operating_profit" else preferred_ni
+                    account_id = str(row.get("account_id") or "")
+                    if account_id in preferred:
+                        canonical_hits[field].append((preferred.index(account_id), val))
+                        break
                 if m[field] is None:
                     m[field] = val
                 break
@@ -178,6 +192,9 @@ def _parse_finstate(df: pd.DataFrame) -> dict:
                 if m["bps"] is None:
                     m["bps"] = val
 
+    for field, hits in canonical_hits.items():
+        if hits:
+            m[field] = min(hits, key=lambda x: x[0])[1]
     del m["total_equity_ofs"]; del m["total_equity_cfs"]
     return m
 
@@ -215,11 +232,13 @@ def collect_one(
     years: int,
     annual_only: bool,
     overwrite: bool,
+    ofs_codes: set[str] | None = None,
 ) -> int:
     """단일 종목 수집. 반환: 저장 건수."""
     latest_y, latest_q = _latest_quarter()
     shares = _get_shares(conn, code)
     saved = 0
+    external_conflict_skipped = 0
 
     quarters_to_collect = [4] if annual_only else [4, 1, 2, 3]
 
@@ -232,23 +251,14 @@ def collect_one(
             is_annual = 1 if qnum == 4 else 0
             rprt_code = _RPRT[qnum]
 
-            # 기존 DART 계열 행 확인. financial_data의 실제 UNIQUE 키에는
-            # report_type이 포함되므로, CFS가 FnGuide 등으로 이미 차 있으면
-            # OFS를 시도하고 둘 다 차 있으면 스킵한다.
-            exists = conn.execute(
-                """SELECT id FROM financial_data
-                   WHERE stock_code=? AND year=? AND quarter=? AND is_annual=?
-                     AND data_source LIKE 'dart%'""",
-                (code, year, qnum, is_annual),
-            ).fetchone()
-
-            if exists and not overwrite:
-                continue
-
-            # CFS 우선, OFS fallback
-            fn_data = None
-            fs_used = "CFS"
-            for fs in ["CFS", "OFS"]:
+            # CFS is the normal path.  A pre-existing CFS row does not mean
+            # the legacy OFS attempt may be skipped: try OFS when that row is
+            # absent, plus explicit targets and the empty-CFS fallback.
+            report_types = ["CFS"]
+            if ofs_codes is not None and code in ofs_codes:
+                report_types.append("OFS")
+            for fs in report_types:
+                fn_data = None
                 conflict = conn.execute(
                     """SELECT id, data_source FROM financial_data
                        WHERE stock_code=? AND year=? AND quarter=? AND is_annual=?
@@ -256,70 +266,105 @@ def collect_one(
                     (code, year, qnum, is_annual, fs),
                 ).fetchone()
                 if conflict and not overwrite:
+                    if (fs == "CFS" and conflict[1] == "dart"
+                            and "OFS" not in report_types):
+                        report_types.append("OFS")
                     continue
+                if (conflict and overwrite and conflict[1] == "dart"
+                        and fs == "CFS" and "OFS" not in report_types):
+                    report_types.append("OFS")
                 try:
                     with open(os.devnull, "w") as devnull, contextlib.redirect_stdout(devnull):
                         df = dart.finstate_all(code, year, rprt_code, fs_div=fs)
                     if df is not None and not df.empty:
                         fn_data = df
-                        fs_used = fs
-                        break
                 except Exception:
                     pass
-                time.sleep(0.15)
+                time.sleep(RATE_SEC)
+                if fn_data is None or fn_data.empty:
+                    if (fs == "CFS" and (not conflict or conflict[1] == "dart")
+                            and "OFS" not in report_types):
+                        report_types.append("OFS")
+                    continue
 
-            time.sleep(RATE_SEC)
+                m = _parse_finstate(fn_data)
+                m = _calc_eps_bps(m, shares)
 
-            if fn_data is None or fn_data.empty:
-                continue
+                # 아무 값도 없으면 스킵
+                if all(v is None for v in m.values()):
+                    continue
 
-            m = _parse_finstate(fn_data)
-            m = _calc_eps_bps(m, shares)
-
-            # 아무 값도 없으면 스킵
-            if all(v is None for v in m.values()):
-                continue
-
-            try:
-                if exists and overwrite:
-                    conn.execute("""
+                try:
+                    if conflict and overwrite:
+                        if conflict[1] != "dart":
+                            external_conflict_skipped += 1
+                            stored = conn.execute(
+                                """SELECT revenue, operating_profit, net_income,
+                                          total_assets, total_liabilities, total_equity,
+                                          capital_stock, eps, bps
+                                   FROM financial_data WHERE id=?""",
+                                (conflict[0],),
+                            ).fetchone()
+                            fields = (
+                                "revenue", "operating_profit", "net_income",
+                                "total_assets", "total_liabilities", "total_equity",
+                                "capital_stock", "eps", "bps",
+                            )
+                            if stored:
+                                for field, dart_value, stored_value in zip(
+                                    fields, (m[name] for name in fields), stored
+                                ):
+                                    if (dart_value is not None and stored_value is not None
+                                            and abs(dart_value - stored_value) > 2_000_000):
+                                        logger.warning(
+                                            "[%s] %sQ%s %s DART differs from external row by > 2000000 KRW: dart=%s stored=%s",
+                                            code, year, qnum, field, dart_value, stored_value,
+                                        )
+                            continue
+                        result = conn.execute("""
                         UPDATE financial_data SET
                             revenue=?, operating_profit=?, net_income=?,
                             total_assets=?, total_liabilities=?, total_equity=?,
                             capital_stock=?, eps=?, bps=?,
-                            report_type=?, data_source='dart'
-                        WHERE stock_code=? AND year=? AND quarter=? AND is_annual=?
-                          AND data_source='dart'
-                    """, (
-                        m["revenue"], m["operating_profit"], m["net_income"],
-                        m["total_assets"], m["total_liabilities"], m["total_equity"],
-                        m["capital_stock"], m["eps"], m["bps"],
-                        fs_used, code, year, qnum, is_annual,
-                    ))
-                else:
-                    conn.execute("""
+                            data_source='dart'
+                        WHERE id=? AND data_source='dart'
+                        """, (
+                            m["revenue"], m["operating_profit"], m["net_income"],
+                            m["total_assets"], m["total_liabilities"], m["total_equity"],
+                            m["capital_stock"], m["eps"], m["bps"],
+                            conflict[0],
+                        ))
+                        if result.rowcount != 1:
+                            logger.warning(
+                                "[%s] %sQ%s UPDATE skipped: rowcount=%s",
+                                code, year, qnum, result.rowcount,
+                            )
+                            continue
+                    else:
+                        conn.execute("""
                         INSERT INTO financial_data
                           (stock_code, year, quarter, is_annual,
                            revenue, operating_profit, net_income,
                            total_assets, total_liabilities, total_equity,
                            capital_stock, eps, bps, report_type, data_source)
                         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                    """, (
-                        code, year, qnum, is_annual,
-                        m["revenue"], m["operating_profit"], m["net_income"],
-                        m["total_assets"], m["total_liabilities"], m["total_equity"],
-                        m["capital_stock"], m["eps"], m["bps"],
-                        fs_used, "dart",
-                    ))
-                conn.commit()
-                saved += 1
-                logger.debug(
-                    f"[{code}] {year}Q{qnum} 저장 ({fs_used}) "
-                    f"NI={m['net_income']}, EPS={m['eps']}, BPS={m['bps']}"
-                )
-            except Exception as e:
-                logger.warning(f"[{code}] {year}Q{qnum} 저장 실패: {e}")
+                        """, (
+                            code, year, qnum, is_annual,
+                            m["revenue"], m["operating_profit"], m["net_income"],
+                            m["total_assets"], m["total_liabilities"], m["total_equity"],
+                            m["capital_stock"], m["eps"], m["bps"],
+                            fs, "dart",
+                        ))
+                    conn.commit()
+                    saved += 1
+                    logger.debug(
+                        f"[{code}] {year}Q{qnum} 저장 ({fs}) "
+                        f"NI={m['net_income']}, EPS={m['eps']}, BPS={m['bps']}"
+                    )
+                except Exception as e:
+                    logger.warning(f"[{code}] {year}Q{qnum} 저장 실패 ({fs}): {e}")
 
+    logger.info("[%s] external_conflict_skipped=%s", code, external_conflict_skipped)
     return saved
 
 
@@ -459,6 +504,8 @@ def run(
     overwrite: bool = False,
     validate_only: bool = False,
     limit: int | None = None,
+    ofs_codes_file: str | None = None,
+    codes_file: str | None = None,
 ):
     conn = connect_primary_db(timeout=60)
     conn.execute("PRAGMA journal_mode=WAL")
@@ -483,6 +530,13 @@ def run(
 
     codes = _eligible_codes(conn)
 
+    if codes_file:
+        listed = {
+            line.strip() for line in Path(codes_file).read_text().splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        }
+        codes = [code for code in codes if code in listed]
+
     if missing_only:
         have_dart = set(
             r[0] for r in conn.execute(
@@ -501,11 +555,17 @@ def run(
     )
 
     dart = _get_dart()
+    ofs_codes = None
+    if ofs_codes_file:
+        ofs_codes = {
+            line.strip() for line in Path(ofs_codes_file).read_text().splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        }
     ok = 0; errors = 0
 
     for i, code in enumerate(codes, 1):
         try:
-            n = collect_one(dart, conn, code, years, annual_only, overwrite)
+            n = collect_one(dart, conn, code, years, annual_only, overwrite, ofs_codes)
             ok += n
             if n:
                 logger.info(f"[{i}/{total}] {code}: {n}건 저장")
@@ -544,7 +604,20 @@ if __name__ == "__main__":
     ap.add_argument("--overwrite",   action="store_true",      help="기존 DART 행 덮어쓰기")
     ap.add_argument("--validate",    action="store_true",      help="검증만 실행 (수집 없음)")
     ap.add_argument("--limit",       type=int,  default=None,  help="최대 종목수 (테스트용)")
+    ap.add_argument("--apply",       action="store_true",      help="DB 쓰기 실행 (--approval-ref 필수)")
+    ap.add_argument("--approval-ref", default=None,            help="승인 참조 (쓰기 시 필수)")
+    ap.add_argument("--ofs-codes-file", default=None,
+                    help="KPI/FnGuide OFS 대상 종목 코드 목록 (1행 1코드)")
+    ap.add_argument("--codes-file", default=None,
+                    help="수집 대상을 제한할 종목 코드 목록 (1행 1코드)")
     args = ap.parse_args()
+    if not args.validate:
+        # 수동 재무 원장 쓰기: write_protection을 거치지 않으므로 명시 승인 없이는 실행하지 않는다.
+        if not args.apply:
+            raise SystemExit("collect_dart_financial_batch writes financial_data directly; rerun with --apply --approval-ref <ref> (or use --validate)")
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "scripts" / "review"))
+        from _wpaudit_guard import require_approval
+        require_approval(True, args.approval_ref)
     run(
         years=args.years,
         annual_only=args.annual_only,
@@ -552,4 +625,6 @@ if __name__ == "__main__":
         overwrite=args.overwrite,
         validate_only=args.validate,
         limit=args.limit,
+        ofs_codes_file=args.ofs_codes_file,
+        codes_file=args.codes_file,
     )

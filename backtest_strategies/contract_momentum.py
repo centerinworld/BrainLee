@@ -36,6 +36,184 @@ from backtest_common import (
     sqlite3,
 )
 
+
+def _run_btfix_contract_momentum(
+    start_date: str, end_date: str, total_capital: float, max_positions: int,
+    per_stock: float, min_ratio: float, overseas_only: bool, min_ai: float,
+    pos52_max: float, min_ma20: float, min_quarterly_impact: float | None,
+    max_mom60: float | None, stop: float, trail: float,
+    trail_activate_pct: float, max_hold: int, data_asof_ts: str | None,
+    adjusted_prices: bool, run_name: str | None, run_id: str | None,
+) -> str:
+    """BT-FIX-only reader/simulator; legacy execution remains below unchanged."""
+    from btfix_engine_boundary import current as _btfix_current
+    from btfix_p1_5 import reserved_buy_amount as _reserved_amount
+    from btfix_p1_5 import reserved_buy_quantity as _reserved_quantity
+    from btfix_p1_6 import event_is_due as _event_due, terminal_exit as _terminal_exit
+    from btfix_p1_6 import terminal_index as _terminal_index
+    if not _btfix_current():
+        raise RuntimeError("contract_momentum BT-FIX path requires an active contract")
+    conn = _bc.connect_primary_db(readonly=True, timeout=120)
+    effective_asof = data_asof_ts or end_date
+    warmup_start = (datetime.strptime(start_date, '%Y-%m-%d') - timedelta(days=500)).strftime('%Y-%m-%d')
+    rows = _bc.load_contract_momentum_events(conn, warmup_start, end_date, effective_asof)
+    rows = [r for r in rows if _is_clean_contract_report_btfix(r['report_nm'])]
+    codes = sorted({r['stock_code'] for r in rows})
+    intervals = _bc.load_pit_universe_intervals(conn, codes)
+    prices = load_adjusted_prices(conn, codes, warmup_start, end_date,
+                                  pit_universe_intervals=intervals)
+    amounts = _bc.load_trade_amounts(conn, codes, warmup_start, end_date)
+    conn.close()
+    sd = {}
+    for code, e in prices.items():
+        dates = [str(x)[:10] for x in e.get('dates', [])]
+        if not dates or not any(start_date <= x <= end_date for x in dates):
+            continue
+        sd[code] = {'d': dates, 'c': list(e['close']), 'o': list(e['open']),
+                    'h': list(e['high']), 'lo': list(e['low']), 'v': list(e['volume']),
+                    'raw_c': list(e['raw_close']), 'raw_o': list(e.get('raw_open', e['open'])),
+                    'raw_v': list(e.get('raw_volume', e['volume'])), 'f': list(e['adj_factor']),
+                    'breaks': list(e.get('breaks', [])), 'excluded_ranges': list(e.get('excluded_ranges', [])),
+                    'disc': e.get('break_disclosed', {}) or {}, 'master_closed_to': e.get('master_closed_to')}
+        sd[code]['amt'] = [amounts.get((code, day), 0.0) or
+                           float(sd[code]['raw_c'][i]) * float(sd[code]['raw_v'][i] or 0)
+                           for i, day in enumerate(dates)]
+    didx = {c: {d: i for i, d in enumerate(x['d'])} for c, x in sd.items()}
+
+    def duration_months(s, e):
+        if not s or not e: return None
+        try:
+            return max(0.25, (int(str(e)[:4])-int(str(s)[:4]))*12 + int(str(e)[5:7])-int(str(s)[5:7]))
+        except Exception:
+            return None
+
+    seen = set(); pool = {}; meta = {}
+    for r in rows:
+        key = (r['stock_code'], r['disclosed_at'], round(r['contract_amount_krw']/1_000_000), round(r['contract_ratio_pct'], 2))
+        if key in seen: continue
+        seen.add(key); code = r['stock_code']; s = sd.get(code)
+        if not s: continue
+        pos = next((i for i, day in enumerate(s['d']) if day > r['disclosed_at']), None)
+        if pos is None or pos < 260: continue
+        i0 = pos - 1
+        if is_excluded_day(s, s['d'][i0]) or is_excluded_day(s, s['d'][pos]): continue
+        ma20 = sum(s['c'][i0-19:i0+1]) / 20; avg_amt = sum(s['amt'][i0-19:i0+1]) / 20
+        if ma20 <= 0 or avg_amt < 2_000_000_000: continue
+        hi = max(s['h'][i0-251:i0+1]); lo = min(s['lo'][i0-251:i0+1])
+        if hi <= lo: continue
+        ratio = r['contract_ratio_pct']; pos52 = (s['c'][i0]-lo)/(hi-lo); close_ma20 = s['c'][i0]/ma20-1
+        mom60 = (s['c'][i0]/s['c'][i0-60]-1)*100 if i0 >= 60 and s['c'][i0-60] > 0 else None
+        dur = duration_months(r['contract_start'], r['contract_end'])
+        qimpact = ratio/(dur/3) if dur and ratio else None
+        if ratio < min_ratio or (overseas_only and not r['is_overseas']) or r['ai_score'] < min_ai or pos52 > pos52_max or close_ma20 < min_ma20: continue
+        if min_quarterly_impact is not None and (qimpact is None or qimpact < min_quarterly_impact): continue
+        if max_mom60 is not None and (mom60 is None or mom60 > max_mom60): continue
+        day = s['d'][pos]
+        if not start_date <= day <= end_date: continue
+        pool.setdefault(day, []).append((ratio, r['ai_score'], code))
+        meta[(day, code)] = r
+    for day in pool: pool[day].sort(reverse=True)
+    sim_dates = sorted({day for x in sd.values() for day in x['d'] if start_date <= day <= end_date})
+    conn = _bc.connect_primary_db(readonly=True, timeout=120)
+    events = __import__('btfix_engine_boundary').load_survivorship_contract(conn, list(sd), start_date, end_date)
+    conn.close(); terminal_events = events['events']; identities = __import__('btfix_p1_6').link_successor_identity(terminal_events)
+    pos = {}; trades = []; pending_sell = {}; cash = float(total_capital); pending_cash = []; exec_stats = {}
+
+    def release_cash(day_i):
+        nonlocal cash
+        keep = []
+        for due_i, amount in pending_cash:
+            if due_i <= day_i: cash += amount
+            else: keep.append((due_i, amount))
+        pending_cash[:] = keep
+
+    def raw_bar(s, i):
+        return {'open': s['raw_o'][i], 'close': s['raw_c'][i], 'volume': s['raw_v'][i], 'status': None}
+
+    def regular_exit(code, p, i, day, reason):
+        s = sd[code]; factor = s['f'][i] or 1.0; raw_qty = max(1, int(round(p['qty'] * factor)))
+        order = _bc.common_execute_order(s, i, 'sell', s['raw_c'][i-1] if i else None, False,
+            price_limit=True, halt=True, participation=True, costs=True, execution_stats=exec_stats,
+            execution_contract=True, requested_qty=raw_qty, trade_date=day, mkt_cap_억=500,
+            raw_bar=raw_bar(s, i), price_scale=factor)
+        if not order.get('filled'): return False
+        qty = order['quantity']/factor; px = order['price']; net, pct = _bc.common_net_profit(
+            p['entry'], px, qty, 500, day, True, execution_stats=exec_stats,
+            entry_participation_ratio=p['entry_participation'], exit_participation_ratio=order.get('participation_ratio', 0.0))
+        proceeds = qty*p['entry'] + net; pending_cash.append((current_i+2, proceeds))
+        trades.append({'stock_code': code, 'entry_date': p['buy_date'], 'exit_date': day,
+                       'entry_price': p['entry'], 'exit_price': px, 'qty': qty,
+                       'profit_pct': pct, 'profit_amt': net, 'exit_reason': reason,
+                       'stable_identity': identities.get(code, code)})
+        if qty >= p['qty']:
+            pos.pop(code, None); pending_sell.pop(code, None)
+        else:
+            p['qty'] -= qty; p['qty_raw'] -= order['quantity']
+        return True
+
+    current_i = 0
+    for current_i, day in enumerate(sim_dates):
+        release_cash(current_i)
+        for code, reason in list(pending_sell.items()):
+            if code in pos and day in didx[code]: regular_exit(code, pos[code], didx[code][day], day, reason)
+        pending_sell = {c:r for c,r in pending_sell.items() if c in pos}
+        for code, p in list(pos.items()):
+            s = sd[code]; i = didx[code].get(day)
+            event = terminal_events.get(code)
+            if event and _event_due(event, day):
+                ti = _terminal_index(event, s['d'], s['v']); last = s['c'][ti] if s['v'][ti] > 0 else None
+                px, method = _terminal_exit(event, last_traded_price=last, declared_haircut=event.declared_haircut, reference_price=s['c'][ti])
+                px *= s['f'][ti] or 1.0; net, pct = _bc.common_net_profit(p['entry'], px, p['qty'], 500, s['d'][ti], True, execution_stats=exec_stats)
+                pending_cash.append((current_i+2, p['qty']*p['entry']+net)); trades.append({'stock_code':code,'entry_date':p['buy_date'],'exit_date':s['d'][ti],'entry_price':p['entry'],'exit_price':px,'qty':p['qty'],'profit_pct':pct,'profit_amt':net,'exit_reason':'상장폐지 청산(delisted):'+method,'delisted':True,'terminal_event_date':event.event_date,'terminal_source':event.source,'terminal_source_record':event.source_record,'terminal_method':method,'stable_identity':identities.get(code,code)}); pos.pop(code, None); pending_sell.pop(code, None); continue
+            if i is None: continue
+            if day in s['breaks'] and i > 0:
+                k = last_tradable_index_before(s, i) or i-1
+                if regular_exit(code, p, k, s['d'][k], '단절 당일 청산(공시 근거 없음·평가 불가)'):
+                    trades[-1]['evaluation']='unevaluable_break'; trades[-1]['basis_date']=s['d'][k]
+                continue
+            curr = s['c'][i]; p['hold'] += 1; p['peak'] = max(p['peak'], curr); ret = curr/p['entry']-1
+            if ret <= stop or p['hold'] >= max_hold or (ret > trail_activate_pct and (curr-p['peak'])/p['peak'] <= trail):
+                pending_sell.setdefault(code, 'stop' if ret <= stop else 'trail' if ret > trail_activate_pct else 'expire')
+        slots = max_positions-len(pos)
+        for _, _, code in pool.get(day, []):
+            if slots <= 0 or code in pos: continue
+            s = sd[code]; i = didx[code].get(day)
+            if i is None or is_excluded_day(s, day) or s['v'][i] <= 0: continue
+            factor = s['f'][i] or 1.0; raw_px = s['raw_o'][i]
+            probe = _bc.common_execute_order(s, i, 'buy', s['raw_c'][i-1] if i else None, False,
+                price_limit=True, halt=True, participation=True, costs=True, execution_stats=exec_stats,
+                execution_contract=True, trade_date=day, mkt_cap_억=500, raw_bar=raw_bar(s,i), price_scale=factor)
+            if not probe.get('filled'): continue
+            budget = min(per_stock, cash, float(probe.get('max_notional') or per_stock))
+            qty_raw = _reserved_quantity(budget, raw_px, 500, day, probe.get('max_quantity'))
+            if qty_raw < 1: continue
+            order = _bc.common_execute_order(s, i, 'buy', s['raw_c'][i-1] if i else None, False,
+                price_limit=True, halt=True, participation=True, costs=True, execution_stats=exec_stats,
+                execution_contract=True, requested_qty=qty_raw, trade_date=day, mkt_cap_억=500,
+                raw_bar=raw_bar(s,i), price_scale=factor)
+            if not order.get('filled'): continue
+            qty = order['quantity']/factor; commitment = _reserved_amount(order['quantity'], raw_px, 500, day, order.get('participation_ratio',0.0));
+            if commitment > cash + 1e-9: continue
+            cash -= commitment; pos[code] = {'entry':order['price'],'qty':qty,'qty_raw':order['quantity'],'buy_date':day,'hold':0,'peak':order['price'],'entry_participation':order.get('participation_ratio',0.0)}; slots -= 1
+    last_day = sim_dates[-1] if sim_dates else end_date
+    for code, p in list(pos.items()):
+        s=sd[code]; i=didx[code].get(last_day, len(s['d'])-1)
+        event=terminal_events.get(code)
+        if event and event.event_date:
+            ti=_terminal_index(event,s['d'],s['v']); px,method=_terminal_exit(event,last_traded_price=s['c'][ti] if s['v'][ti]>0 else None,declared_haircut=event.declared_haircut,reference_price=s['c'][ti]); px*=s['f'][ti] or 1.0; exit_day=s['d'][ti]
+        else:
+            ti=i; px=s['c'][i]; method='period_end'; exit_day=last_day
+        net,pct=_bc.common_net_profit(p['entry'],px,p['qty'],500,exit_day,True,execution_stats=exec_stats); pending_cash.append((current_i+2,p['qty']*p['entry']+net)); trades.append({'stock_code':code,'entry_date':p['buy_date'],'exit_date':exit_day,'entry_price':p['entry'],'exit_price':px,'qty':p['qty'],'profit_pct':pct,'profit_amt':net,'exit_reason':method,'stable_identity':identities.get(code,code)})
+    sink = _bc._bt_file_sink_dir()
+    payload = {'run_id': run_id or 'cm_btfix', 'strategy':'contract_momentum','trades':trades,'execution_stats':exec_stats,'file_sink_only':bool(sink),'t_plus_2':True,'p1_5':'btfix_p1_5.common_execute_order','p1_6':'btfix_p1_6.terminal_exit'}
+    if sink: _bc._bt_sink_write(f"result_{payload['run_id']}.json", payload)
+    return str(payload['run_id'])
+
+
+def _is_clean_contract_report_btfix(report_name: str) -> bool:
+    name = (report_name or '').replace(' ', '')
+    return bool(name) and ('단일판매' in name or '공급계약' in name) and not any(x in name for x in ('계약해지','주권매매거래정지','유동성공급','[첨부추가]'))
+
 def run_backtest_contract_momentum(
     start_date: str,
     end_date: str,
@@ -91,6 +269,13 @@ def run_backtest_contract_momentum(
          공시 다음 거래일 시가 매수, 동일일 복수신호는 ratio·ai_score 내림차순 우선.
     매도: 손절-8% / 추적손절-25%(이익10%+ 발동) / 만기400거래일(2026-08-10 240→400, 홀드아웃 검증 채택).
     """
+    from btfix_engine_boundary import current as _btfix_current
+    if _btfix_current():
+        return _run_btfix_contract_momentum(
+            start_date, end_date, total_capital, max_positions, per_stock,
+            min_ratio, overseas_only, min_ai, pos52_max, min_ma20,
+            min_quarterly_impact, max_mom60, stop, trail, trail_activate_pct,
+            max_hold, data_asof_ts, True, run_name, run_id)
     adjusted_prices = _bc.ADJUSTED_PRICES_DEFAULT if adjusted_prices is None else bool(adjusted_prices)
     # 조정 모드(W5b 공통 규칙): 신호·손익 = 조정 시계열(보유 재기준 대신). 유니버스는 원래부터 공시 이벤트 기반(폐지 종목 포함).
     # '분할/합병 필터'·'260행 이상'(기간 전체 = 미래 정보) 미사용 — 신호일 이력(pos ≥ 260)은 그대로. 거래대금은 금액이라 조정과 무관.

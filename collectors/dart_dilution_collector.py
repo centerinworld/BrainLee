@@ -21,9 +21,11 @@ if __package__ in (None, ""):
 
 from db_utils import connect_stock_db
 from collectors.dart_backlog_collector import _fetch_document_with_key_rotation
+from scripts.dilution_event_relation import ensure_current_view
 
 logger = logging.getLogger(__name__)
 PARSER_VERSION = "dilution_v2"
+_CORRECTION_RE = re.compile(r"정정|발행조건확정")
 
 
 def _execute_with_retry(conn, sql: str, params: tuple | list = (), attempts: int = 8):
@@ -51,6 +53,35 @@ def _commit_with_retry(conn, attempts: int = 8) -> None:
             delay = min(delay * 1.7, 6.0)
 
 
+def _reconcile_issue_row(conn, row_id: int, stock_code: str, event_type: str,
+                         disclosed_at: str, amount, price, put_date, report_nm: str) -> None:
+    """Keep ingestion idempotent while retaining every DART notice."""
+    candidates = conn.execute(
+        """SELECT id, issue_amount, conversion_price, disclosed_at
+           FROM dilution_events
+           WHERE is_current=1 AND stock_code=? AND event_type=? AND id<>?
+             AND disclosed_at < ? AND disclosed_at >= date(?, '-120 days')""",
+        (stock_code, event_type, row_id, disclosed_at, disclosed_at),
+    ).fetchall()
+    exact = [r for r in candidates if r[1] == amount and r[2] == price]
+    if _CORRECTION_RE.search(str(report_nm or "")):
+        candidates = exact if len(exact) == 1 else candidates
+        if len(candidates) == 1:
+            old_id = candidates[0][0]
+            conn.execute("""UPDATE dilution_events
+                           SET is_current=0, superseded_by=?,
+                               supersede_reason='correction_supersedes'
+                           WHERE id=?""", (row_id, old_id))
+            conn.execute("UPDATE dilution_events SET original_rcept_no=(SELECT rcept_no FROM dilution_events WHERE id=?) WHERE id=?",
+                         (old_id, row_id))
+            return
+    # Non-correction duplicate notices collapse only when all issue terms match.
+    if exact:
+        old_id = exact[-1][0]
+        conn.execute("UPDATE dilution_events SET is_current=0, superseded_by=?, supersede_reason='exact_duplicate' WHERE id=?",
+                     (row_id, old_id))
+
+
 def _ensure_table() -> None:
     conn = connect_stock_db(timeout=60)
     try:
@@ -70,7 +101,12 @@ def _ensure_table() -> None:
                 dilution_pct REAL,
                 report_nm TEXT,
                 data_source TEXT DEFAULT 'dart_dilution',
-                collected_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                collected_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                issue_key TEXT,
+                original_rcept_no TEXT,
+                superseded_by TEXT,
+                is_current INTEGER NOT NULL DEFAULT 1,
+                supersede_reason TEXT
             )
             """
         )
@@ -104,12 +140,18 @@ def _ensure_table() -> None:
         # (put option) 개시일이 있어야 "다가오는 상환 vs 보유현금" 유동성 리스크를 계산할 수 있음.
         for col, ddl in [
             ("put_option_date", "ALTER TABLE dilution_events ADD COLUMN put_option_date TEXT"),
+            ("issue_key", "ALTER TABLE dilution_events ADD COLUMN issue_key TEXT"),
+            ("original_rcept_no", "ALTER TABLE dilution_events ADD COLUMN original_rcept_no TEXT"),
+            ("superseded_by", "ALTER TABLE dilution_events ADD COLUMN superseded_by TEXT"),
+            ("is_current", "ALTER TABLE dilution_events ADD COLUMN is_current INTEGER NOT NULL DEFAULT 1"),
+            ("supersede_reason", "ALTER TABLE dilution_events ADD COLUMN supersede_reason TEXT"),
             ("put_option_date", "ALTER TABLE dart_dilution_events ADD COLUMN put_option_date TEXT"),
         ]:
             try:
                 conn.execute(ddl)
             except Exception:
                 pass  # 컬럼이 이미 존재
+        ensure_current_view(conn)
         conn.commit()
     finally:
         conn.close()
@@ -344,6 +386,11 @@ def collect_dilution_events(days: int = 365, limit: Optional[int] = None, missin
                         p_shr, issued, dilution, rnm, "dart_dilution", put_date,
                     ),
                 )
+                inserted = conn.execute("SELECT id FROM dilution_events WHERE rcept_no=?", (rno,)).fetchone()
+                if inserted:
+                    _reconcile_issue_row(conn, inserted[0], sc, ins, _normalize_disclosed_date(rdt),
+                                         issue_amt, conv_px if conv_px is not None else ex_px,
+                                         put_date, rnm)
 
                 _execute_with_retry(
                     conn,

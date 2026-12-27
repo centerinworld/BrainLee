@@ -8,7 +8,9 @@
 import React from 'react';
 import {
   ResponsiveContainer,
+  LineChart,
   ComposedChart,
+  Area,
   Bar,
   Line,
   LabelList,
@@ -23,8 +25,273 @@ import {
 const SEMI_REF_DATES_STORAGE_KEY = 'sd_semiconductor_ref_dates';
 const isRefDate = (value) => /^\d{4}-\d{2}-\d{2}$/.test(String(value || ''));
 
+const withHistoryBreaks = (points, gaps, valueKeys) => {
+  const gapByFrom = new Map((gaps || []).map(gap => [gap.from, gap]));
+  const out = [];
+  (points || []).forEach(point => {
+    out.push(point);
+    const gap = gapByFrom.get(point.date);
+    if (gap) {
+      out.push({date: `${gap.from}–${gap.to}`, ...Object.fromEntries(valueKeys.map(key => [key, null]))});
+    }
+  });
+  return out;
+};
+
+const rangeDays = { '3M': 92, '1Y': 365, '2Y': 730, 'ALL': null };
+
+const rangeHistory = (history, range) => {
+  const days = rangeDays[range];
+  if (!days || !history?.length) return history || [];
+  const latest = new Date(history[history.length - 1].date);
+  const cutoff = new Date(latest);
+  cutoff.setDate(cutoff.getDate() - days);
+  return history.filter(point => new Date(point.date) >= cutoff);
+};
+
+const MemoryPriceSparkline = ({ row, color, range }) => {
+  const ownPoints = Number(row?.observation_count ?? row?.history_points ?? 0);
+  if (ownPoints < 5) {
+    return <div style={{minWidth:'220px', color:'#64748b', fontSize:'0.68rem'}}>이력 누적 중 ({ownPoints}개)</div>;
+  }
+  const points = rangeHistory(row?.history || [], range).filter(point => point.value != null);
+  if (!points.length) return <div style={{minWidth:'220px', color:'#64748b', fontSize:'0.68rem'}}>이력 누적 중 ({ownPoints}개)</div>;
+  const width = row?.representative ? 220 : 160;
+  const height = row?.representative ? 56 : 40;
+  const pad = {left: 2, right: 2, top: 4, bottom: row?.representative ? 15 : 3};
+  const values = points.map(point => Number(point.value));
+  const min = Math.min(...values);
+  const max = Math.max(...values);
+  const span = max - min || Math.max(Math.abs(max) * 0.02, 1);
+  const x = index => pad.left + (points.length === 1 ? 0 : index * (width - pad.left - pad.right) / (points.length - 1));
+  const y = value => pad.top + (max - Number(value)) * (height - pad.top - pad.bottom) / span;
+  const dateGapDays = (a, b) => (new Date(b).getTime() - new Date(a).getTime()) / 86400000;
+  const paths = points.slice(1).map((point, index) => {
+    const previous = points[index];
+    const dash = dateGapDays(previous.date, point.date) > 31 ? '5 4' : undefined;
+    return <line key={`${previous.date}-${point.date}`} x1={x(index)} y1={y(previous.value)} x2={x(index + 1)} y2={y(point.value)} stroke={color} strokeWidth="2" strokeDasharray={dash} />;
+  });
+  return (
+    <div style={{width, height, minWidth:width}} aria-label={`${row.item} 자체 관측 이력`}>
+      <svg width={width} height={height} role="img" aria-label={`${row.item} 가격 추이`}>
+        {paths}
+        {points.map((point, index) => <circle key={`${point.date}-${index}`} cx={x(index)} cy={y(point.value)} r="2" fill={color} />)}
+        {row?.representative && <>
+          <text x={pad.left} y={height - 2} fontSize="8" fill="#64748b" textAnchor="start">{points[0].date}</text>
+          <text x={width - pad.right} y={height - 2} fontSize="8" fill="#64748b" textAnchor="end">{points[points.length - 1].date}</text>
+        </>}
+      </svg>
+    </div>
+  );
+};
+
+const MemoryPriceTable = ({ title, rows, color }) => {
+  const [range, setRange] = React.useState('1Y');
+  return (
+  <div style={{flex:'1 1 520px', minWidth:0, border:'1px solid rgba(100,116,139,0.2)', borderRadius:'10px', background:'rgba(255,255,255,0.8)', padding:'0.55rem'}}>
+    <div style={{display:'flex', justifyContent:'space-between', alignItems:'center', gap:'0.4rem', flexWrap:'wrap'}}>
+      <h4 style={{margin:'0 0 0.35rem', fontSize:'0.84rem', color:'#1e293b'}}>{title}</h4>
+      <div style={{display:'flex', gap:'0.2rem', marginBottom:'0.35rem'}}>
+        {Object.keys(rangeDays).map(option => <button key={option} onClick={() => setRange(option)} style={{padding:'0.16rem 0.35rem', borderRadius:'5px', border:range === option ? '1px solid #2563eb' : '1px solid rgba(100,116,139,0.3)', background:range === option ? 'rgba(37,99,235,0.12)' : '#fff', color:range === option ? '#1d4ed8' : '#475569', fontSize:'0.62rem', cursor:'pointer'}}>{option}</button>)}
+      </div>
+    </div>
+    <div style={{overflowX:'auto'}}>
+      <table style={{width:'100%', minWidth:'700px', borderCollapse:'collapse', fontSize:'0.74rem'}}>
+        <thead>
+          <tr>
+            {['항목','최근가(USD)','등락','일중 저가–고가','가격 추이'].map(h => (
+              <th key={h} style={{padding:'0.32rem 0.38rem', textAlign:h === '항목' ? 'left' : 'right', borderBottom:'1px solid rgba(100,116,139,0.25)', color:'#334155', whiteSpace:'nowrap'}}>{h}</th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map(row => {
+            const change = row.change_pct == null ? null : Number(row.change_pct);
+            const changeColor = change > 0 ? '#dc2626' : change < 0 ? '#2563eb' : '#64748b';
+            const changeText = change == null ? '-' : `${change > 0 ? '▲' : change < 0 ? '▼' : '—'} ${Math.abs(change).toFixed(2)}%`;
+            return (
+              <tr key={`${row.market}-${row.item}`}>
+                <td style={{padding:'0.35rem 0.38rem', borderBottom:'1px solid rgba(100,116,139,0.12)', fontWeight:700, color:'#1e293b'}}>{row.item}<div style={{fontSize:'0.61rem', color:'#b45309', fontWeight:500}}>{Number(row.max_gap_days || 0) > 0 ? `최장 ${row.max_gap_days}일 공백` : '공백 없음'}</div></td>
+                <td style={{padding:'0.35rem 0.38rem', borderBottom:'1px solid rgba(100,116,139,0.12)', textAlign:'right', fontVariantNumeric:'tabular-nums'}}>{row.price == null ? '-' : Number(row.price).toFixed(3)}</td>
+                <td style={{padding:'0.35rem 0.38rem', borderBottom:'1px solid rgba(100,116,139,0.12)', textAlign:'right', color:changeColor, fontWeight:800}}>{changeText}</td>
+                <td style={{padding:'0.35rem 0.38rem', borderBottom:'1px solid rgba(100,116,139,0.12)', textAlign:'right', whiteSpace:'nowrap'}}>{row.low == null || row.high == null ? '-' : `${Number(row.low).toFixed(3)}–${Number(row.high).toFixed(3)}`}</td>
+                <td style={{padding:'0.1rem 0.38rem', borderBottom:'1px solid rgba(100,116,139,0.12)'}}><MemoryPriceSparkline row={row} color={color} range={range} /></td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+      {!rows.length && <div style={{padding:'0.65rem', color:'#64748b'}}>아직 수집된 현물 스냅샷이 없습니다.</div>}
+    </div>
+  </div>
+  );
+};
+
+const MemoryExportProxyCard = ({ data }) => {
+  const series = [
+    {label:'DRAM 수출단가', points:data?.dram_export_unit || [], color:'#2563eb'},
+    {label:'반도체 수출단가', points:data?.memory_export_unit || [], color:'#059669'},
+  ].filter(series => series.points.length);
+  if (!series.length) return null;
+  return (
+    <div style={{marginTop:'0.7rem', padding:'0.55rem 0.65rem', border:'1px solid rgba(100,116,139,0.22)', borderRadius:'9px', background:'rgba(248,250,252,0.9)'}}>
+      <h4 style={{margin:'0 0 0.15rem', fontSize:'0.82rem', color:'#334155'}}>반도체 수출단가 추이 (대리지표, 월간)</h4>
+      <div style={{fontSize:'0.66rem', color:'#64748b', marginBottom:'0.35rem'}}>개별 메모리 품목의 현물 가격이 아니며, sparse 이력 행에는 사용하지 않습니다.</div>
+      <div style={{display:'flex', gap:'0.8rem', flexWrap:'wrap'}}>
+        {series.map(item => <div key={item.label} style={{display:'flex', alignItems:'center', gap:'0.35rem'}}>
+          <span style={{fontSize:'0.68rem', color:'#475569', whiteSpace:'nowrap'}}>{item.label}</span>
+          <div style={{width:'145px', height:'34px'}}><ResponsiveContainer width="100%" height="100%"><LineChart data={item.points}><Line dataKey="value" type="monotone" stroke={item.color} strokeWidth={2} dot={false} isAnimationActive={false} /></LineChart></ResponsiveContainer></div>
+        </div>)}
+      </div>
+    </div>
+  );
+};
+
+const MemoryPricePanel = ({ data }) => {
+  const dram = data?.dram || [];
+  const nand = data?.nand || [];
+  const representative = [...dram, ...nand].filter(row => row.representative).sort((a, b) => (a.representative_order ?? 999) - (b.representative_order ?? 999));
+  const otherDram = dram.filter(row => !row.representative);
+  const otherNand = nand.filter(row => !row.representative);
+  const maxGap = Math.max(0, ...[...dram, ...nand].map(row => Number(row.max_gap_days || 0)));
+  return (
+    <section style={{marginBottom:'0.9rem', padding:'0.75rem 0.8rem', borderRadius:'10px', background:'rgba(2,132,199,0.05)', border:'1px solid rgba(2,132,199,0.22)'}}>
+      <div style={{display:'flex', justifyContent:'space-between', gap:'0.5rem', flexWrap:'wrap', alignItems:'baseline', marginBottom:'0.35rem'}}>
+        <h3 style={{margin:0, fontSize:'0.95rem', color:'#0f172a'}}>메모리 가격 (DRAM / NAND)</h3>
+        <span style={{fontSize:'0.68rem', color:'#475569'}}>기준일 {data?.as_of || '-'} · TrendForce DRAMeXchange spot</span>
+      </div>
+      <div style={{fontSize:'0.7rem', color:'#475569', lineHeight:1.5, marginBottom:'0.55rem'}}>
+        {data?.note || '현물 가격은 일별 스냅샷으로 누적됩니다.'}
+        {data?.history_note && <><br /><span style={{color:'#b45309'}}>※ {data.history_note}</span></>}
+        {maxGap > 7 && <><br /><span style={{color:'#b45309'}}>※ 차트에 {maxGap}일 공백이 있습니다. Wayback에서 확인된 날짜만 표시합니다.</span></>}
+      </div>
+      <h4 style={{margin:'0.25rem 0 0.4rem', fontSize:'0.86rem', color:'#1e293b'}}>데이터센터·서버 대표 품목</h4>
+      <div style={{display:'flex', gap:'0.7rem', flexWrap:'wrap'}}>
+        <MemoryPriceTable title="DRAM 대표" rows={representative.filter(row => row.market === 'dram')} color="#2563eb" />
+        <MemoryPriceTable title="NAND 대표" rows={representative.filter(row => row.market === 'nand')} color="#059669" />
+      </div>
+      <DataCenterMemoryPricePanel data={data?.datacenter} />
+      {(otherDram.length || otherNand.length) > 0 && <details style={{marginTop:'0.7rem'}}>
+        <summary style={{cursor:'pointer', fontWeight:800, color:'#334155', fontSize:'0.86rem'}}>기타 품목 (이력 누적 중)</summary>
+        <div style={{display:'flex', gap:'0.7rem', flexWrap:'wrap', marginTop:'0.45rem'}}>
+          <MemoryPriceTable title="DRAM 기타" rows={otherDram} color="#2563eb" />
+          <MemoryPriceTable title="NAND 기타" rows={otherNand} color="#059669" />
+        </div>
+      </details>}
+      <MemoryExportProxyCard data={data?.proxy} />
+    </section>
+  );
+};
+
+const DataCenterPriceSparkline = ({ product }) => {
+  const rawPoints = (product?.series || []).map(point => ({
+    date: point.date,
+    observed: point.kind === 'observed' ? point.value : null,
+    reported: point.kind === 'reported' ? point.value : null,
+    forecast: point.kind === 'forecast' ? point.value : null,
+    estimated: point.kind === 'estimated' ? point.value : null,
+    estimateLow: point.kind === 'estimated' ? point.estimate_low ?? null : null,
+    estimateBand: point.kind === 'estimated' && point.estimate_high != null && point.estimate_low != null
+      ? point.estimate_high - point.estimate_low
+      : null,
+  }));
+  const points = withHistoryBreaks(rawPoints, product?.history_gaps,
+    ['observed', 'reported', 'forecast', 'estimated', 'estimateLow', 'estimateBand']);
+  return (
+    <div style={{display:'flex', flexDirection:'column', gap:'0.18rem', minWidth:'225px'}}>
+      <div style={{width:'220px', height:'58px'}}>
+        <ResponsiveContainer width="100%" height="100%">
+          <ComposedChart data={points} margin={{top:3, right:3, bottom:2, left:3}}>
+            <XAxis dataKey="date" hide />
+            <YAxis hide domain={['auto', 'auto']} />
+            <CartesianGrid vertical={false} stroke="rgba(100,116,139,0.12)" />
+            <Tooltip
+              formatter={(value, name) => [value == null ? '-' : Number(value).toFixed(2), name]}
+              labelFormatter={label => label}
+            />
+            <Area dataKey="estimateLow" stackId="estimateBand" stroke="none" fill="transparent" isAnimationActive={false} legendType="none" />
+            <Area dataKey="estimateBand" stackId="estimateBand" stroke="none" fill="rgba(124,58,237,0.18)" isAnimationActive={false} legendType="none" />
+            <Line dataKey="observed" name="observed" type="monotone" stroke="#2563eb" strokeWidth={2} dot={false} connectNulls={false} isAnimationActive={false} />
+            <Line dataKey="reported" name="reported" type="monotone" stroke="transparent" strokeWidth={0} dot={{r:3, fill:'#d97706', stroke:'#fff', strokeWidth:1}} connectNulls={false} isAnimationActive={false} />
+            <Line dataKey="forecast" name="forecast" type="monotone" stroke="#d97706" strokeWidth={1.5} strokeDasharray="3 3" dot={{r:3, fill:'#d97706', stroke:'#fff', strokeWidth:1}} connectNulls={false} isAnimationActive={false} />
+            <Line dataKey="estimated" name="estimate" type="monotone" stroke="#7c3aed" strokeWidth={2} strokeDasharray="5 4" dot={false} connectNulls={false} isAnimationActive={false} />
+          </ComposedChart>
+        </ResponsiveContainer>
+      </div>
+      <div style={{display:'flex', gap:'0.45rem', fontSize:'0.61rem', color:'#475569', whiteSpace:'nowrap'}}>
+        <span><i style={{display:'inline-block', width:'17px', borderTop:'2px solid #2563eb', marginRight:'3px', verticalAlign:'middle'}} />observed</span>
+        <span><i style={{display:'inline-block', width:'7px', height:'7px', borderRadius:'50%', background:'#d97706', marginRight:'3px', verticalAlign:'middle'}} />reported</span>
+        <span><i style={{display:'inline-block', width:'17px', borderTop:'2px dotted #d97706', marginRight:'3px', verticalAlign:'middle'}} />forecast</span>
+        <span><i style={{display:'inline-block', width:'17px', borderTop:'2px dashed #7c3aed', marginRight:'3px', verticalAlign:'middle'}} />estimate</span>
+      </div>
+    </div>
+  );
+};
+
+const DataCenterPriceTable = ({ products }) => (
+  <div style={{marginTop:'0.75rem', border:'1px solid rgba(124,58,237,0.22)', borderRadius:'10px', background:'rgba(255,255,255,0.82)', padding:'0.55rem'}}>
+    <div style={{display:'flex', justifyContent:'space-between', gap:'0.5rem', flexWrap:'wrap', alignItems:'baseline'}}>
+      <h4 style={{margin:'0 0 0.18rem', fontSize:'0.86rem', color:'#1e293b'}}>데이터센터 대표 제품</h4>
+      <span style={{fontSize:'0.64rem', color:'#64748b'}}>관측 이력 + 검증된 보고값/전망 + 제한된 추정</span>
+    </div>
+    <div style={{overflowX:'auto'}}>
+      <table style={{width:'100%', minWidth:'900px', borderCollapse:'collapse', fontSize:'0.74rem'}}>
+        <thead><tr>{['제품','최근가','변화','가격 추이','자료/주의'].map((h, i) => <th key={h} style={{padding:'0.32rem 0.38rem', textAlign:i === 0 || i === 4 ? 'left' : 'right', borderBottom:'1px solid rgba(100,116,139,0.25)', color:'#334155', whiteSpace:'nowrap'}}>{h}</th>)}</tr></thead>
+        <tbody>
+          {(products || []).map(product => {
+            const change = product.change_pct == null ? null : Number(product.change_pct);
+            const changeColor = change > 0 ? '#dc2626' : change < 0 ? '#2563eb' : '#64748b';
+            const latestKind = product.latest_kind === 'observed' ? 'observed' : product.latest_kind === 'reported' ? 'reported' : product.latest_kind === 'forecast' ? 'forecast' : '-';
+            const latestKindLabel = product.latest_kind === 'observed' ? '관측값' : product.latest_kind === 'reported' || product.latest_kind === 'settled' ? '보고값' : latestKind;
+            const quarterLabel = (date) => {
+              if (!date) return '-';
+              const match = String(date).match(/^(\d{4})-(\d{2})/);
+              if (!match) return date;
+              return `${match[1].slice(2)}Q${Math.ceil(Number(match[2]) / 3)}`;
+            };
+            return (
+              <tr key={product.product}>
+                <td style={{padding:'0.4rem 0.38rem', borderBottom:'1px solid rgba(100,116,139,0.12)', fontWeight:800, color:'#1e293b'}}>
+                  {product.label}<div style={{fontSize:'0.61rem', color:'#64748b', fontWeight:500}}>{product.unit} · {latestKindLabel}{product.latest_date ? ` · ${product.latest_date}` : ''}</div>
+                </td>
+                <td style={{padding:'0.4rem 0.38rem', borderBottom:'1px solid rgba(100,116,139,0.12)', textAlign:'right', fontVariantNumeric:'tabular-nums'}}>{product.latest == null ? '-' : Number(product.latest).toLocaleString('en-US', {maximumFractionDigits:3})}</td>
+                <td style={{padding:'0.4rem 0.38rem', borderBottom:'1px solid rgba(100,116,139,0.12)', textAlign:'right', color:changeColor, fontWeight:800}}>
+                  <div>{change == null ? '-' : `${change > 0 ? '▲' : change < 0 ? '▼' : '—'} ${Math.abs(change).toFixed(2)}%`}</div>
+                  {(product.forecasts || []).map(forecast => <div key={`${forecast.date}-${forecast.value}`} style={{fontSize:'0.62rem', color:'#b45309', fontWeight:500, whiteSpace:'nowrap'}}>전망 {quarterLabel(forecast.date)}: ≈{Number(forecast.value).toLocaleString('en-US')} (출처: {forecast.source_name || '-'})</div>)}
+                </td>
+                <td style={{padding:'0.18rem 0.38rem', borderBottom:'1px solid rgba(100,116,139,0.12)'}}><DataCenterPriceSparkline product={product} /></td>
+                <td style={{padding:'0.4rem 0.38rem', borderBottom:'1px solid rgba(100,116,139,0.12)', color:'#475569', maxWidth:'330px', whiteSpace:'normal', lineHeight:1.35}}>
+                  <div>{(product.source_links || []).map((source, index) => <React.Fragment key={source.url}>{index > 0 && ' · '}<a href={source.url} target="_blank" rel="noreferrer">{source.name}</a></React.Fragment>)}</div>
+                  {!product.source_links?.length && <div>{product.source_caption}</div>}
+                  {product.conflict_note && <div style={{color:'#b45309', marginTop:'0.12rem'}}>⚠ {product.conflict_note}</div>}
+                  <div style={{color:'#b45309', marginTop:'0.12rem'}}>{product.sparse_history ? `sparse history · ${product.history_gap_count} gap${product.history_gap_count === 1 ? '' : 's'}` : (product.history_note || product.estimate_note)}</div>
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+      {!(products || []).length && <div style={{padding:'0.65rem', color:'#64748b'}}>Wayback 관측값 또는 reference seed 대기 중입니다.</div>}
+    </div>
+  </div>
+);
+
+const DataCenterMemoryPricePanel = ({ data }) => (
+  <section style={{marginBottom:'0.9rem', padding:'0.75rem 0.8rem', borderRadius:'10px', background:'rgba(124,58,237,0.045)', border:'1px solid rgba(124,58,237,0.22)'}}>
+    <div style={{display:'flex', justifyContent:'space-between', gap:'0.5rem', flexWrap:'wrap', alignItems:'baseline'}}>
+      <h3 style={{margin:0, fontSize:'0.95rem', color:'#0f172a'}}>데이터센터 메모리 가격 추이</h3>
+      <span style={{fontSize:'0.68rem', color:'#475569'}}>기준일 {data?.as_of || '-'} · {data?.note || 'TrendForce / Wayback'}</span>
+    </div>
+    <div style={{fontSize:'0.7rem', color:'#475569', lineHeight:1.5, marginTop:'0.3rem'}}>
+        observed는 원문 스냅샷, reported는 출처 검증 보고값, forecast는 출처가 있는 전망, estimate는 보고값 사이 보간 또는 출처가 명시된 forecast band입니다. 서버 DDR5 RDIMM 64GB 계약가는 2025년 4분기 출처가 서로 달라 $450와 약 $719 수준이 충돌합니다. NAND는 enterprise SSD 무료 시계열이 없어 TLC wafer proxy로 표시합니다.
+    </div>
+    <DataCenterPriceTable products={data?.products || []} />
+  </section>
+);
+
 const SemiconductorView = React.memo(() => {
   const [data, setData]       = React.useState(null);
+  const [memoryPrices, setMemoryPrices] = React.useState(null);
   const [loading, setLoading] = React.useState(true);
   const [sortKey, setSortKey] = React.useState('sort_order');
   const [sortDir, setSortDir] = React.useState('asc');
@@ -73,7 +340,7 @@ const SemiconductorView = React.memo(() => {
       const url = new URL(window.location.href);
       dates.forEach((date, idx) => url.searchParams.set(`semi_ref${idx + 1}`, date));
       window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
-    } catch {}
+    } catch { /* 의도적으로 무시 */ }
   }, []);
 
   const loadData = React.useCallback((r1, r2, r3) => {
@@ -111,6 +378,13 @@ const SemiconductorView = React.memo(() => {
     if (loadDebounceRef.current) clearTimeout(loadDebounceRef.current);
     loadData(ref1, ref2, ref3);
   }, [loadData, ref1, ref2, ref3]);
+
+  React.useEffect(() => {
+    fetch('/api/semiconductor/memory-prices')
+      .then(r => r.ok ? r.json() : null)
+      .then(setMemoryPrices)
+      .catch(() => setMemoryPrices(null));
+  }, []);
 
   React.useEffect(() => {
     if (tab !== 'megatrend' || megatrend) return;
@@ -645,6 +919,7 @@ const SemiconductorView = React.memo(() => {
               </div>
             ))}
           </div>
+          <div style={{marginTop:'1rem'}}><MemoryPricePanel data={memoryPrices} /></div>
         </div>
       ) : tab === 'megatrend' ? (
         <div style={{padding:'0.8rem 0.4rem'}}>

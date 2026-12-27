@@ -1,8 +1,9 @@
 """
 아시아 외국인 자금 흐름 수집기 (한국 + 대만)
 
-한국(KR_FOREIGN_FLOW_USD): 신규 수집 불필요 — price_history의 ^KS11/^KQ11 지수 레코드
-  frn_net_buy(외국인 순매수, 억원 직접 저장)를 날짜별로 합산해 global_macro_data에 적재.
+한국(KR_FOREIGN_FLOW_USD): 신규 수집 불필요 — price_history의 개별 종목 레코드
+  frn_net_buy_amt(외국인 순매수, 백만원)를 날짜별로 합산해 억원으로 환산 후
+  global_macro_data에 적재. 지수 레코드는 제외한다.
 대만(TW_FOREIGN_FLOW_USD): TWSE 공식 공개 JSON(BFI82U, 인증 불필요) 일별 호출.
   https://www.twse.com.tw/rwd/zh/fund/BFI82U?response=json&date=YYYYMMDD
 
@@ -57,20 +58,49 @@ def _log(conn, source: str, status: str, records: int, message: str = ""):
 # ── 한국: price_history 집계(신규 네트워크 수집 없음) ────────────────────────
 
 def collect_kr_foreign_flow() -> int:
-    """price_history(^KS11+^KQ11) 외국인 순매수(억원) → USD 백만달러 환산, global_macro_data 적재.
+    """개별 종목 price_history의 외국인 순매수(백만원)를 억원으로 합산해
+    USD 백만달러로 환산하고 global_macro_data에 적재.
     전체 보유 기간을 한 번에 재계산(네트워크 호출 없이 로컬 집계라 저비용)."""
     conn = connect_primary_db(timeout=30)
+    _degraded = False
     try:
-        rows = conn.execute(
-            """
-            SELECT date, SUM(COALESCE(frn_net_buy, 0)) AS won_억
-            FROM price_history
-            WHERE stock_code IN ('^KS11', '^KQ11')
-            GROUP BY date
-            HAVING SUM(COALESCE(frn_net_buy, 0)) != 0
-            ORDER BY date
-            """
-        ).fetchall()
+        # Prefer the established universe filters so ETFs/ETNs are excluded.
+        try:
+            rows = conn.execute(
+                """
+                SELECT ph.date, SUM(COALESCE(ph.frn_net_buy_amt, 0)) / 100.0 AS won_억
+                FROM price_history ph
+                -- stock_universe.stock_code is unique, so this JOIN does not multiply price rows.
+                JOIN stock_universe su ON su.stock_code = ph.stock_code
+                WHERE ph.stock_code NOT LIKE '%^%'
+                  AND COALESCE(su.stock_type, '') NOT IN ('ETF', 'ETF/ETN', 'ETN')
+                  AND COALESCE(su.secugrp_nm, '') NOT IN ('ETF', 'ETN')
+                  AND COALESCE(su.stock_name, '') NOT LIKE '%ETF%'
+                  AND ph.stock_code ~ '^[0-9]{6}$'
+                GROUP BY ph.date
+                HAVING SUM(COALESCE(ph.frn_net_buy_amt, 0)) != 0
+                ORDER BY ph.date
+                """
+            ).fetchall()
+        except Exception as _uni_err:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            # Minimal fallback for installations without stock_universe.
+            # ETF/ETN이 합산에 섞일 수 있으므로 조용히 넘기지 않고 degraded로 표시한다.
+            _degraded = True
+            logger.warning("KR foreign flow: stock_universe 필터 쿼리 실패 → ETF 미제외 폴백 사용: %s", _uni_err)
+            rows = conn.execute(
+                """
+                SELECT date, SUM(COALESCE(frn_net_buy_amt, 0)) / 100.0 AS won_억
+                FROM price_history
+                WHERE stock_code ~ '^[0-9]{6}$'
+                GROUP BY date
+                HAVING SUM(COALESCE(frn_net_buy_amt, 0)) != 0
+                ORDER BY date
+                """
+            ).fetchall()
         total = 0
         prev = None
         for date, won_억 in rows:
@@ -82,7 +112,11 @@ def collect_kr_foreign_flow() -> int:
             _upsert(conn, "KR_FOREIGN_FLOW_USD", date, usd_million, prev)
             prev = usd_million
             total += 1
-        _log(conn, "kr_foreign_flow", "ok", total, "price_history ^KS11+^KQ11 frn_net_buy aggregate")
+        _log(
+            conn, "kr_foreign_flow", "degraded" if _degraded else "ok", total,
+            "price_history stock frn_net_buy_amt aggregate"
+            + (" (ETF 미제외 폴백)" if _degraded else ""),
+        )
         conn.commit()
         logger.info("KR foreign flow collected %s records", total)
         return total
@@ -99,14 +133,18 @@ def collect_kr_foreign_flow() -> int:
 
 def _fetch_twse_day(date_str: str) -> float | None:
     """date_str: YYYYMMDD. 외자(현지+역외, 자기매매 제외) 순매수(TWD)를 반환. 휴장일이면 None."""
-    resp = requests.get(TWSE_URL, params={"response": "json", "date": date_str}, headers=_HEADERS, timeout=15)
+    # NOTE: TWSE ignores `date=`(returns the latest day for any date) — the day parameter is `dayDate` + type=day.
+    resp = requests.get(TWSE_URL, params={"response": "json", "dayDate": date_str, "type": "day"},
+                        headers=_HEADERS, timeout=15)
     resp.raise_for_status()
     data = resp.json()
     if data.get("stat") != "OK" or not data.get("data"):
         return None
+    if str(data.get("date") or "") != date_str:  # never store another day's value under this date
+        return None
     for row in data["data"]:
         label = str(row[0])
-        if "外資" in label and "自營商" not in label:
+        if label.startswith("外資及陸資") and "不含外資自營商" in label:  # foreign+mainland excl. foreign dealers
             # ["外資及陸資(不含外資自營商)", 買進金額, 賣出金額, 買賣差額]
             try:
                 return float(str(row[3]).replace(",", ""))

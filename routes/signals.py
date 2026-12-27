@@ -22,6 +22,7 @@ from datetime import date as _date
 
 import screener
 from fastapi import APIRouter, HTTPException
+from valuation_guards import guard_pbr, guard_per
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -29,6 +30,11 @@ router = APIRouter()
 
 def _db():
     return connect_primary_db(timeout=30)
+
+
+def _guard_market_rows(rows):
+    return [{**row, "pbr": guard_pbr(row.get("pbr"), row.get("bps")),
+             "per": guard_per(row.get("per"), row.get("eps"))} for row in rows]
 
 
 def _is_market_open() -> bool:
@@ -105,13 +111,13 @@ def get_market_signals(refresh: bool = False):
     is_fresh = cached and (_t.time() - cached.get("at", 0)) < ttl
 
     if not refresh and is_fresh:
-        return cached["data"]
+        return _guard_market_rows(cached["data"])
 
     # 캐시 만료/없음: 보유 중인 stale 데이터 즉시 반환하고 백그라운드에서 갱신
     if cached and not refresh:
         from signal_engine import calc_market_signals
         _bg_compute(calc_market_signals, "market")
-        return cached["data"]  # stale 즉시 반환
+        return _guard_market_rows(cached["data"])  # stale 즉시 반환
 
     # 캐시 완전 미존재(최초 요청) 또는 ?refresh=true: 동기 계산
     try:
@@ -120,7 +126,7 @@ def get_market_signals(refresh: bool = False):
         results = calc_market_signals(conn)
         conn.commit(); conn.close()
         cache["market"] = {"data": results, "at": _t.time()}
-        return results
+        return _guard_market_rows(results)
     except Exception as e:
         logger.error(f"[시그널/시장] {e}")
         return []
@@ -369,7 +375,6 @@ def get_trigger_ranking():
             return {"stocks": [], "cached_at": 0, "note": "후보 종목 없음"}
 
     codes      = [s["stock_code"] for s in top20]
-    code_in    = ",".join(f"'{c}'" for c in codes)
 
     def _to_억(qty, amt, close):
         qty = qty or 0; amt = amt or 0; close = close or 0
@@ -383,22 +388,38 @@ def get_trigger_ranking():
 
     conn = _db()
     try:
-        sup_rows = conn.execute(
-            f"SELECT stock_code,date,close,frn_net_buy,inst_net_buy,frn_net_buy_amt,inst_net_buy_amt "
-            f"FROM price_history WHERE stock_code IN ({code_in}) AND close>0 "
-            f"ORDER BY stock_code, date DESC"
-        ).fetchall()
+        # Fetch only the rows consumed below.  The former query read the complete
+        # history for every candidate and discarded all but six rows per code.
+        sup_rows = []
+        price_rows = []
+        bor_rows = []
+        for k in range(0, len(codes), 500):
+            chunk = codes[k:k + 500]
+            vals = ",".join(["(?)"] * len(chunk))
+            sup_rows.extend(conn.execute(
+                f"SELECT v.code AS stock_code, x.date, x.close, x.frn_net_buy, "
+                "x.inst_net_buy, x.frn_net_buy_amt, x.inst_net_buy_amt "
+                f"FROM (VALUES {vals}) AS v(code) "
+                "CROSS JOIN LATERAL (SELECT date, close, frn_net_buy, inst_net_buy, "
+                "frn_net_buy_amt, inst_net_buy_amt FROM price_history "
+                "WHERE stock_code = v.code AND close > 0 ORDER BY date DESC LIMIT 6) x "
+                "ORDER BY v.code, x.date DESC", tuple(chunk)).fetchall())
+            price_rows.extend(conn.execute(
+                f"SELECT v.code AS stock_code, x.close FROM (VALUES {vals}) AS v(code) "
+                "CROSS JOIN LATERAL (SELECT date, close FROM price_history "
+                "WHERE stock_code = v.code AND close > 0 ORDER BY date DESC LIMIT 2) x "
+                "ORDER BY v.code, x.date DESC", tuple(chunk)).fetchall())
+            bor_rows.extend(conn.execute(
+                f"SELECT v.code AS stock_code, x.borrow_bal_qty FROM (VALUES {vals}) AS v(code) "
+                "CROSS JOIN LATERAL (SELECT bas_dt, borrow_bal_qty FROM short_sell_daily "
+                "WHERE stock_code = v.code AND borrow_bal_qty IS NOT NULL "
+                "ORDER BY bas_dt DESC LIMIT 60) x "
+                "ORDER BY v.code, x.bas_dt DESC", tuple(chunk)).fetchall())
         sup_by_code: dict = defaultdict(list)
         for r in sup_rows:
             if len(sup_by_code[r[0]]) < 6:
                 sup_by_code[r[0]].append(r)
 
-        # Need at most 2 rows per stock (current + previous close)
-        price_rows = conn.execute(
-            f"SELECT stock_code, close FROM price_history "
-            f"WHERE stock_code IN ({code_in}) AND close>0 ORDER BY stock_code, date DESC"
-            f" LIMIT {len(codes) * 2}"
-        ).fetchall()
         price_by_code: dict = {}
         for r in price_rows:
             if r[0] not in price_by_code:
@@ -406,11 +427,6 @@ def get_trigger_ranking():
             elif len(price_by_code[r[0]]) < 2:
                 price_by_code[r[0]].append(r[1])
 
-        bor_rows = conn.execute(
-            f"SELECT stock_code, borrow_bal_qty FROM short_sell_daily "
-            f"WHERE stock_code IN ({code_in}) AND borrow_bal_qty IS NOT NULL "
-            f"ORDER BY stock_code, bas_dt DESC"
-        ).fetchall()
         bor_by_code: dict = defaultdict(list)
         for r in bor_rows:
             if len(bor_by_code[r[0]]) < 60:
@@ -441,7 +457,7 @@ def get_trigger_ranking():
             "stock_code": code, "stock_name": stock["stock_name"],
             "market": stock.get("market", ""), "price": prices[0] if prices else 0,
             "change_pct": change_pct, "mktcap": stock.get("mktcap", 0),
-            "pbr": stock.get("pbr"), "per": stock.get("per"), "sector": stock.get("sector", ""),
+            "pbr": guard_pbr(stock.get("pbr"), stock.get("bps")), "per": guard_per(stock.get("per"), stock.get("eps")), "sector": stock.get("sector", ""),
             "frn_today": frn_today, "inst_today": inst_today, "frn_5d": frn_5d, "inst_5d": inst_5d,
             "bor_5d": round(b5), "bor_5d_prev": round(b5p),
             "bor_10d": round(b10), "bor_30d": round(b30), "bor_30d_prev": round(b30p),
@@ -529,70 +545,49 @@ def set_manual_signal(config_id: int, payload: dict):
     return {"status": "ok"}
 
 
+def _swr_signal(cache_key: str, ttl: int, fn_name: str, label: str):
+    """Fresh cache -> return; stale cache -> return stale + refresh in background; none -> compute once."""
+    cache = _cache()
+    cached = cache.get(cache_key, {})
+    age = _t.time() - cached.get("at", 0) if cached else None
+    if cached and age < ttl:
+        return cached["data"]
+    import signal_engine as _se
+    fn = getattr(_se, fn_name)
+    if cached:
+        _bg_compute(fn, cache_key)
+        return cached["data"]
+    try:
+        conn = connect_primary_db(timeout=30)
+        conn.row_factory = _sl.Row
+        result = fn(conn)
+        conn.close()
+        cache[cache_key] = {"data": result, "at": _t.time()}
+        return result
+    except Exception as e:
+        logger.error(f"[{label}] {e}")
+        return []
+
+
 # ── GET /api/signals/v10-earnings-explosion ─────────────────────
 @router.get("/v10-earnings-explosion")
 def get_v10_earnings_explosion():
     """V10: 이익 폭발 + 매출 급성장 (에이피알·삼양식품 유형)"""
-    cache = _cache()
-    cached = cache.get("v10_earnings", {})
-    ttl = 14400  # 4시간 캐시
-    if cached and (_t.time() - cached.get("at", 0)) < ttl:
-        return cached["data"]
-    try:
-        from signal_engine import calc_earnings_explosion
-        conn = connect_primary_db(timeout=30)
-        conn.row_factory = _sl.Row
-        result = calc_earnings_explosion(conn)
-        conn.close()
-        cache["v10_earnings"] = {"data": result, "at": _t.time()}
-        return result
-    except Exception as e:
-        logger.error(f"[v10] {e}")
-        return []
+    return _swr_signal("v10_earnings", 14400, "calc_earnings_explosion", "v10")
 
 
 # ── GET /api/signals/v11-turnaround ────────────────────────────
 @router.get("/v11-turnaround")
 def get_v11_turnaround():
     """V11: 흑자전환 모멘텀 (이수페타시스·엘앤에프 유형)"""
-    cache = _cache()
-    cached = cache.get("v11_turnaround", {})
-    ttl = 14400
-    if cached and (_t.time() - cached.get("at", 0)) < ttl:
-        return cached["data"]
-    try:
-        from signal_engine import calc_turnaround_momentum
-        conn = connect_primary_db(timeout=30)
-        conn.row_factory = _sl.Row
-        result = calc_turnaround_momentum(conn)
-        conn.close()
-        cache["v11_turnaround"] = {"data": result, "at": _t.time()}
-        return result
-    except Exception as e:
-        logger.error(f"[v11] {e}")
-        return []
+    return _swr_signal("v11_turnaround", 14400, "calc_turnaround_momentum", "v11")
 
 
 # ── GET /api/signals/v12-sector-megatrend ──────────────────────
 @router.get("/v12-sector-megatrend")
 def get_v12_sector_megatrend():
     """V12: 섹터 대세 상승 (효성중공업·LS Electric 유형)"""
-    cache = _cache()
-    cached = cache.get("v12_sector", {})
-    ttl = 7200  # 2시간 캐시
-    if cached and (_t.time() - cached.get("at", 0)) < ttl:
-        return cached["data"]
-    try:
-        from signal_engine import calc_sector_megatrend
-        conn = connect_primary_db(timeout=30)
-        conn.row_factory = _sl.Row
-        result = calc_sector_megatrend(conn)
-        conn.close()
-        cache["v12_sector"] = {"data": result, "at": _t.time()}
-        return result
-    except Exception as e:
-        logger.error(f"[v12] {e}")
-        return []
+    return _swr_signal("v12_sector", 7200, "calc_sector_megatrend", "v12")
 
 
 # ── GET /api/signals/kiwoom-conditions ─────────────────────────
@@ -637,6 +632,53 @@ def get_kiwoom_conditions(strategy: str = "all", refresh: bool = False):
 #   평균수익 -0.9~-4.7% (시장평균 +6.5~11% 대비 대폭 열위). 시기분리 검증 안정.
 # 용도: 매수 회피 리스트 / 보유 시 리스크 점검. V-GC·V12 가상매매에는 진입 제외 필터로 이미 반영.
 # ──────────────────────────────────────────────────────────
+def _overheat_rows(conn, limit: int) -> list:
+    """60일 +100% 과열 종목. 전체 이력 ROW_NUMBER 윈도우(1,000만 행, 30초 timeout 500) 대신
+    종목별 최근 61행만 인덱스(stock_code,date)로 LATERAL 조회 후 파이썬에서 계산한다.
+    조건·정렬은 기존 SQL과 동일: rn=1 종가 a ≥ rn=61 종가 b×2, b>0, 시총≥300,
+    최근 61행 내 하루 ±50% 이상 점프(감자/병합 미조정) 종목 제외."""
+    su_rows = conn.execute(
+        "SELECT stock_code, stock_name, sector_large, market_cap FROM stock_universe "
+        "WHERE market_cap >= 300 AND stock_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'"
+    ).fetchall()
+    codes = sorted({r["stock_code"] for r in su_rows})
+    if not codes:
+        return []
+    closes: dict = {}
+    for k in range(0, len(codes), 500):
+        chunk = codes[k:k + 500]
+        vals = ",".join(["(?)"] * len(chunk))
+        for r in conn.execute(
+            f"SELECT v.code AS code, x.close AS close FROM (VALUES {vals}) AS v(code) "
+            "CROSS JOIN LATERAL (SELECT date, close FROM price_history "
+            "WHERE stock_code = v.code AND close > 0 ORDER BY date DESC LIMIT 61) x "
+            "ORDER BY v.code, x.date DESC",
+            tuple(chunk),
+        ).fetchall():
+            closes.setdefault(r["code"], []).append(float(r["close"]))
+    out = []
+    for su in su_rows:
+        cl = closes.get(su["stock_code"])
+        if not cl or len(cl) < 61:
+            continue
+        a, b = cl[0], cl[60]
+        if not (b > 0 and a >= b * 2.0):
+            continue
+        jump = any(
+            cl[i + 1] > 0 and (cl[i] / cl[i + 1] > 2.0 or cl[i] / cl[i + 1] < 0.5)
+            for i in range(60)
+        )
+        if jump:
+            continue
+        out.append({
+            "stock_code": su["stock_code"], "stock_name": su["stock_name"],
+            "sector_large": su["sector_large"], "market_cap": su["market_cap"],
+            "cur": a, "c60": b, "ret60": (a / b - 1) * 100,
+        })
+    out.sort(key=lambda x: x["ret60"], reverse=True)
+    return out[:limit]
+
+
 @router.get("/overheat-risk")
 def get_overheat_risk(limit: int = 50):
     """60일 수익률 +100% 초과(과열) 종목 목록 — 6개월 -30% 하락 고위험군."""
@@ -650,32 +692,7 @@ def get_overheat_risk(limit: int = 50):
     conn = connect_primary_db()
     conn.row_factory = _sl.Row
     try:
-        rows = conn.execute("""
-            WITH p AS (
-              SELECT stock_code, close, volume,
-                     ROW_NUMBER() OVER(PARTITION BY stock_code ORDER BY date DESC) rn
-              FROM price_history
-              WHERE close > 0 AND stock_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'
-            )
-            SELECT a.stock_code, su.stock_name, su.sector_large, su.market_cap,
-                   a.close AS cur, b.close AS c60,
-                   (a.close / b.close - 1) * 100 AS ret60
-            FROM p a
-            JOIN p b ON b.stock_code = a.stock_code AND b.rn = 61
-            JOIN stock_universe su ON su.stock_code = a.stock_code
-            WHERE a.rn = 1 AND b.close > 0
-              AND a.close >= b.close * 2.0
-              AND su.market_cap >= 300
-              -- 감자/병합 미조정 아티팩트 제외: 60일 내 하루 ±50% 이상 점프 종목
-              AND NOT EXISTS (
-                SELECT 1 FROM (
-                  SELECT close, LEAD(close) OVER(ORDER BY rn) nxt
-                  FROM p p2 WHERE p2.stock_code = a.stock_code AND p2.rn <= 61
-                ) j WHERE j.nxt > 0 AND (j.close / j.nxt > 2.0 OR j.close / j.nxt < 0.5)
-              )
-            ORDER BY ret60 DESC
-            LIMIT ?
-        """, (int(limit),)).fetchall()
+        rows = _overheat_rows(conn, int(limit))
         items = [{
             "stock_code": r["stock_code"],
             "stock_name": r["stock_name"],

@@ -17,19 +17,28 @@ from __future__ import annotations
 from db_compat import connect_primary_db
 import asyncio
 import logging
+import re
 import sqlite3
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import config
+import httpx
 from collectors.base import BaseCollector
 
 logger = logging.getLogger(__name__)
 
 _DB_PATH  = str(Path(config.BASE_DIR) / "stock.db")
 _BASE_URL = getattr(config, "PUBLIC_DATA_BASE", "https://apis.data.go.kr/1160100/service")
+_KRX_OPENAPI_BASE = "https://data-dbg.krx.co.kr/svc/apis"
 _PAGE_SIZE = 1000   # 최대 1000건/page
+_STOCK_CODE_RE = re.compile(r"^[0-9A-Z]{6}$")
+
+
+def _valid_stock_code(code: str) -> bool:
+    """Accept current KRX six-character numeric and alphanumeric short codes."""
+    return bool(_STOCK_CODE_RE.fullmatch(code or "")) and code != "000000"
 
 # V2 대차정보 서비스 (2026-04-21 승인)
 _SHORT_V2_BASE  = "https://apis.data.go.kr/1160100/GetStocLendBorrInfoService_V2"
@@ -133,14 +142,23 @@ class PublicDataCollector(BaseCollector):
 
     async def fetch_stock_prices(self, bas_dt: str) -> list[dict]:
         """일별 전종목 OHLCV + 시총. bas_dt: 'YYYYMMDD'"""
-        rows = await self._fetch_all_pages(
-            _SVC["price"],
-            {"basDt": bas_dt},
-        )
+        # The public endpoint occasionally answers with an empty page for an
+        # otherwise published trading day. Retry the source request before
+        # allowing the caller to persist an empty official sibling dataset.
+        rows = []
+        for attempt in range(3):
+            rows = await self._fetch_all_pages(
+                _SVC["price"],
+                {"basDt": bas_dt},
+            )
+            if rows:
+                break
+            if attempt < 2:
+                await asyncio.sleep(1 << attempt)
         result = []
         for r in rows:
-            code = str(r.get("srtnCd", r.get("isinCd", ""))).strip().zfill(6)
-            if not code.isdigit():
+            code = str(r.get("srtnCd", r.get("isinCd", ""))).strip().upper().zfill(6)
+            if not _valid_stock_code(code):
                 continue
             result.append({
                 "bas_dt":     bas_dt,
@@ -338,20 +356,37 @@ class PublicDataCollector(BaseCollector):
             _SVC["company"],
             {"basDt": bas_dt},
         )
+        if not rows:
+            import requests
+            def fetch_market(path: str) -> list[dict]:
+                response = requests.get(
+                    f"{_KRX_OPENAPI_BASE}/{path}", params={"basDd": bas_dt},
+                    headers={"AUTH_KEY": getattr(config, "KRX_API_KEY", "")}, timeout=30,
+                )
+                response.raise_for_status()
+                return response.json().get("OutBlock_1", [])
+            try:
+                rows = [row for path in ("sto/stk_isu_base_info", "sto/ksq_isu_base_info")
+                        for row in await asyncio.to_thread(fetch_market, path)]
+            except Exception as exc:
+                logger.error("[PubData] listed-company KRX fallback failed: %s", exc)
+                rows = []
         result = []
         for r in rows:
-            code = str(r.get("srtnCd", r.get("isinCd", ""))).strip().zfill(6)
-            if not code.isdigit():
+            code = str(r.get("srtnCd") or r.get("isinCd") or r.get("ISU_SRT_CD") or "").strip().upper()
+            if code.isdigit():
+                code = code.zfill(6)
+            if not _STOCK_CODE_RE.fullmatch(code) or code == "000000":
                 continue
             result.append({
                 "bas_dt":     bas_dt,
                 "stock_code": code,
-                "stock_name": r.get("itmsNm", ""),
-                "market":     r.get("mrktCtg", ""),
-                "sector":     r.get("indutyCd", ""),
-                "listing_dt": r.get("lstgDt", ""),
-                "shares":     _safe(r.get("lstgStCnt", 0)),
-                "face_val":   _safe(r.get("parPrc",    0)),
+                "stock_name": r.get("itmsNm") or r.get("ISU_ABBRV") or r.get("ISU_NM", ""),
+                "market":     r.get("mrktCtg") or r.get("MKT_TP_NM", ""),
+                "sector":     r.get("indutyCd") or r.get("SECT_TP_NM", ""),
+                "listing_dt": r.get("lstgDt") or r.get("LIST_DD", ""),
+                "shares":     _safe(r.get("lstgStCnt") or r.get("LIST_SHRS", 0)),
+                "face_val":   _safe(r.get("parPrc") or r.get("PARVAL", 0)),
             })
         return result
 
@@ -408,13 +443,14 @@ class PublicDataCollector(BaseCollector):
                 SELECT stock_code
                 FROM stock_universe
                 WHERE length(stock_code)=6
-                  AND stock_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'
+                  AND length(stock_code)=6
                   AND market IN ('KOSPI', 'KOSDAQ', '유가증권', '코스닥')
                   AND COALESCE(stock_type, '') NOT IN ('ETF', 'ETF/ETN', 'ETN')
                   AND stock_name NOT LIKE '%ETF%'
                   AND stock_name NOT LIKE '%ETN%'
             """).fetchall()
-            return {r[0] for r in rows}
+            return {str(r[0]).upper() for r in rows
+                    if r and _valid_stock_code(str(r[0] or "").upper())}
         finally:
             conn.close()
 
@@ -780,9 +816,10 @@ class PublicDataCollector(BaseCollector):
         """
         price_task    = self.fetch_stock_prices(bas_dt)
         short_task    = self.fetch_short_sell(bas_dt)
+        company_task  = self.fetch_listed_companies(bas_dt)
 
-        price, short = await asyncio.gather(
-            price_task, short_task,
+        price, short, companies = await asyncio.gather(
+            price_task, short_task, company_task,
             return_exceptions=True,
         )
 
@@ -795,6 +832,7 @@ class PublicDataCollector(BaseCollector):
         datasets = {
             "stock_price_daily":     _unwrap(price,    "price"),
             "short_sell_daily":      _unwrap(short,    "short"),
+            "listed_company_info":   _unwrap(companies, "listed_company_info"),
         }
 
         saved = await asyncio.to_thread(self._bulk_upsert_sync, datasets)

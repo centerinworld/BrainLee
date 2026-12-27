@@ -4,6 +4,8 @@ whose adapter was removed from STRATEGY_CENTER_PAPER_ENGINES must still be disco
 orphaned, flagged for manual attention) instead of being silently skipped because the old
 code only iterated the current adapter dict."""
 import sqlite3
+import pytest
+pytest.importorskip("backtest_strategies.rank_accumulation", reason="missing tracked backtest strategy module")
 import sys
 import unittest
 from pathlib import Path

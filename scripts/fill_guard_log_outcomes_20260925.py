@@ -19,6 +19,9 @@ HORIZONS = (5, 20, 60)
 def forward_returns(base: float | None, closes_after: list[float], horizons=HORIZONS) -> dict[int, float | None]:
     """closes_after = closes of the trading days after the block date, ascending. Returns % returns per horizon (None if not elapsed)."""
     out = {}
+    # 2026-12-27: 다음 거래일 종가와 3배 이상 다르면 기준가가 틀린 것(가격제한폭 ±30%) → 채점하지 않는다.
+    if base and base > 0 and closes_after and closes_after[0] and not (1 / 3 < closes_after[0] / base < 3):
+        return {n: None for n in horizons}
     for n in horizons:
         if base and base > 0 and len(closes_after) >= n and closes_after[n - 1] and closes_after[n - 1] > 0:
             out[n] = round((closes_after[n - 1] / base - 1) * 100, 4)

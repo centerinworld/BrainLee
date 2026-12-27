@@ -19,15 +19,36 @@ import logging
 import re
 import datetime
 import sqlite3
+import threading
 from pathlib import Path
 import time
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, BackgroundTasks, File, Form, Query, UploadFile
 from fastapi.responses import StreamingResponse
+from endpoint_swr_cache import endpoint_swr_cache
+from signal_data_gate import preferred_period_source
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+_RADAR_TABLES_READY = False
+_SECTOR_US_OVERNIGHT_PRAGMA_READY = False
+_RADAR_TABLES_READY_LOCK = threading.Lock()
+_SECTOR_US_OVERNIGHT_PRAGMA_READY_LOCK = threading.Lock()
+
+
+def _calculate_ttm_eps_per(current_price, ttm_net_income_krw, shares_asof):
+    eps_ttm = (
+        ttm_net_income_krw / shares_asof
+        if ttm_net_income_krw is not None and shares_asof and shares_asof > 0
+        else None
+    )
+    per_ttm = (
+        round(current_price / eps_ttm, 1)
+        if current_price and eps_ttm is not None and eps_ttm > 0
+        else None
+    )
+    return eps_ttm, per_ttm
 
 # 절대 경로 — CWD와 무관하게 항상 이 파일 기준으로 stock.db 위치 결정
 _HERE = Path(__file__).resolve().parent.parent
@@ -184,19 +205,25 @@ def _signal_from_avg(avg: Optional[float]) -> str:
 
 
 def _ensure_radar_tables(conn) -> None:
-    conn.executescript("""
-        CREATE TABLE IF NOT EXISTS radar_semiconductor_override (
-            id           INTEGER PRIMARY KEY AUTOINCREMENT,
-            sort_order   INTEGER DEFAULT 0,
-            lv1          TEXT NOT NULL,
-            lv2          TEXT,
-            company_name TEXT NOT NULL,
-            ticker       TEXT,
-            country_raw  TEXT,
-            country_flag TEXT,
-            lv2_investment_view TEXT,
-            company_insight     TEXT
-        );
+    global _RADAR_TABLES_READY
+    if _RADAR_TABLES_READY:
+        return
+    with _RADAR_TABLES_READY_LOCK:
+        if _RADAR_TABLES_READY:
+            return
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS radar_semiconductor_override (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                sort_order   INTEGER DEFAULT 0,
+                lv1          TEXT NOT NULL,
+                lv2          TEXT,
+                company_name TEXT NOT NULL,
+                ticker       TEXT,
+                country_raw  TEXT,
+                country_flag TEXT,
+                lv2_investment_view TEXT,
+                company_insight     TEXT
+            );
 
         CREATE TABLE IF NOT EXISTS radar_sector_override (
             id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -227,8 +254,9 @@ def _ensure_radar_tables(conn) -> None:
             trade_date  TEXT,
             PRIMARY KEY (ticker, rn)
         );
-    """)
-    conn.commit()
+        """)
+        conn.commit()
+        _RADAR_TABLES_READY = True
 
 
 def _is_korean_ticker(ticker: str) -> bool:
@@ -776,13 +804,7 @@ def _build_sector_detail(sector_key: str) -> Dict:
 
 
 # ── GET /api/market-radar/all ────────────────────────────────────
-@router.get("/all")
-def get_market_radar_all():
-    cache_key = "all"
-    cached = _cache.get(cache_key)
-    if cached and _now() - cached[0] < _CACHE_TTL:
-        return cached[1]
-
+def _compute_market_radar_all():
     sectors = []
     for key, lv0 in SECTOR_KEY_MAP.items():
         meta = SECTOR_META.get(key, {"name": lv0, "emoji": "📊"})
@@ -832,9 +854,11 @@ def get_market_radar_all():
             "avg_1d": avg_1d,
         })
 
-    result = {"sectors": sectors}
-    _cache[cache_key] = (_now(), result)
-    return result
+    return {"sectors": sectors}
+
+@router.get("/all")
+def get_market_radar_all():
+    return endpoint_swr_cache.get(("market-radar-all",), _compute_market_radar_all, 300)
 
 
 # ── GET /api/market-radar/sector/{sector}/detail ─────────────────
@@ -1265,16 +1289,8 @@ def get_semiconductor_valuestream(
                     SELECT stock_code, revenue,
                            ROW_NUMBER() OVER (PARTITION BY stock_code
                                               ORDER BY year DESC, quarter DESC) AS rn
-                    FROM (
-                        SELECT stock_code, year, quarter, revenue,
-                               ROW_NUMBER() OVER (
-                                   PARTITION BY stock_code, year, quarter
-                                   ORDER BY CASE report_type WHEN 'CFS' THEN 0 ELSE 1 END
-                               ) AS rt_rn
-                        FROM financial_data
-                        WHERE stock_code IN ({ph}) AND is_annual=0 AND revenue IS NOT NULL AND revenue > 0
-                    ) dedup
-                    WHERE rt_rn = 1
+                    FROM {preferred_period_source('financial_data', 'f')} f
+                    WHERE stock_code IN ({ph}) AND is_annual=0 AND revenue IS NOT NULL AND revenue > 0
                 )
                 WHERE rn <= 4
                 GROUP BY stock_code""",
@@ -1304,8 +1320,10 @@ def get_semiconductor_valuestream(
 
         adjustment_events: Dict[str, list] = {c: [] for c in codes}
         try:
+            from price_factor_check import verified as _krx_verified
+            _audit, _confirmed = [], []
             for r in conn.execute(
-                f"""SELECT stock_code, event_date, price_ratio AS factor, matched_event_type AS event_type
+                f"""SELECT 0 AS confirmed, stock_code, event_date, price_ratio AS factor, matched_event_type AS event_type
                     FROM price_jump_audit
                     WHERE stock_code IN ({ph})
                       AND return_usable = 1
@@ -1314,7 +1332,7 @@ def get_semiconductor_valuestream(
                       AND matched_event_type IS NOT NULL
                       AND event_date <= ?
                     UNION ALL
-                    SELECT stock_code, event_date, backward_price_factor AS factor, event_type
+                    SELECT 1 AS confirmed, stock_code, event_date, backward_price_factor AS factor, event_type
                     FROM corporate_action_events
                     WHERE stock_code IN ({ph})
                       AND adjustment_status = 'factor_confirmed'
@@ -1325,11 +1343,12 @@ def get_semiconductor_valuestream(
             ):
                 factor = float(r["factor"] or 0)
                 if factor > 0:
-                    adjustment_events.setdefault(r["stock_code"], []).append({
-                        "event_date": r["event_date"],
-                        "factor": factor,
-                        "event_type": r["event_type"],
-                    })
+                    (_confirmed if r["confirmed"] else _audit).append(
+                        (r["stock_code"], r["event_date"], factor, r["event_type"]))
+            # 확정 계수는 KRX 기준가 배율과 맞는 것만, 같은 날 한 번만 쓴다(2026-12-27).
+            for _code, _date, factor, _type in _audit + _krx_verified(conn, _confirmed):
+                adjustment_events.setdefault(_code, []).append(
+                    {"event_date": _date, "factor": factor, "event_type": _type})
         except Exception as _e:
             logger.debug(f"[market-radar] price adjustment event map error: {_e}")
 
@@ -1632,8 +1651,7 @@ def _us_basket_latest_return(conn, us_sector: str | None = None, us_industry_lik
     }
 
 
-@router.get("/sector-us-overnight-signals")
-def get_sector_us_overnight_signals():
+def _compute_sector_us_overnight_signals():
     """섹터별 미국 바스켓 오버나잇 신호 일괄 조회 — validated=True 6개(반도체/자동차·전기차/헬스케어/금융/소재/산업재)
     + validated=False 12개(대표종목 참고용, 2026-09-27 추가).
 
@@ -1646,7 +1664,12 @@ def get_sector_us_overnight_signals():
     단순평균 — validated=False로 구분해 반환, 화면에서도 "참고용"으로 다르게 표시할 것.
     """
     conn = _db()
-    conn.execute("PRAGMA journal_mode=WAL")
+    global _SECTOR_US_OVERNIGHT_PRAGMA_READY
+    if not _SECTOR_US_OVERNIGHT_PRAGMA_READY:
+        with _SECTOR_US_OVERNIGHT_PRAGMA_READY_LOCK:
+            if not _SECTOR_US_OVERNIGHT_PRAGMA_READY:
+                conn.execute("PRAGMA journal_mode=WAL")
+                _SECTOR_US_OVERNIGHT_PRAGMA_READY = True
     try:
         out = []
         for key, cfg in _SECTOR_LEADLAG_DEFS.items():
@@ -1731,6 +1754,14 @@ def get_sector_us_overnight_signals():
         }
     finally:
         conn.close()
+
+@router.get("/sector-us-overnight-signals")
+def get_sector_us_overnight_signals():
+    return endpoint_swr_cache.get(
+        ("sector-us-overnight-signals",),
+        _compute_sector_us_overnight_signals,
+        300,
+    )
 
 
 @router.get("/semiconductor/us-overnight-signal")
@@ -1895,16 +1926,8 @@ def get_semiconductor_summary(
                 FROM (
                     SELECT stock_code, revenue,
                            ROW_NUMBER() OVER (PARTITION BY stock_code ORDER BY year DESC, quarter DESC) AS rn
-                    FROM (
-                        SELECT stock_code, year, quarter, revenue,
-                               ROW_NUMBER() OVER (
-                                   PARTITION BY stock_code, year, quarter
-                                   ORDER BY CASE report_type WHEN 'CFS' THEN 0 ELSE 1 END
-                               ) AS rt_rn
-                        FROM financial_data
-                        WHERE stock_code IN ({ph}) AND is_annual = 0 AND revenue IS NOT NULL
-                    ) dedup
-                    WHERE rt_rn = 1
+                    FROM {preferred_period_source('financial_data', 'f')} f
+                    WHERE stock_code IN ({ph}) AND is_annual = 0 AND revenue IS NOT NULL
                 )
                 WHERE rn <= 4
                 GROUP BY stock_code""",
@@ -2060,7 +2083,7 @@ def get_semiconductor_financials(
         rows = conn.execute(
             f"""
             SELECT stock_code, year, quarter, revenue, operating_profit
-            FROM financial_data
+            FROM {preferred_period_source('financial_data', 'f')} f
             WHERE stock_code IN ({ph})
               AND {annual_predicate}
             ORDER BY stock_code, year ASC, quarter ASC
@@ -2153,19 +2176,11 @@ def get_semiconductor_financial_detail(stock_code: str = Query(...)):
         # 이중계상된다 — se_momentum.py에서 발견된 것과 동일 부류의 버그. 분기당
         # CFS 우선 1행만 남긴 뒤 최근 4분기를 취한다.
         ttm_rows = conn.execute(
-            """
-            SELECT revenue, operating_profit, net_income, eps
-            FROM (
-                SELECT year, quarter, revenue, operating_profit, net_income, eps,
-                       ROW_NUMBER() OVER (
-                           PARTITION BY year, quarter
-                           ORDER BY CASE report_type WHEN 'CFS' THEN 0 ELSE 1 END
-                       ) AS rt_rn
-                FROM financial_data
-                WHERE stock_code=? AND is_annual=0
-                  AND net_income IS NOT NULL
-            ) dedup
-            WHERE rt_rn = 1
+            f"""
+            SELECT year, quarter, report_type, revenue, operating_profit, net_income, eps
+            FROM {preferred_period_source('financial_data', 'f')} f
+            WHERE stock_code=? AND is_annual=0
+              AND net_income IS NOT NULL
             ORDER BY year DESC, quarter DESC
             LIMIT 4
             """,
@@ -2174,8 +2189,8 @@ def get_semiconductor_financial_detail(stock_code: str = Query(...)):
 
         # EPS (latest quarter)
         eps_row = conn.execute(
-            """
-            SELECT eps FROM financial_data
+            f"""
+            SELECT eps FROM {preferred_period_source('financial_data', 'f')} f
             WHERE stock_code=? AND is_annual=0 AND eps IS NOT NULL AND eps != 0
             ORDER BY year DESC, quarter DESC LIMIT 1
             """,
@@ -2266,14 +2281,57 @@ def get_semiconductor_financial_detail(stock_code: str = Query(...)):
 
         # Forward PER / Forward EPS — not stored, will be None
         close_row = conn.execute(
-            "SELECT close FROM price_history WHERE stock_code=? AND close>0 ORDER BY date DESC LIMIT 1",
+            "SELECT date, close FROM price_history WHERE stock_code=? AND close>0 ORDER BY date DESC LIMIT 1",
             (sc,),
         ).fetchone()
         current_price = float(close_row["close"]) if close_row else None
+        price_asof = close_row["date"] if close_row else None
 
-        per_ttm = None
-        if eps_val and current_price and eps_val > 0:
-            per_ttm = round(current_price / eps_val, 1)
+        shares_asof = None
+        shares_source = None
+        if price_asof is not None:
+            share_row = conn.execute(
+                """
+                SELECT shares_issued
+                FROM security_share_history
+                WHERE stock_code=?
+                  AND effective_from <= ?
+                  AND (effective_to IS NULL OR effective_to >= ?)
+                ORDER BY effective_from DESC LIMIT 1
+                """,
+                (sc, price_asof, price_asof),
+            ).fetchone()
+            if share_row and share_row["shares_issued"]:
+                shares_asof = float(share_row["shares_issued"])
+                shares_source = "HISTORY"
+            else:
+                fallback_row = conn.execute(
+                    "SELECT shares_issued FROM stock_universe WHERE stock_code=?",
+                    (sc,),
+                ).fetchone()
+                if fallback_row and fallback_row["shares_issued"]:
+                    shares_asof = float(fallback_row["shares_issued"])
+                    shares_source = "FALLBACK"
+
+        ttm_net_income_krw = sum(
+            float(r["net_income"]) for r in ttm_rows if r["net_income"] is not None
+        ) if ttm_rows else None
+        eps_ttm, per_ttm = _calculate_ttm_eps_per(
+            current_price, ttm_net_income_krw, shares_asof
+        )
+
+        eps_ttm_basis = {
+            "shares_source": shares_source,
+            "periods": [
+                {"year": r["year"], "quarter": r["quarter"]}
+                for r in ttm_rows
+            ],
+            "report_type": (
+                "CFS"
+                if ttm_rows and all((r["report_type"] or "CFS") == "CFS" for r in ttm_rows)
+                else (ttm_rows[0]["report_type"] if ttm_rows else None)
+            ),
+        }
 
         # 매입재료비 억원
         mat_krw = None
@@ -2305,6 +2363,8 @@ def get_semiconductor_financial_detail(stock_code: str = Query(...)):
                 "net_income": ttm_ni,
             },
             "eps": eps_val,
+            "eps_ttm": eps_ttm,
+            "eps_ttm_basis": eps_ttm_basis,
             "per_ttm": per_ttm,
             "material_purchase": {"amount_uk": mat_krw, "year": mat_year},
             "order_backlog": {"amount_uk": backlog_uk, "period": backlog_label},
@@ -2326,28 +2386,16 @@ def get_semiconductor_financial_history(stock_code: str = Query(...)):
             return round(float(v) / 1e8) if v is not None else None
 
         # ── 연간 P&L ──────────────────────────────────────────────────
-        ann_fin = conn.execute("""
+        ann_fin = conn.execute(f"""
             SELECT year, revenue, operating_profit, net_income, eps
-            FROM financial_data
-            WHERE stock_code=? AND is_annual=1 AND report_type='CFS'
+            FROM {preferred_period_source('financial_data', 'f')} f
+            WHERE stock_code=? AND is_annual=1
             ORDER BY year DESC,
                      (CASE WHEN quarter=4 THEN 0 WHEN quarter=0 THEN 1 ELSE 2 END),
                      (CASE WHEN data_source='dart' THEN 0 ELSE 1 END),
                      id DESC
             LIMIT 8
         """, (sc,)).fetchall()
-        if not ann_fin:
-            ann_fin = conn.execute("""
-                SELECT year, revenue, operating_profit, net_income, eps
-                FROM financial_data
-                WHERE stock_code=? AND is_annual=1
-                ORDER BY year DESC,
-                         (CASE WHEN report_type='CFS' THEN 0 ELSE 1 END),
-                         (CASE WHEN quarter=4 THEN 0 WHEN quarter=0 THEN 1 ELSE 2 END),
-                         (CASE WHEN data_source='dart' THEN 0 ELSE 1 END),
-                         id DESC
-                LIMIT 8
-            """, (sc,)).fetchall()
 
         # ── 연간 P&L 중복 제거 (같은 연도에 복수 행 가능) ──────────────
         _seen_yr: set = set()
@@ -2359,28 +2407,16 @@ def get_semiconductor_financial_history(stock_code: str = Query(...)):
         ann_fin = _deduped_fin
 
         # ── 연간 CF ───────────────────────────────────────────────────
-        ann_cf = conn.execute("""
+        ann_cf = conn.execute(f"""
             SELECT year, operating_cf, capex, depreciation
-            FROM cash_flow_data
-            WHERE stock_code=? AND is_annual=1 AND report_type='CFS'
+            FROM {preferred_period_source('cash_flow_data', 'c')} c
+            WHERE stock_code=? AND is_annual=1
             ORDER BY year DESC,
                      (CASE WHEN quarter=4 THEN 0 WHEN quarter=0 THEN 1 ELSE 2 END),
                      (CASE WHEN data_source='dart' THEN 0 ELSE 1 END),
                      id DESC
             LIMIT 8
         """, (sc,)).fetchall()
-        if not ann_cf:
-            ann_cf = conn.execute("""
-                SELECT year, operating_cf, capex, depreciation
-                FROM cash_flow_data
-                WHERE stock_code=? AND is_annual=1
-                ORDER BY year DESC,
-                         (CASE WHEN report_type='CFS' THEN 0 ELSE 1 END),
-                         (CASE WHEN quarter=4 THEN 0 WHEN quarter=0 THEN 1 ELSE 2 END),
-                         (CASE WHEN data_source='dart' THEN 0 ELSE 1 END),
-                         id DESC
-                LIMIT 8
-            """, (sc,)).fetchall()
         # CF 중복 제거
         _seen_cf: set = set()
         _deduped_cf = []
@@ -2400,34 +2436,20 @@ def get_semiconductor_financial_history(stock_code: str = Query(...)):
         mat_map = {r["year"]: float(r["material_purchase_krw"]) for r in mat_rows if r["material_purchase_krw"]}
 
         # ── 분기 P&L ──────────────────────────────────────────────────
-        qtr_fin = conn.execute("""
+        qtr_fin = conn.execute(f"""
             SELECT year, quarter, revenue, operating_profit, net_income, eps
-            FROM financial_data
-            WHERE stock_code=? AND is_annual=0 AND report_type='CFS'
+            FROM {preferred_period_source('financial_data', 'f')} f
+            WHERE stock_code=? AND is_annual=0
             ORDER BY year DESC, quarter DESC LIMIT 16
         """, (sc,)).fetchall()
-        if not qtr_fin:
-            qtr_fin = conn.execute("""
-                SELECT year, quarter, revenue, operating_profit, net_income, eps
-                FROM financial_data
-                WHERE stock_code=? AND is_annual=0
-                ORDER BY year DESC, quarter DESC LIMIT 16
-            """, (sc,)).fetchall()
 
         # ── 분기 CF ───────────────────────────────────────────────────
-        qtr_cf = conn.execute("""
+        qtr_cf = conn.execute(f"""
             SELECT year, quarter, operating_cf, capex, depreciation
-            FROM cash_flow_data
-            WHERE stock_code=? AND is_annual=0 AND report_type='CFS'
+            FROM {preferred_period_source('cash_flow_data', 'c')} c
+            WHERE stock_code=? AND is_annual=0
             ORDER BY year DESC, quarter DESC LIMIT 16
         """, (sc,)).fetchall()
-        if not qtr_cf:
-            qtr_cf = conn.execute("""
-                SELECT year, quarter, operating_cf, capex, depreciation
-                FROM cash_flow_data
-                WHERE stock_code=? AND is_annual=0
-                ORDER BY year DESC, quarter DESC LIMIT 16
-            """, (sc,)).fetchall()
         qtr_cf_map = {(r["year"], r["quarter"]): r for r in qtr_cf}
 
         # ── 수주잔고 (분기, 백만원 단위 → 억원으로 변환) ─────────────────

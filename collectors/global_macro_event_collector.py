@@ -9,7 +9,7 @@ from __future__ import annotations
 from db_compat import connect_primary_db
 import logging
 import sqlite3
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 from config import IS_POSTGRES
 from pathlib import Path
@@ -56,6 +56,86 @@ EMPLOYMENT_2026 = [
     ("2026-11-06", "08:30", "US Employment Situation for October 2026", "US_UNEMPLOYMENT", 3),
     ("2026-12-04", "08:30", "US Employment Situation for November 2026", "US_UNEMPLOYMENT", 3),
 ]
+
+
+def _next_month(year: int, month: int) -> tuple[int, int]:
+    return (year + 1, 1) if month == 12 else (year, month + 1)
+
+
+def _nth_weekday(year: int, month: int, weekday: int, ordinal: int) -> date:
+    first = date(year, month, 1)
+    return first + timedelta(days=(weekday - first.weekday()) % 7 + (ordinal - 1) * 7)
+
+
+def rolling_estimated_events(today: date | None = None) -> list[tuple[str, str, str, str, str, int, str]]:
+    """Generate continuity rows for roughly the next six months.
+
+    BLS CPI/employment and FOMC meeting cadence follow the rules represented by
+    the fixed official constants above. Future exact dates are unavailable here,
+    so every generated row is explicitly marked as estimated.
+    """
+    today = today or date.today()
+    end = today + timedelta(days=183)
+    rows: list[tuple[str, str, str, str, str, int, str]] = []
+    year, month = today.year, today.month
+    for _ in range(8):
+        release_year, release_month = _next_month(year, month)
+        for event_day, event_time, name, code, source in (
+            (_nth_weekday(release_year, release_month, 2, 2), "08:30", f"US CPI release for {date(year, month, 1):%B %Y}", "US_CPI", "estimated_bls_cpi"),
+            (_nth_weekday(release_year, release_month, 4, 1), "08:30", f"US Employment Situation for {date(year, month, 1):%B %Y}", "US_UNEMPLOYMENT", "estimated_bls_employment"),
+        ):
+            if today <= event_day <= end:
+                rows.append((event_day.isoformat(), event_time, "US", name, code, 3, source))
+        year, month = release_year, release_month
+    cursor = date(today.year, today.month, 1)
+    for _ in range(8):
+        meeting = _nth_weekday(cursor.year, cursor.month, 2, 3)
+        if today <= meeting <= end:
+            rows.append((meeting.isoformat(), "14:00", "US", "FOMC rate decision (estimated)", "US_FED_RATE", 3, "estimated_fed_fomc"))
+        y, m = _next_month(*_next_month(cursor.year, cursor.month))
+        cursor = date(y, m, 1)
+    rows.extend(_rolling_asia_events(today, end))
+    return rows
+
+
+def _next_business_day(day: date) -> date:
+    while day.weekday() >= 5:
+        day += timedelta(days=1)
+    return day
+
+
+def _rolling_asia_events(today: date, end: date) -> list[tuple[str, str, str, str, str, int, str]]:
+    """Rule-based KR/CN release cadence (dates are estimates: weekend -> next business day; exact dates are not published
+    this far ahead). Every row carries an 'estimated_*' source and '(예상)' in the name so the UI never presents it as official."""
+    rows: list[tuple[str, str, str, str, str, int, str]] = []
+    year, month = today.year, today.month
+    for _ in range(8):
+        label = f"{year}년 {month}월"
+        nxt_year, nxt_month = _next_month(year, month)
+        specs = [
+            # (date, time, country, name, indicator, importance, source)
+            (_next_business_day(date(year, month, 1)), "09:00", "KR", f"한국 수출입 동향 — 전월({_prev_month_label(year, month)}) 확정 (예상)", "KR_EXPORT", 3, "estimated_motie_trade"),
+            (_next_business_day(date(year, month, 11)), "09:00", "KR", f"한국 {label} 1~10일 수출 (예상)", "KR_EXPORT", 2, "estimated_kcs_10day"),
+            (_next_business_day(date(year, month, 21)), "09:00", "KR", f"한국 {label} 1~20일 수출 (예상)", "KR_EXPORT", 2, "estimated_kcs_20day"),
+            (_next_business_day(date(year, month, 3)), "08:00", "KR", f"한국 소비자물가 — 전월({_prev_month_label(year, month)}) (예상)", "KR_CPI", 3, "estimated_kostat_cpi"),
+            (_next_business_day(date(year, month, 9)), "09:30", "CN", f"중국 소비자물가(CPI) — 전월({_prev_month_label(year, month)}) (예상)", "CN_CPI", 2, "estimated_nbs_cpi"),
+        ]
+        # Bank of Korea: 8 meetings a year (Jan, Feb, Apr, May, Jul, Aug, Oct, Nov), decided on a Thursday.
+        if month in (1, 2, 4, 5, 7, 8, 10, 11):
+            specs.append((_nth_weekday(year, month, 3, 4), "10:00", "KR", f"한국은행 금융통화위원회 기준금리 결정 (예상, {label})", "KR_BASE_RATE", 3, "estimated_bok_mpc"))
+        # NBS PMI is published on the last calendar day of the month.
+        last_day = date(nxt_year, nxt_month, 1) - timedelta(days=1)
+        specs.append((last_day, "09:30", "CN", f"중국 제조업 PMI(NBS) {label} (예상)", "CN_PMI_MFG", 3, "estimated_nbs_pmi"))
+        for event_day, event_time, country, name, code, importance, source in specs:
+            if today <= event_day <= end:
+                rows.append((event_day.isoformat(), event_time, country, name, code, importance, source))
+        year, month = nxt_year, nxt_month
+    return rows
+
+
+def _prev_month_label(year: int, month: int) -> str:
+    py, pm = (year - 1, 12) if month == 1 else (year, month - 1)
+    return f"{py}년 {pm}월"
 
 
 def _ensure_event_columns(conn: sqlite3.Connection) -> None:
@@ -178,6 +258,7 @@ def collect_global_macro_events() -> int:
         *[(d, t, "US", name, code, imp, "official_fed_fomc") for d, t, name, code, imp in FOMC_2026],
         *[(d, t, "US", name, code, imp, "official_bls_cpi") for d, t, name, code, imp in CPI_2026],
         *[(d, t, "US", name, code, imp, "official_bls_employment") for d, t, name, code, imp in EMPLOYMENT_2026],
+        *rolling_estimated_events(),
     ]
     for event_date, event_time, country, event_name, indicator_code, importance, source in events:
         total += _upsert_event(

@@ -209,16 +209,25 @@ def _save_index(conn, rows: list, bas_dd: str) -> int:
 # ─────────────────────────────────────────────
 # 이미 수집된 날짜
 # ─────────────────────────────────────────────
-def _collected_dates(conn) -> set:
-    """KRX로 충분히 수집된 날짜 (종목 수 500개 이상).
-    KIS 장중 수집은 watchlist 소수 종목만 저장하므로 임계값을 높게 설정.
-    """
-    rows = conn.execute("""
-        SELECT date, COUNT(*) AS cnt FROM price_history
-        WHERE stock_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'
-        GROUP BY date HAVING COUNT(*) >= 500
-    """).fetchall()
-    return {r[0] for r in rows}
+def _collected_dates(conn, start_date: str | None = None) -> set:
+    """Return stock-qualified dates that also have both domestic indices."""
+    date_filter = " AND date >= ?" if start_date else ""
+    params = (start_date,) if start_date else ()
+    stock_days = {
+        row[0] for row in conn.execute(f"""
+            SELECT date FROM price_history
+            WHERE stock_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'{date_filter}
+            GROUP BY date HAVING COUNT(*) >= 500
+        """, params).fetchall()
+    }
+    index_days = {
+        row[0] for row in conn.execute(f"""
+            SELECT date FROM price_history
+            WHERE stock_code IN ('^KS11', '^KQ11'){date_filter}
+            GROUP BY date HAVING COUNT(DISTINCT stock_code) = 2
+        """, params).fetchall()
+    }
+    return stock_days & index_days
 
 
 # ─────────────────────────────────────────────
@@ -253,7 +262,7 @@ def main():
     conn = connect_stock_db(timeout=60, wal=True)
 
     print("기존 수집 날짜 확인 중...", end=" ", flush=True)
-    collected = _collected_dates(conn)
+    collected = _collected_dates(conn, start)
     print(f"{len(collected)}일 보유")
 
     all_days    = _trading_days(start, end)

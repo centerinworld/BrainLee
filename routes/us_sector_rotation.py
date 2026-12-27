@@ -115,9 +115,13 @@ def _sector_breadth(conn, meta_sector: str, index_names: List[str]) -> Optional[
             SELECT ticker FROM us_stock_meta WHERE sector=? AND index_name IN ({ph})
         ),
         recent AS (
-            SELECT h.ticker, h.close, ROW_NUMBER() OVER (PARTITION BY h.ticker ORDER BY h.date DESC) AS rn
-            FROM us_price_history h JOIN tickers t ON t.ticker = h.ticker
-            WHERE h.close > 0
+            SELECT t.ticker, x.close, ROW_NUMBER() OVER (PARTITION BY t.ticker ORDER BY x.date DESC) AS rn
+            FROM tickers t
+            CROSS JOIN LATERAL (
+                SELECT h.close, h.date FROM us_price_history h
+                WHERE h.ticker = t.ticker AND h.close > 0
+                ORDER BY h.date DESC LIMIT 260
+            ) x
         ),
         last260 AS (SELECT * FROM recent WHERE rn <= 260),
         agg AS (
@@ -248,10 +252,14 @@ def _leader_picks_us(conn, sect_key: str, universe: str, top_n: int = 5) -> List
             WHERE sector=? AND index_name IN ({ph})
         ),
         recent AS (
-            SELECT h.ticker, h.close, h.volume, h.date,
-                   ROW_NUMBER() OVER (PARTITION BY h.ticker ORDER BY h.date DESC) AS rn
-            FROM us_price_history h JOIN tickers t ON t.ticker = h.ticker
-            WHERE h.close > 0
+            SELECT t.ticker, x.close, x.volume, x.date,
+                   ROW_NUMBER() OVER (PARTITION BY t.ticker ORDER BY x.date DESC) AS rn
+            FROM tickers t
+            CROSS JOIN LATERAL (
+                SELECT h.close, h.volume, h.date FROM us_price_history h
+                WHERE h.ticker = t.ticker AND h.close > 0
+                ORDER BY h.date DESC LIMIT 260
+            ) x
         ),
         last260 AS (SELECT * FROM recent WHERE rn <= 260),
         agg AS (
@@ -318,6 +326,19 @@ def _leader_picks_us(conn, sect_key: str, universe: str, top_n: int = 5) -> List
 def _leadership_payload(universe: str) -> Dict:
     conn = _conn()
     try:
+        # The first calculation can be slow, but the response must still expose
+        # the actual data watermark instead of rendering an unknown date.
+        # Use only dates from the requested universe and its benchmark; unrelated
+        # symbols must not advance the displayed watermark.
+        index_names = INDEX_FILTER[universe]
+        index_literals = ", ".join(repr(name) for name in index_names)
+        benchmark = BENCHMARK[universe]
+        as_of_row = conn.execute(
+            "SELECT MAX(date) AS as_of FROM us_price_history "
+            "WHERE close > 0 AND (ticker = " + repr(benchmark) + " OR ticker IN "
+            "(SELECT ticker FROM us_stock_meta WHERE index_name IN (" + index_literals + ")))"
+        ).fetchone()
+        as_of = as_of_row["as_of"] if as_of_row and as_of_row["as_of"] else None
         sectors = []
         for sect_key in SECTOR_ETF:
             score_row = _score_sector_us(conn, sect_key, universe)
@@ -341,7 +362,7 @@ def _leadership_payload(universe: str) -> Dict:
                 "sectors": len(sectors),
             },
             "sectors": sectors,
-            "meta": {"as_of": None, "computed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "meta": {"as_of": as_of, "computed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                       "market_status_label": f"미국({'S&P500' if universe=='sp500' else '나스닥'}) · 가격·거래량 기반 RS 로테이션"},
         }
     finally:

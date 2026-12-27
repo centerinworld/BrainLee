@@ -353,20 +353,24 @@ def get_portfolio(db: Session = Depends(get_db)):
 
             # 최신가·수급·추세 계산에 필요한 270행을 한 번만 조회한다.
             q_history = f"""
-                WITH ranked AS (
-                    SELECT stock_code, date, close, volume,
-                           inst_net_buy, frn_net_buy,
-                           inst_net_buy_amt, frn_net_buy_amt,
-                           ROW_NUMBER() OVER (PARTITION BY stock_code ORDER BY date DESC) AS rn
-                    FROM price_history
-                    WHERE stock_code IN ({ph}) AND close > 0
+                WITH requested(code) AS (
+                    VALUES {",".join("(?)" for _ in _query_codes)}
                 )
-                SELECT stock_code, date, close, volume,
+                SELECT requested.code AS stock_code, date, close, volume,
                        inst_net_buy, frn_net_buy,
-                       inst_net_buy_amt, frn_net_buy_amt, rn
-                FROM ranked
-                WHERE rn <= 270
-                ORDER BY stock_code, rn
+                       inst_net_buy_amt, frn_net_buy_amt,
+                       ROW_NUMBER() OVER (PARTITION BY requested.code ORDER BY date DESC) AS rn
+                FROM requested
+                CROSS JOIN LATERAL (
+                    SELECT date, close, volume,
+                           inst_net_buy, frn_net_buy,
+                           inst_net_buy_amt, frn_net_buy_amt
+                    FROM price_history
+                    WHERE stock_code = requested.code AND close > 0
+                    ORDER BY date DESC
+                    LIMIT 270
+                ) AS history
+                ORDER BY requested.code, rn
             """
             rows = conn.execute(q_history, _query_codes).fetchall()
             for r in rows:

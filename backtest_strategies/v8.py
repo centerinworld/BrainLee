@@ -292,6 +292,23 @@ def _run_backtest_v8(conn, warmup_start, start_date, end_date, sim_dates,
     date_idx = {sc: {dt: idx for idx, dt in enumerate(d['dates'])}
                 for sc, d in stock_data.items()}
 
+    def _mark_positions(day: str) -> float:
+        """Mark held positions at the latest known close on or before ``day``.
+
+        A suspended stock can have no row on a market date. Treating that
+        missing row as price zero creates artificial near-100% drawdowns and
+        distorts cash/equity metrics. Carrying the last observed close is
+        conservative and avoids using a future quote; delisting/break handling
+        still liquidates through the existing explicit paths.
+        """
+        marked = 0.0
+        for sc, pos in positions.items():
+            dates = stock_data[sc]['dates']
+            idx = bisect.bisect_right(dates, day) - 1
+            if idx >= 0:
+                marked += stock_data[sc]['prices'][idx] * pos['qty']
+        return marked
+
     def _close_now(sc, pos, i, price, reason, day_):
         """조정 단위 `price`로 즉시 청산(단절·폐지 처리)."""
         nonlocal cash, v8_pending_sells
@@ -655,10 +672,7 @@ def _run_backtest_v8(conn, warmup_start, start_date, end_date, sim_dates,
 
         # 시장 필터 (하락장 매수 금지)
         if market_bullish and not market_bullish.get(day, True):
-            marked = sum(
-                stock_data[sc]['prices'][date_idx[sc][day]] * pos['qty']
-                for sc, pos in positions.items() if day in date_idx.get(sc, {})
-            )
+            marked = _mark_positions(day)
             equity_curve.append({'date': day, 'equity': round(cash + marked)})
             continue
 
@@ -721,10 +735,7 @@ def _run_backtest_v8(conn, warmup_start, start_date, end_date, sim_dates,
                 financial_provenance.append(provenance)
 
         # 에쿼티 커브 (현금원장 기준)
-        marked = sum(
-            stock_data[sc]['prices'][date_idx[sc][day]] * pos['qty']
-            for sc, pos in positions.items() if day in date_idx.get(sc, {})
-        )
+        marked = _mark_positions(day)
         equity_curve.append({'date': day, 'equity': round(cash + marked)})
 
     # 기간 종료 강제 청산

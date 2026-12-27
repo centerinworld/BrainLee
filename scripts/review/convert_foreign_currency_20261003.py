@@ -5,7 +5,8 @@ FnGuide 환산 규칙(캡처 역산으로 확인, ECOS 731Y001 매매기준율�
   손익(매출·영업이익·순이익)        = 기간 평균 매매기준율(연간=연평균, 분기=분기 평균)
   재무상태표·현금흐름(누적 칸)      = 기말 매매기준율(기간 마지막 영업일)
   분기 3개월 현금흐름(*_q)·D&A      = 기말 매매기준율(분기 CF 환율은 FnGuide로 아직 미검증 — 리포트에 표시)
-대상: stock_collection_config fs_quirk:reporting_currency ∈ {USD, CNY} 종목(결산 12월). JPY·'?'(결산월 상이)는 보류.
+대상: stock_collection_config fs_quirk:reporting_currency가 정확히 USD/CNY인 종목만.
+      환산완료·부분 환산·JPY/GBP 등 known-but-unsupported·unknown/missing/ambiguous 값은 동적 가드로 보류한다.
 행·항목마다 DART 원통화 값과 FnGuide 원화 값이 섞여 있어, 값마다 '원통화인지'를 크기로 판별한다:
   기준 크기 = 같은 종목·항목의 DART 원문(원통화) |값| 중앙값. 비율 r=|값|/기준 이 √환율 미만이면 원통화, 이상이면 이미 원화.
   애매(√환율/4~×4)하면 같은 행의 다른 항목 판정 다수결. 그래도 모르면 건드리지 않고 리포트.
@@ -24,7 +25,13 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "scripts" / "review"))
 from db_compat import connect_primary_db  # noqa: E402
+from reporting_currency_guard import (  # noqa: E402
+    conversion_held_codes,
+    decisions_from_connection,
+    summary_line,
+)
 
 OUT = ROOT / "research_outputs" / "financial_rereview_20261002"
 FX = Path("/Volumes/Realtek_NVME/stock_dashboard/data_raw/ecos_fx/731Y001_daily.json")
@@ -35,8 +42,6 @@ CFQ_F = ["operating_cf_q", "investing_cf_q", "financing_cf_q", "capex_q", "depre
 DART_KEY = {"revenue": "revenue", "operating_profit": "operating_profit", "net_income": "ni_parent", "total_assets": "total_assets",
             "total_liabilities": "total_liabilities", "total_equity": "equity_parent", "operating_cf": "ocf", "investing_cf": "icf",
             "financing_cf": "fcf", "capex": "capex"}
-# 결산월·통화가 확인되지 않아 보류(연도마다 3~8% 어긋남): 씨케이에이치, 프레스티지바이오파마
-HOLD = {"900120", "950210"}
 QEND = {1: "03-31", 2: "06-30", 3: "09-30", 4: "12-31"}
 QSTART = {1: "01-01", 2: "04-01", 3: "07-01", 4: "10-01"}
 
@@ -65,10 +70,14 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--apply", action="store_true")
     a = ap.parse_args()
-    fx = rates()
     conn = connect_primary_db(timeout=600, readonly=not a.apply)
-    tgt = {r[0]: r[1] for r in conn.execute("SELECT stock_code, config_value FROM stock_collection_config "
-                                            "WHERE config_key='fs_quirk:reporting_currency' AND config_value IN ('USD','CNY')").fetchall()}
+    decisions = decisions_from_connection(conn)
+    print(summary_line(decisions))
+    tgt = {code: decision.currency for code, decision in decisions.items() if decision.conversion_allowed}
+    if not tgt:
+        print("환산 대상 0종목 — 보고통화 가드 보류", len(conversion_held_codes(decisions)))
+        return
+    fx = rates()
     # 기준 크기: DART 원문(원통화)
     ref = collections.defaultdict(list)
     for fn in ("dart_cf_full.jsonl", "dart_cf_2016_2022.jsonl"):
@@ -90,8 +99,6 @@ def main():
                        "depreciation_amortization": "capex"}.get(f, f.replace("_q", ""))
                 if (code, alt) in refm:
                     refm[(code, f)] = refm[(code, alt)] * (0.2 if f in ("cash", "cash_end", "capital_stock") else 1)
-    for code in HOLD:
-        tgt.pop(code, None)
     ph = ",".join("?" * len(tgt))
     # 연도별 통화 선택: FnGuide 연간 자산총계와 원통화 자산총계 비율로 USD/CNY 중 맞는 쪽(둘 다 아니면 그 연도 제외)
     fg_ta = {(r[0], r[1]): r[2] for r in map(tuple, conn.execute(f"""SELECT DISTINCT ON (stock_code, year) stock_code, year, total_assets

@@ -20,7 +20,7 @@ import re
 import sys
 from pathlib import Path
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Optional
 
 if __package__ in (None, ""):
@@ -28,12 +28,18 @@ if __package__ in (None, ""):
 
 from db_utils import connect_stock_db
 import config
-from dart_key_manager import get_dart_api_keys
+from dart_key_manager import get_dart_api_keys, select_dart_keys
+from api_rate_limiter import api_limiter
 
 logger = logging.getLogger(__name__)
 
-PARSER_VERSION = "backlog_v3"
+PARSER_VERSION = "backlog_v4"  # 2026-10-17: C15 파서 개선
 MIN_OPERATIONAL_CONFIDENCE = 0.95
+# 2026-11-08: this collector is a weekly enrichment job, not an unlimited
+# historical backfill.  The scheduler passes this cap explicitly as well.
+DART_BACKLOG_DAILY_CALL_LIMIT = 5_000
+BACKLOG_RECOLLECT_PLAN_VERSION = "backlog_recollect_plan_v1"
+BACKLOG_RECOLLECT_BATCH_CAP = 200
 
 # dart_contract_collector의 검증된 문서 fetch 로직 재사용
 import collectors.dart_contract_collector as _dcc
@@ -41,6 +47,8 @@ import io, zipfile, requests as _requests
 
 # 수주잔고는 문서 깊숙한 곳에 위치 → 8000자 제한 해제, 최대 300000자 사용
 _DOC_MAX_CHARS = 300_000
+_DOC_KEY_CURSOR = 0
+_LIST_KEY_CURSOR = 0
 
 
 def _decode_dart_bytes(raw: bytes) -> str:
@@ -107,14 +115,224 @@ def _fetch_document_full(rcept_no: str, api_key: str) -> str:
         return ""
 
 
-def _fetch_document_with_key_rotation(rcept_no: str) -> str:
-    """3-key 라운드로빈으로 전체 문서(최대 300000자) 취득."""
-    keys = get_dart_api_keys()
+def _is_periodic_reporting_window(day: date) -> bool:
+    """Return whether a periodic-report deadline window is active."""
+    for month, end_day, deadline_days in ((3, 31, 45), (6, 30, 45), (9, 30, 45), (12, 31, 90)):
+        year = day.year if month != 12 or day.month >= 12 else day.year - 1
+        end = date(year, month, end_day)
+        delta = (day - end).days
+        if 0 <= delta <= deadline_days:
+            return True
+    return False
+
+
+def _disclosure_index_needs_refresh(
+    last_loaded_at: datetime | None,
+    periodic_rows_in_window: int,
+    now: datetime | None = None,
+) -> bool:
+    """Decide whether the local disclosure index needs a bounded list refresh."""
+    current = now or datetime.now()
+    if last_loaded_at is None or current - last_loaded_at > timedelta(hours=36):
+        return True
+    return _is_periodic_reporting_window(current.date()) and periodic_rows_in_window == 0
+
+
+@dataclass
+class DartCallBudget:
+    """Count limiter-approved HTTP attempts for one backlog run."""
+
+    limit: int | None = DART_BACKLOG_DAILY_CALL_LIMIT
+    list_calls: int = 0
+    document_calls: int = 0
+
+    @property
+    def total_calls(self) -> int:
+        return self.list_calls + self.document_calls
+
+    @property
+    def exhausted(self) -> bool:
+        # The configured threshold is a guard band: stop before issuing the
+        # threshold-th call, so a 5,000-call cap executes at most 4,999 calls.
+        return self.limit is not None and self.total_calls + 1 >= int(self.limit)
+
+    def reserve(self, kind: str) -> bool:
+        # The limit is a maximum number of actual attempts.  The next attempt
+        # is refused once the cap has already been consumed.
+        if self.limit is not None and self.total_calls + 1 >= int(self.limit):
+            return False
+        if kind == "list":
+            self.list_calls += 1
+        elif kind == "document":
+            self.document_calls += 1
+        else:
+            raise ValueError(f"unknown DART call kind: {kind}")
+        return True
+
+
+def _fetch_dart_list_page(
+    params: dict,
+    call_budget: DartCallBudget,
+    quota_keys: list[str] | None = None,
+) -> dict | None:
+    """Fetch one OpenDART list page, counting each key-rotation attempt."""
+    global _LIST_KEY_CURSOR
+    all_keys = get_dart_api_keys()
+    wanted = quota_keys or [f"KEY{i}" for i in range(1, len(all_keys) + 1)]
+    keys = select_dart_keys(all_keys, wanted)
+    labels = [f"KEY{i}" for i in range(1, len(all_keys) + 1) if f"KEY{i}" in {x.upper() for x in wanted}]
+    if not keys:
+        return None
+    start = _LIST_KEY_CURSOR % len(keys)
+    _LIST_KEY_CURSOR += 1
+    order = list(range(start, len(keys))) + list(range(0, start))
+    for idx in order:
+        label = labels[idx]
+        if not api_limiter.wait("DART", quota_key=label, caller="dart_backlog_list_fetcher"):
+            continue
+        if not call_budget.reserve("list"):
+            return None
+        request_params = dict(params)
+        request_params["crtfc_key"] = keys[idx]
+        try:
+            response = _requests.get(
+                "https://opendart.fss.or.kr/api/list.json",
+                params=request_params,
+                timeout=30,
+            )
+            response.raise_for_status()
+            payload = response.json()
+        except Exception:
+            continue
+        if str(payload.get("status", "")) == "000":
+            return payload
+        if str(payload.get("status", "")) not in {"020", "800"}:
+            return None
+    return None
+
+
+def _refresh_dart_disclosure_index_if_stale(
+    conn,
+    call_budget: DartCallBudget,
+    now: datetime | None = None,
+    lookback_days: int = 5,
+) -> dict:
+    """Refresh periodic disclosures only when the local index is stale."""
+    current = now or datetime.now()
+    row = conn.execute(
+        "SELECT MAX(fetched_at), MAX(rcept_dt) FROM dart_disclosures"
+    ).fetchone()
+    last_loaded_at = None
+    if row and row[0]:
+        try:
+            last_loaded_at = datetime.fromisoformat(str(row[0]).replace("Z", "+00:00")).replace(tzinfo=None)
+        except ValueError:
+            last_loaded_at = None
+    periodic_rows = conn.execute(
+        "SELECT COUNT(*) FROM dart_disclosures "
+        "WHERE rcept_dt >= ? AND (report_nm LIKE '%사업보고서%' "
+        "OR report_nm LIKE '%반기보고서%' OR report_nm LIKE '%분기보고서%')",
+        ((current.date() - timedelta(days=lookback_days)).isoformat(),),
+    ).fetchone()[0]
+    if not _disclosure_index_needs_refresh(last_loaded_at, int(periodic_rows), current):
+        return {
+            "refreshed": False,
+            "last_loaded_at": row[0] if row else None,
+            "refresh_calls": 0,
+            "new_rcepts": 0,
+        }
+
+    start = current.date() - timedelta(days=lookback_days)
+    if row and row[1]:
+        try:
+            start = min(start, date.fromisoformat(str(row[1])[:10]))
+        except ValueError:
+            pass
+    page_no = 1
+    new_rcepts = 0
+    list_calls_before = call_budget.list_calls
+    while True:
+        payload = _fetch_dart_list_page(
+            {
+                "bgn_de": start.strftime("%Y%m%d"),
+                "end_de": current.date().strftime("%Y%m%d"),
+                "page_no": page_no,
+                "page_count": 100,
+            },
+            call_budget,
+        )
+        if payload is None:
+            break
+        items = [
+            item for item in (payload.get("list") or [])
+            if any(token in str(item.get("report_nm") or "") for token in ("사업보고서", "반기보고서", "분기보고서"))
+        ]
+        for item in items:
+            stock_code = str(item.get("stock_code") or "").zfill(6)
+            rcept_no = str(item.get("rcept_no") or "")
+            if not stock_code.isdigit() or len(stock_code) != 6 or not rcept_no:
+                continue
+            before = conn.execute(
+                "SELECT 1 FROM dart_disclosures WHERE stock_code=? AND rcept_no=?",
+                (stock_code, rcept_no),
+            ).fetchone()
+            conn.execute(
+                "INSERT INTO dart_disclosures "
+                "(stock_code,rcept_no,rcept_dt,report_nm,flr_nm,corp_name,dart_url,fetched_at) "
+                "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(stock_code,rcept_no) DO NOTHING",
+                (
+                    stock_code, rcept_no, str(item.get("rcept_dt") or ""),
+                    str(item.get("report_nm") or ""), str(item.get("flr_nm") or ""),
+                    str(item.get("corp_name") or ""),
+                    f"https://dart.fss.or.kr/dsaf001/main.do?rcpNo={rcept_no}",
+                    current.isoformat(timespec="seconds"),
+                ),
+            )
+            if before is None:
+                new_rcepts += 1
+        total_count = int(payload.get("total_count") or len(payload.get("list") or []))
+        if page_no * 100 >= total_count or not payload.get("list"):
+            break
+        if call_budget.exhausted:
+            break
+        page_no += 1
+    conn.commit()
+    return {
+        "refreshed": True,
+        "last_loaded_at": row[0] if row else None,
+        "refresh_calls": call_budget.list_calls - list_calls_before,
+        "new_rcepts": new_rcepts,
+    }
+
+
+def _fetch_document_with_key_rotation(
+    rcept_no: str,
+    quota_keys: list[str] | None = None,
+    call_budget: DartCallBudget | None = None,
+) -> str:
+    """역할 풀 안에서 문서를 취득하고 실제 키 bucket을 limiter에 기록한다."""
+    global _DOC_KEY_CURSOR
+    all_keys = get_dart_api_keys()
+    wanted = quota_keys or [f"KEY{i}" for i in range(1, len(all_keys) + 1)]
+    keys = select_dart_keys(all_keys, wanted)
+    labels = [f"KEY{i}" for i in range(1, len(all_keys) + 1) if f"KEY{i}" in {x.upper() for x in wanted}]
     tried = set()
-    for k in keys:
+    if keys:
+        start = _DOC_KEY_CURSOR % len(keys)
+        _DOC_KEY_CURSOR += 1
+        order = list(range(start, len(keys))) + list(range(0, start))
+    else:
+        order = []
+    for idx in order:
+        k = keys[idx]
         if not k or k in tried:
             continue
         tried.add(k)
+        label = labels[idx]
+        if not api_limiter.wait("DART", quota_key=label, caller="dart_document_fetcher"):
+            continue
+        if call_budget is not None and not call_budget.reserve("document"):
+            return ""
         txt = _fetch_document_full(rcept_no, k)
         if txt == "020" or txt.startswith("020") or "사용한도" in txt[:80]:
             continue  # 한도 초과 → 다음 키
@@ -130,6 +348,10 @@ class BacklogMetric:
     backlog_amount_krw: Optional[float] = None
     backlog_confidence: float = 0.0
     source_excerpt: str = ""
+    # Policy B: contract balances are evidence, but are not order backlog.
+    # This is deliberately carried in-memory first; persistence/projection
+    # requires an explicit migration and approval.
+    source_kind: str = "unknown"
 
 
 def _ensure_table() -> None:
@@ -335,6 +557,14 @@ def _is_derivative_context(t: str, pos: int) -> bool:
 
 def _is_false_contract_balance_context(t: str, pos: int, matched_text: str) -> bool:
     """Reject generic contract balances that are not order backlog."""
+    # 무형자산 명세표의 "계약잔고" (취득원가·상각 변동표) — 고객관계·영업권 등 컨텍스트
+    # 2026-10-17: 093230(마이크로소프트)/104540 등에서 무형자산 명세의 "계약잔고" 행이
+    # 수주잔고로 오인식되는 false positive 확인 — 영업권/고객관계가 같은 문맥에 있으면 제외.
+    if re.search(r"수주잔고|수주\s*잔고", matched_text, re.IGNORECASE):
+        ctx_intangible = t[max(0, pos - 300):pos + 500]
+        if re.search(r"영업권|고객관계|특허권|개발비|무형자산\s*(?:명세|합계|취득|상각)", ctx_intangible):
+            if re.search(r"(?:취득원가|기초|기말|상각)\s*[-\d,()]", ctx_intangible):
+                return True
     if not re.search(r"계약\s*잔액", matched_text, re.IGNORECASE):
         return False
     context = t[max(0, pos - 260):pos + 320]
@@ -378,16 +608,59 @@ def _extract_backlog(text: str) -> BacklogMetric:
     - 채택한 숫자가 원문 발췌에 없으면 신뢰도를 0.5 이하로 낮춘다(합산값일 수도 있어 버리지는 않음).
     """
     m = _extract_backlog_raw(text)
+    m.source_kind = classify_backlog_source(m.source_excerpt)
     if m.backlog_amount is None:
         return m
     exc = m.source_excerpt or ""
     if _FX_UNIT.search(exc) and not _KRW_UNIT.search(exc):
-        return BacklogMetric(source_excerpt=exc)
+        # Preserve the policy classification even though the amount is held
+        # because no KRW conversion basis is available.
+        return BacklogMetric(source_excerpt=exc, source_kind=m.source_kind)
     amt = m.backlog_amount
     shown = {f"{amt:,.0f}", f"{amt:.0f}"}
     if amt and not any(x in exc for x in shown):
         m.backlog_confidence = min(m.backlog_confidence, 0.5)
     return m
+
+
+def classify_backlog_source(source_excerpt: str) -> str:
+    """Classify evidence without deciding whether it is operational backlog.
+
+    Policy B keeps a contract balance visible as a separate source.  A mixed
+    excerpt is intentionally held for review because the flattened DART text
+    alone cannot prove which number belongs to which table.
+    """
+    text = _normalize_ws(source_excerpt)
+    if not text:
+        return "unknown"
+    # Contract assets/liabilities are accounting balances, not order backlog.
+    # Check them before the generic 계약잔액 rule because the latter is often
+    # present in the same flattened filing excerpt.
+    if re.search(r"계약\s*(?:부채|자산)|계약부채\s*잔액|계약자산\s*잔액", text, re.IGNORECASE):
+        return "contract_liability"
+    # Construction/shipbuilding contract balances are a separate policy
+    # bucket: they may be economically equivalent to backlog, but that is a
+    # decision rather than a parser fact.
+    if re.search(
+        r"(?:공사|건설|조선|해양|플랜트|설치)\s*계약\s*(?:잔액|잔고)|"
+        r"기말\s*(?:공사|건설|조선|해양|플랜트|설치)\s*계약\s*(?:잔액|잔고)",
+        text,
+        re.IGNORECASE,
+    ):
+        return "construction_contract_balance"
+    has_contract = bool(re.search(r"계약\s*(?:잔액|잔고)|기말\s*계약\s*(?:잔액|잔고)", text, re.IGNORECASE))
+    has_order = bool(re.search(
+        r"수주\s*(?:잔고|잔액|금액)|미착공\s*수주잔고|공사\s*(?:잔고|잔액)|용역\s*(?:잔고|잔액)|order\s*backlog|backlog",
+        text,
+        re.IGNORECASE,
+    ))
+    if has_contract and has_order:
+        return "mixed_review"
+    if has_contract:
+        return "contract_balance"
+    if has_order:
+        return "order_backlog"
+    return "unknown"
 
 
 def _extract_backlog_raw(text: str) -> BacklogMetric:
@@ -412,6 +685,24 @@ def _extract_backlog_raw(text: str) -> BacklogMetric:
 
     cands: list[tuple[float, str, float, str]] = []
 
+    def revenue_recognition_context(pos: int) -> bool:
+        """Reject IFRS 15 revenue tables that reuse contract/backlog labels."""
+        # The real backlog table can be followed by an IFRS 15 revenue table in
+        # the same flattened filing text.  Looking both forward and backward
+        # made the later table poison an earlier, valid backlog match.  Revenue
+        # context is directional: it must begin before the candidate.
+        prefix = t[max(0, pos - 1500):pos + 1]
+        revenue_markers = list(re.finditer(r"고객과의\s*계약에서\s*생기는\s*수익|기간에\s*걸쳐\s*인식", prefix))
+        if revenue_markers:
+            # Accounting-policy prose may precede a legitimate backlog table.
+            # Reject only when no backlog header starts after the last marker.
+            after_last_marker = prefix[revenue_markers[-1].end():]
+            if not re.search(r"수주\s*잔고|수주총액|기납품액", after_last_marker):
+                return True
+        # 수익인식액 alone is valid in the canonical backlog 3-column header;
+        # reject it only when the surrounding table is clearly a revenue table.
+        return bool(re.search(r"수익인식액", prefix) and re.search(r"제품\s*및\s*상품|임대|매출액|한\s*시점에\s*인식", prefix))
+
     # ⚠️ 2026-07-19: "합계 NUMBER" 명시적 총계 우선탐색을 시도했으나 철회함 — "합계"는
     # 파생상품/이자율스왑 등 수주잔고와 무관한 표에도 매우 흔히 등장해(SK오션플랜트 100090
     # 실측 중 이자율스왑 헤지테이블의 "합 계 5,754,804"를 오채택, derivative-context 30자
@@ -420,6 +711,8 @@ def _extract_backlog_raw(text: str) -> BacklogMetric:
 
     for p in patterns:
         for m in re.finditer(p, t, re.IGNORECASE):
+            if revenue_recognition_context(m.start()):
+                continue
             if _is_derivative_context(t, m.start()):
                 continue
             if _is_false_contract_balance_context(t, m.start(), m.group(0)):
@@ -444,6 +737,8 @@ def _extract_backlog_raw(text: str) -> BacklogMetric:
     # 89,093,027백만원(89.09조원, 합계열)으로 정상화 확인.
     end_kw_pat = r"기말[^\d가-힣]{0,10}(?:" + kw_group + r")|(?:" + kw_group + r")[^\d가-힣]{0,10}기말"
     for em in re.finditer(end_kw_pat, t, re.IGNORECASE):
+        if revenue_recognition_context(em.start()):
+            continue
         if _is_derivative_context(t, em.start()):
             continue
         row_window = t[em.end():em.end() + 150]
@@ -476,6 +771,8 @@ def _extract_backlog_raw(text: str) -> BacklogMetric:
     # 섞이지 않음. 단위는 키워드 바로 뒤 "(단위 : 천원)"에서 추출(기존 코드는 키워드 앞쪽만
     # 봐서 항상 실패했음).
     for km in re.finditer(kw_group, t, re.IGNORECASE):
+        if revenue_recognition_context(km.start()):
+            continue
         if _is_derivative_context(t, km.start()):
             continue
         window_full = t[km.end():km.end() + 1200]
@@ -490,7 +787,10 @@ def _extract_backlog_raw(text: str) -> BacklogMetric:
         # 항상 "원"으로 묵인 처리되어 29.52조원이 295.2억원으로(10만분의 1) 축소되는 버그 확인
         # — _find_unit_nearby()로 교체(역방향 우선 탐색).
         unit = _find_unit_nearby(t, km.start())
-        if "기초" in window and "기말" in window:
+        # 2026-10-17: "기초계약잔액"에서 "계약잔액" 부분이 km이 될 때 "기초"가 km 앞에 붙어
+        # window 밖에 있는 경우 처리 — km 앞 10자에도 "기초" 확인.
+        has_pre_start = "기초" in t[max(0, km.start()-10):km.start()+5]
+        if ("기초" in window or has_pre_start) and "기말" in window:
             total_row = re.search(r"합\s*계\s+", window)
             if total_row:
                 total_tail = window[total_row.end():]
@@ -531,6 +831,8 @@ def _extract_backlog_raw(text: str) -> BacklogMetric:
     # 순서대로 추출). 헤더 뒤 첫 데이터행에서 마지막(3번째 유효) 숫자가 수주잔고 열.
     header_pat = r"수주총액[^\d가-힣]{0,15}매출인식액[^\d가-힣]{0,15}수주잔고"
     for hm in re.finditer(header_pat, t, re.IGNORECASE):
+        if revenue_recognition_context(hm.start()):
+            continue
         row_window = t[hm.end():hm.end() + 200]
         stop_m = re.search(r"\d+\.\s*[가-힣]{2,}", row_window)  # 다음 번호항목(예: "27. 비용의") 전까지
         row = row_window[:stop_m.start()] if stop_m else row_window
@@ -557,6 +859,14 @@ def _extract_backlog_raw(text: str) -> BacklogMetric:
         r".{0,100}?수량\s*금액(?:\s*수량\s*금액){2,4}"
     )
     for hm in re.finditer(quantity_header_pat, t, re.IGNORECASE):
+        # The candidate starts at "수주잔고", so the preceding header carries
+        # the evidence that this is a genuine backlog table even when an
+        # accounting-policy sentence appears immediately before the table.
+        preceding_header = t[max(0, hm.start() - 140):hm.start()]
+        if revenue_recognition_context(hm.start()) and not re.search(
+            r"수주총액.{0,40}기납품액", preceding_header
+        ):
+            continue
         table_window = _bounded_table_window(t, hm.end())
         total_m = re.search(
             r"합\s*계\s+(.{1,300}?)(?=\s*(?:주석|주\s*[)1-9]|※|\(\*|\*\s*수주|\[)|$)",
@@ -587,6 +897,34 @@ def _extract_backlog_raw(text: str) -> BacklogMetric:
         conf = 0.96 if _has_explicit_unit_nearby(t, hm.start()) else 0.55
         cands.append((krw, unit, conf, excerpt, _period_tier(t, hm.end()), True))
 
+    # Some flattened filings place the final table boundary immediately after
+    # the last total row, so the strict footnote-aware branch above can lose
+    # every number. A repeated quantity/amount header plus an explicit total
+    # is a safe, narrowly-scoped recovery for that normal backlog shape.
+    if not cands:
+        for hm in re.finditer(quantity_header_pat, t, re.IGNORECASE):
+            preceding_header = t[max(0, hm.start() - 140):hm.start()]
+            if revenue_recognition_context(hm.start()) and not re.search(
+                r"수주총액.{0,40}기납품액", preceding_header
+            ):
+                continue
+            table_window = _bounded_table_window(t, hm.end())
+            total_m = re.search(r"합\s*계\s+(.{1,300})$", table_window)
+            if not total_m:
+                continue
+            numbers = [
+                nm for nm in re.finditer(r"-?[\d,]+(?:\.\d+)?", total_m.group(1))
+                if _parse_num(nm.group(0)) is not None
+            ]
+            if len(numbers) < 2:
+                continue
+            raw_v = _parse_num(numbers[-1].group(0))
+            unit = _find_unit_nearby(t, hm.start())
+            krw = _korean_to_krw(raw_v, unit) if raw_v is not None else None
+            if krw is not None:
+                cands.append((krw, unit, 0.55, t[max(0, hm.start()-120):hm.end()+total_m.end()], _period_tier(t, hm.end()), True))
+                break
+
     # 1-f) "품목 수주총액 기납품액 수주잔고" 3열 표(1-d와 동일 구조, "매출인식액" 대신
     # "기납품액" 용어 사용 — 2026-09-06 신규: 낮은신뢰도(confidence<0.5) 전수 재검토 중
     # 발견, 표본 다수(079370/197140 등)에서 "수주총액/기납품액/수주잔고" 헤더 뒤 첫
@@ -594,25 +932,38 @@ def _extract_backlog_raw(text: str) -> BacklogMetric:
     # 1-d와 동일하게 첫 데이터행의 3번째 유효 숫자를 사용.
     # 2026-09-06: 건설업계 변형 헤더("기본도급액/완성공사액/계약잔액",
     # "수주총액/완성공사액/계약잔액")도 동일 3열 구조 — 백로그 미해결분 재조사 중 발견.
+    # 2026-10-17: "수주금액/기납품액/수주잔고" 헤더(건별표 발주처형) 추가.
+    # 괄호 부연 "(계약금액)" 같은 것이 헤더 열 사이에 오는 경우를 허용하도록 .{0,30}? 사용.
     header_pat2 = (
-        r"(?:수주총액|기본도급액)(?:\(주\d+\))?[^\d가-힣]{0,15}"
-        r"(?:기납품액|완성공사액|완성계약액)[^\d가-힣]{0,15}(?:수주잔고|계약잔액)"
+        r"(?:수주총액|기본도급액|수주금액)(?:\([^)]{0,20}\))?.{0,30}?"
+        r"(?:기납품액|완성공사액|완성계약액).{0,20}?(?:수주잔고|계약잔액)"
     )
     for hm in re.finditer(header_pat2, t, re.IGNORECASE):
+        if revenue_recognition_context(hm.start()):
+            continue
         if _is_derivative_context(t, hm.start()):
             continue
         # 다수 공사건이 나열되고 끝에 "합계"행이 있는 표는 합계행이 더 정확 —
         # 넓은 창에서 먼저 합계행을 찾고, 없으면 기존처럼 첫 데이터행을 쓴다.
         wide_window = t[hm.end():hm.end() + 4000]
+        # A revenue-recognition table may follow the valid backlog table in
+        # flattened text and contain another "합계". Keep total-row search
+        # inside the backlog table boundary.
+        revenue_boundary = re.search(r"고객과의\s*계약에서\s*생기는\s*수익|수익인식액", wide_window)
+        if revenue_boundary:
+            wide_window = wide_window[:revenue_boundary.start()]
         total_m = re.search(r"합\s*계\s+(.{1,300}?)(?=\s*(?:주석|주\s*[)1-9]|※|\(\*|\[)|$)", wide_window)
         if total_m:
             total_row_nodate = re.sub(
                 r"\d{4}\.\d{1,2}(?:\.\d{1,2})?\s*~?\s*(?:\d{4}\.\d{1,2}(?:\.\d{1,2})?)?", " ",
                 total_m.group(1))
-            tot_nums = [nm for nm in re.finditer(r"-?\d{1,3}(?:,\d{3})+(?:\.\d+)?", total_row_nodate)
-                        if _parse_num(nm.group(0)) is not None]
+            # 2026-10-17: 콤마있는숫자만 아니라 3자리 이하도 허용(합계가 수백/수천 단위일 때)
+            tot_nums = [nm for nm in re.finditer(r"-?\d+(?:,\d{3})*(?:\.\d+)?", total_row_nodate)
+                        if _parse_num(nm.group(0)) is not None and not nm.group(0).replace("-","").isdigit() or (
+                            nm.group(0).replace("-","").isdigit() and len(nm.group(0).replace("-","")) >= 2
+                        )]
             if len(tot_nums) >= 3:
-                raw_v = _parse_num(tot_nums[2].group(0))
+                raw_v = _parse_num(tot_nums[-1].group(0))  # 마지막=수주잔고열
                 if raw_v is not None:
                     unit = _find_unit_nearby(t, hm.start())
                     krw = _korean_to_krw(raw_v, unit)
@@ -642,9 +993,43 @@ def _extract_backlog_raw(text: str) -> BacklogMetric:
                 conf = 0.55  # 합계행 미확인 개별품목행 채택 — 조심스러운 신뢰도
                 cands.append((krw, unit, conf, excerpt, _period_tier(t, hm.start()), False))
 
+    # 1-g) "수주금액 수주잔고" 2열 표 + 합계행 — 2026-10-17 신규.
+    # 333050 등 소프트웨어/SI 업종: "구분 수주금액 수주잔고 [부문] X Y [합계] A B" 형식
+    header_pat3 = r"수주\s*금액[^\d가-힣]{0,20}수주\s*잔고"
+    for hm in re.finditer(header_pat3, t, re.IGNORECASE):
+        if revenue_recognition_context(hm.start()):
+            continue
+        if _is_derivative_context(t, hm.start()):
+            continue
+        wide_window = t[hm.end():hm.end() + 3000]
+        total_m = re.search(r"합\s*계\s+(.{1,200}?)(?=\s*(?:\(\s*단위|\d+\.\s*[가-힣]|주석|$))", wide_window)
+        if not total_m:
+            continue
+        total_row_nodate = re.sub(
+            r"\d{4}\.\d{1,2}(?:\.\d{1,2})?\s*~?\s*(?:\d{4}\.\d{1,2}(?:\.\d{1,2})?)?", " ",
+            total_m.group(1))
+        tot_nums = [nm for nm in re.finditer(r"-?\d+(?:,\d{3})*(?:\.\d+)?", total_row_nodate)
+                    if _parse_num(nm.group(0)) is not None]
+        if len(tot_nums) >= 2:
+            raw_v = _parse_num(tot_nums[-1].group(0))  # 마지막=수주잔고열
+            if raw_v is not None:
+                unit = _find_unit_nearby(t, hm.start())
+                krw = _korean_to_krw(raw_v, unit)
+                excerpt = t[max(0, hm.start()-60):hm.end() + total_m.end()]
+                conf = 0.90 if _has_explicit_unit_nearby(t, hm.start()) else 0.60
+                cands.append((krw, unit, conf, excerpt, _period_tier(t, hm.start()), True))
+
     # 연도값·소액 필터 적용
     valid_cands = []
     for krw, unit, conf, excerpt, tier, is_total in cands:
+        # A candidate whose own excerpt contains IFRS 15 revenue-recognition
+        # rows is not a backlog value, even when the flattened table also
+        # contains the word 계약잔액.
+        if (
+            re.search(r"고객과의\s*계약에서\s*생기는\s*수익|기간에\s*걸쳐\s*인식", excerpt)
+            and not re.search(r"수주총액.{0,40}기납품액.{0,40}수주\s*잔고", excerpt)
+        ):
+            continue
         unit_factor = _korean_to_krw(1, unit) or 1
         raw_amount = krw / unit_factor
         if 1_990 <= abs(raw_amount) < 2_031:
@@ -674,11 +1059,57 @@ def _extract_backlog_raw(text: str) -> BacklogMetric:
             source_excerpt=excerpt,
         )
 
+    # 2026-10-17: 서술형 역방향 숫자 패턴 — "N억원의 수주잔고를 보유하고 있습니다" 형식.
+    # 기존 Pattern 1은 kw_group 뒤에 숫자+단위가 오는 구조만 처리. 역방향(숫자+단위+kw)은
+    # 073540(현대통신) 등 수십 건에서 발견.
+    _PRE_NUM_PAT = (
+        r"(-?[\d,]+(?:\.\d+)?)\s*(조\s*원|억\s*원|백만원|천만원|천원|만원|조|억|원)"
+        r"\s*의?\s*" + kw_group
+    )
+    for pm in re.finditer(_PRE_NUM_PAT, t, re.IGNORECASE):
+        if revenue_recognition_context(pm.start()):
+            continue
+        if _is_derivative_context(t, pm.start()):
+            continue
+        raw_v = _parse_num(pm.group(1))
+        if raw_v is None:
+            continue
+        unit = pm.group(2).replace(" ", "")
+        unit = {"조": "조원", "억": "억원"}.get(unit, unit)
+        if 1_990 <= abs(raw_v) < 2_031:
+            continue
+        krw = _korean_to_krw(raw_v, unit)
+        if krw < 100_000:
+            continue
+        excerpt = t[max(0, pm.start()-40):pm.end()+60]
+        conf = 0.88  # 단위 직접 명시, 서술형이라 합계 보장 없음
+        valid_cands.append((krw, unit, conf, excerpt, _period_tier(t, pm.start()), False))
+
+    if valid_cands:
+        krw, unit, conf, excerpt, tier, is_total = sorted(
+            valid_cands, key=lambda x: (x[4], x[2], abs(x[0])), reverse=True
+        )[0]
+        return BacklogMetric(
+            backlog_amount=(krw / (_korean_to_krw(1, unit) or 1)),
+            backlog_unit=unit,
+            backlog_amount_krw=krw,
+            backlog_confidence=conf,
+            source_excerpt=excerpt,
+        )
+
     # 숫자 후보를 하나도 못 찾았을 때만 "수주잔고(잔액)는 없습니다/의미가 없습니다" 같은
     # 명시적 무(無) 표현을 확인 — 진짜 잔고 0인 정상 케이스를 추출실패와 구분한다.
     # 숫자 후보가 있었는데 이 문구도 같이 나오는 경우(예: 여러 사업부문 중 일부만 "없음")는
     # 위에서 이미 숫자쪽이 채택되므로 여기까지 오지 않는다. 2026-09-06 신규.
-    none_pat = kw_group + r"(?:은|는)?\s*(?:현재\s*)?(?:없습니다|없음|의미가?\s*없습니다)"
+    # 2026-10-17: "관리하지 않고 있습니다", "산출하기는 어렵습니다" 등 확장.
+    none_pat = (
+        kw_group
+        + r"(?:[^\n.]{0,80}?"
+        r"(?:관리하지\s*않|별도로?\s*관리\s*(?:하지|하고있지)|별도\s*(?:수주|산출)\s*관리"
+        r"|정확히\s*산출|산출하기\s*(?:는|가)?\s*어렵"
+        r"|없습니다|없음|의미가?\s*없습니다|해당사항\s*없|해당없"
+        r"|현재\s*(?:없|존재하지)))"
+    )
     none_m = re.search(none_pat, t, re.IGNORECASE)
     if none_m:
         excerpt = t[max(0, none_m.start()-60):none_m.end()+20]
@@ -794,6 +1225,275 @@ def _candidate_disclosures(
     return out
 
 
+def _select_incremental_candidates(
+    candidates: list[dict],
+    existing_rcept_nos: set[str],
+    daily_call_limit: int | None = DART_BACKLOG_DAILY_CALL_LIMIT,
+) -> tuple[list[dict], int]:
+    """Keep only unprocessed filings and enforce the per-run call budget.
+
+    ``source_rcept_no`` is the idempotency key: the same filing must not be
+    fetched again merely because a later run scans the same period.
+    """
+    fresh = [
+        row for row in candidates
+        if str(row.get("rcept_no") or "") not in existing_rcept_nos
+    ]
+    if daily_call_limit is None:
+        return fresh, 0
+    cap = max(0, int(daily_call_limit))
+    return fresh[:cap], max(0, len(fresh) - cap)
+
+
+def _backlog_business_key(row: dict) -> tuple[str, int, int, str]:
+    return (
+        str(row.get("stock_code") or ""),
+        int(row.get("fiscal_year") or row.get("year")),
+        int(row.get("fiscal_quarter") or row.get("quarter")),
+        str(row.get("report_type") or "CFS"),
+    )
+
+
+def _backlog_plan_row(row: dict, existing: dict | None) -> dict:
+    stock_code, fiscal_year, fiscal_quarter, report_type = _backlog_business_key(row)
+    source_key = str(row.get("rcept_no") or "").strip()
+    if not source_key:
+        raise ValueError(f"missing source disclosure key for {stock_code}/{fiscal_year}Q{fiscal_quarter}")
+    old_parser = None if existing is None else existing.get("parser_version")
+    old_confidence = None if existing is None else existing.get("backlog_confidence")
+    reason = "missing_backlog_row" if existing is None else (
+        "null_parser_version_confidence_zero" if not old_parser else "legacy_v3_confidence_zero"
+    )
+    return {
+        "candidate_id": hashlib.sha256(
+            json.dumps(
+                {
+                    "stock_code": stock_code,
+                    "fiscal_year": fiscal_year,
+                    "fiscal_quarter": fiscal_quarter,
+                    "report_type": report_type,
+                    "source_disclosure_key": source_key,
+                }, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            ).encode("utf-8")
+        ).hexdigest(),
+        "stock_code": stock_code,
+        "fiscal_year": fiscal_year,
+        "fiscal_quarter": fiscal_quarter,
+        "report_type": report_type,
+        "rcept_no": source_key,
+        "source_disclosure_key": source_key,
+        "report_nm": str(row.get("report_nm") or ""),
+        "rcept_dt": str(row.get("rcept_dt") or ""),
+        "existing_parser_version": old_parser,
+        "existing_backlog_confidence": old_confidence,
+        "reason": reason,
+    }
+
+
+def _backlog_cursor_key(row: dict) -> str:
+    return "|".join(
+        (
+            f"{int(row['fiscal_year']):04d}",
+            f"{int(row['fiscal_quarter']):01d}",
+            str(row["stock_code"]),
+            str(row["source_disclosure_key"]),
+        )
+    )
+
+
+def build_backlog_recollection_manifest(
+    candidate_rows: list[dict],
+    existing_rows: list[dict],
+    *,
+    batch_limit: int = BACKLOG_RECOLLECT_BATCH_CAP,
+    cursor: str | None = None,
+    parser_version: str = PARSER_VERSION,
+) -> dict:
+    """Build a deterministic, read-only manifest for legacy C15 rows.
+
+    ``candidate_rows`` is the disclosure-index result and ``existing_rows`` is
+    a read-only snapshot of dart_backlog_quarterly.  No database or network
+    operation is performed here.  v4 confidence-zero rows are a permanent
+    quarantine boundary for this planner.
+    """
+    cap = int(batch_limit)
+    if cap <= 0 or cap > BACKLOG_RECOLLECT_BATCH_CAP:
+        raise ValueError(f"batch_limit must be between 1 and {BACKLOG_RECOLLECT_BATCH_CAP}")
+    existing_by_key: dict[tuple[str, int, int, str], dict] = {}
+    quarantined: set[tuple[str, int, int, str]] = set()
+    for row in existing_rows:
+        key = _backlog_business_key(row)
+        if key in existing_by_key:
+            raise ValueError(f"duplicate existing business key: {key}")
+        existing_by_key[key] = row
+        version = str(row.get("parser_version") or "")
+        if version.startswith("backlog_v4") and float(row.get("backlog_confidence") or 0) == 0:
+            quarantined.add(key)
+
+    ordered = sorted(
+        candidate_rows,
+        key=lambda r: (
+            int(r.get("fiscal_year") or r.get("year")),
+            int(r.get("fiscal_quarter") or r.get("quarter")),
+            str(r.get("stock_code") or ""),
+            str(r.get("rcept_no") or ""),
+        ),
+    )
+    eligible: list[dict] = []
+    excluded: list[dict] = []
+    seen_keys: set[tuple[str, int, int, str]] = set()
+    for row in ordered:
+        key = _backlog_business_key(row)
+        if key in seen_keys:
+            raise ValueError(f"duplicate candidate business key: {key}")
+        seen_keys.add(key)
+        existing = existing_by_key.get(key)
+        if key in quarantined:
+            excluded.append({"business_key": list(key), "reason": "v4_quarantine"})
+            continue
+        if existing is not None:
+            version = str(existing.get("parser_version") or "")
+            confidence = existing.get("backlog_confidence")
+            if version.startswith("backlog_v4") or (confidence is not None and float(confidence) != 0):
+                excluded.append({"business_key": list(key), "reason": "current_nonzero_or_v4"})
+                continue
+        eligible.append(_backlog_plan_row(row, existing))
+
+    snapshot_payload = {
+        "parser_version": parser_version,
+        "candidate_rows": eligible,
+        "excluded": excluded,
+    }
+    snapshot_hash = hashlib.sha256(
+        json.dumps(snapshot_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    if cursor:
+        eligible = [row for row in eligible if _backlog_cursor_key(row) > str(cursor)]
+    selected = eligible[:cap]
+    next_cursor = _backlog_cursor_key(selected[-1]) if selected else cursor
+    manifest_core = {
+        "manifest_version": BACKLOG_RECOLLECT_PLAN_VERSION,
+        "parser_version": parser_version,
+        "reason_scope": "legacy_v3_or_null_only",
+        "batch_limit": cap,
+        "cursor": cursor,
+        "next_cursor": next_cursor,
+        "source_snapshot_hash": snapshot_hash,
+        "candidates": selected,
+        "excluded": excluded,
+        "db_writes": 0,
+    }
+    manifest = dict(manifest_core)
+    manifest["manifest_id"] = hashlib.sha256(
+        json.dumps(manifest_core, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    return manifest
+
+
+def validate_backlog_recollection_manifest(
+    manifest: dict,
+    *,
+    current_manifest: dict | None = None,
+    batch_cap: int = BACKLOG_RECOLLECT_BATCH_CAP,
+) -> None:
+    """Fail closed before collection when a manifest cannot be trusted."""
+    if not isinstance(manifest, dict) or manifest.get("manifest_version") != BACKLOG_RECOLLECT_PLAN_VERSION:
+        raise ValueError("stale or unsupported backlog manifest")
+    if manifest.get("db_writes") != 0:
+        raise ValueError("manifest must declare db_writes=0")
+    if manifest.get("parser_version") != PARSER_VERSION:
+        raise ValueError("unsupported backlog parser version")
+    if manifest.get("reason_scope") != "legacy_v3_or_null_only":
+        raise ValueError("unsupported backlog reason scope")
+    cap = manifest.get("batch_limit")
+    if not isinstance(cap, int) or cap <= 0 or cap > int(batch_cap):
+        raise ValueError("manifest exceeds configured batch cap")
+    candidates = manifest.get("candidates")
+    if not isinstance(candidates, list) or len(candidates) > cap:
+        raise ValueError("manifest candidate count exceeds batch limit")
+    ids: set[str] = set()
+    keys: set[tuple] = set()
+    sources: set[str] = set()
+    for row in candidates:
+        if not isinstance(row, dict):
+            raise ValueError("invalid manifest candidate")
+        source = str(row.get("source_disclosure_key") or "").strip()
+        cid = str(row.get("candidate_id") or "")
+        key = (row.get("stock_code"), row.get("fiscal_year"), row.get("fiscal_quarter"), row.get("report_type"))
+        if not source or source != str(row.get("rcept_no") or "").strip():
+            raise ValueError("manifest candidate is missing source identity")
+        if not cid or cid in ids or key in keys or source in sources:
+            raise ValueError("duplicate manifest candidate")
+        if str(row.get("existing_parser_version") or "").startswith("backlog_v4"):
+            raise ValueError("v4 quarantine cannot be replayed")
+        expected_id = hashlib.sha256(
+            json.dumps(
+                {
+                    "stock_code": str(row.get("stock_code") or ""),
+                    "fiscal_year": int(row["fiscal_year"]),
+                    "fiscal_quarter": int(row["fiscal_quarter"]),
+                    "report_type": str(row.get("report_type") or "CFS"),
+                    "source_disclosure_key": source,
+                }, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            ).encode("utf-8")
+        ).hexdigest()
+        if cid != expected_id:
+            raise ValueError("manifest candidate id mismatch")
+        ids.add(cid); keys.add(key); sources.add(source)
+    if current_manifest is not None:
+        if manifest.get("source_snapshot_hash") != current_manifest.get("source_snapshot_hash"):
+            raise ValueError("stale backlog manifest")
+        current_ids = [r.get("candidate_id") for r in current_manifest.get("candidates", [])]
+        if [r.get("candidate_id") for r in candidates] != current_ids:
+            raise ValueError("manifest candidate set changed")
+    manifest_core = {key: value for key, value in manifest.items() if key != "manifest_id"}
+    expected_manifest_id = hashlib.sha256(
+        json.dumps(manifest_core, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    if manifest.get("manifest_id") != expected_manifest_id:
+        raise ValueError("manifest id mismatch")
+
+
+def _read_backlog_recollection_inputs(year_from: int, year_to: int, report_type: str) -> tuple[list[dict], list[dict]]:
+    """Read planner inputs without schema creation, commit, or network access."""
+    candidates = _candidate_disclosures(year_from, year_to, None)
+    conn = connect_stock_db(timeout=60)
+    try:
+        conn.row_factory = __import__("sqlite3").Row
+        try:
+            rows = conn.execute(
+                "SELECT stock_code,fiscal_year,fiscal_quarter,report_type,backlog_confidence,parser_version "
+                "FROM dart_backlog_quarterly WHERE report_type=? AND fiscal_year BETWEEN ? AND ?",
+                (report_type, year_from, year_to),
+            ).fetchall()
+        except Exception as exc:
+            if "no such table" not in str(exc).lower():
+                raise
+            rows = []
+        return candidates, [dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
+def _backlog_period_decision(existing: dict | None, rcept_no: str) -> str:
+    """Classify a filing without ever authorizing an overwrite."""
+    if existing is None:
+        return "NEW_PERIOD"
+    if str(existing.get("source_rcept_no") or "") == str(rcept_no or ""):
+        return "ALREADY_EXISTS"
+    return "UPDATE_CANDIDATE"
+
+
+def _append_backlog_update_candidates(path: Path, rows: list[dict]) -> None:
+    """Persist rectification candidates without changing either backlog table."""
+    if not rows:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        for row in rows:
+            fh.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+
+
 def _missing_backlog_codes(year_from: int, year_to: int, eligible_only: bool = False) -> set[str]:
     """수주잔고가 한 번도 저장되지 않은 종목만 추린다.
 
@@ -854,17 +1554,72 @@ def collect_backlog_quarterly(
     missing_only: bool = False,
     eligible_only: bool = False,
     annual_only: bool = False,
+    incremental: bool = True,
+    daily_call_limit: int | None = DART_BACKLOG_DAILY_CALL_LIMIT,
+    target_rcept_nos: set[str] | None = None,
 ) -> dict:
     _ensure_table()
     target_codes = _missing_backlog_codes(year_from, year_to, eligible_only=eligible_only) if missing_only else None
-    cands = _candidate_disclosures(year_from, year_to, limit, target_codes=target_codes, annual_only=annual_only)
-
     conn = connect_stock_db(timeout=60)
     try:
+        call_budget = DartCallBudget(limit=daily_call_limit)
+        freshness_stats = _refresh_dart_disclosure_index_if_stale(conn, call_budget)
+        all_cands = _candidate_disclosures(year_from, year_to, limit, target_codes=target_codes, annual_only=annual_only)
+        if target_rcept_nos is not None:
+            wanted = {str(value) for value in target_rcept_nos}
+            all_cands = [row for row in all_cands if str(row.get("rcept_no") or "") in wanted]
+            if {str(row.get("rcept_no") or "") for row in all_cands} != wanted:
+                raise ValueError("manifest candidate source set is stale or incomplete")
+        existing_rcepts = set()
+        existing_periods: dict[tuple[str, int, int, str], dict] = {}
+        skipped_existing_rcepts = 0
+        if incremental:
+            existing_rcepts = {
+                str(r[0]) for r in conn.execute(
+                    "SELECT source_rcept_no FROM dart_backlog_quarterly "
+                    "WHERE source_rcept_no IS NOT NULL"
+                ).fetchall()
+            }
+            existing_periods = {
+                (str(r[0]), int(r[1]), int(r[2]), str(r[3])): {
+                    "source_rcept_no": r[4],
+                    "backlog_amount_krw": r[5],
+                    "backlog_confidence": r[6],
+                }
+                for r in conn.execute(
+                    "SELECT stock_code,fiscal_year,fiscal_quarter,report_type,"
+                    "source_rcept_no,backlog_amount_krw,backlog_confidence "
+                    "FROM dart_backlog_quarterly"
+                ).fetchall()
+            }
+            # Keep the append-only decision safe even if an older deployment
+            # populated only the projection table.
+            for r in conn.execute(
+                "SELECT stock_code,year,quarter,report_type,rcept_no,"
+                "backlog_normalized FROM order_backlog"
+            ).fetchall():
+                key = (str(r[0]), int(r[1]), int(r[2]), str(r[3] or report_type))
+                existing_periods.setdefault(key, {
+                    "source_rcept_no": r[4],
+                    "backlog_amount_krw": (float(r[5]) * 1_000_000.0) if r[5] is not None else None,
+                    "backlog_confidence": None,
+                })
+            cands, skipped_existing_rcepts = _select_incremental_candidates(
+                all_cands, existing_rcepts, daily_call_limit
+            )
+        else:
+            cands = all_cands[:int(daily_call_limit)] if daily_call_limit is not None else all_cands
         ok = 0
         no_text = 0
         no_metric = 0
         errs = 0
+        call_budget_exhausted = False
+        update_candidates: list[dict] = []
+        candidate_path = (
+            Path(__file__).resolve().parents[1]
+            / "research_outputs"
+            / f"dart_backlog_update_candidates_{date.today():%Y%m%d}.jsonl"
+        )
 
         for i, row in enumerate(cands, start=1):
             stock_code = row["stock_code"]
@@ -874,10 +1629,14 @@ def collect_backlog_quarterly(
             corp_name = row.get("corp_name")
             fy = int(row["fiscal_year"])
             fq = int(row["fiscal_quarter"])
+            period_key = (str(stock_code), fy, fq, str(report_type))
 
             try:
-                raw = _fetch_document_with_key_rotation(rcept_no)
+                raw = _fetch_document_with_key_rotation(rcept_no, call_budget=call_budget)
                 if not raw:
+                    if call_budget.exhausted:
+                        call_budget_exhausted = True
+                        break
                     no_text += 1
                     continue
                 metric = _extract_backlog(raw)
@@ -885,22 +1644,36 @@ def collect_backlog_quarterly(
                     no_metric += 1
                     continue
 
+                existing = existing_periods.get(period_key)
+                decision = _backlog_period_decision(existing, rcept_no)
+                if decision == "UPDATE_CANDIDATE":
+                    old_value = existing.get("backlog_amount_krw") if existing else None
+                    new_value = metric.backlog_amount_krw
+                    update_candidates.append({
+                        "stock_code": stock_code,
+                        "year": fy,
+                        "quarter": fq,
+                        "report_type": report_type,
+                        "existing_rcept_no": existing.get("source_rcept_no"),
+                        "new_rcept_no": rcept_no,
+                        "existing_backlog_amount_krw": old_value,
+                        "new_backlog_amount_krw": new_value,
+                        "delta_krw": (new_value - old_value) if old_value is not None and new_value is not None else None,
+                        "value_comparison": "SAME" if old_value == new_value else "CHANGED",
+                        "decision": "NOT_APPLIED",
+                    })
+                    continue
+                if decision == "ALREADY_EXISTS":
+                    continue
+
                 text_hash = hashlib.sha1(raw.encode("utf-8", errors="ignore")).hexdigest()
-                conn.execute(
+                order_cur = conn.execute(
                     """
                     INSERT INTO order_backlog(
                         stock_code, stock_name, year, quarter, report_type, rcept_no,
                         backlog_amount, backlog_unit, backlog_normalized, data_source, collected_at
                     ) VALUES(?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
-                    ON CONFLICT(stock_code, year, quarter) DO UPDATE SET
-                        stock_name=excluded.stock_name,
-                        report_type=excluded.report_type,
-                        rcept_no=excluded.rcept_no,
-                        backlog_amount=excluded.backlog_amount,
-                        backlog_unit=excluded.backlog_unit,
-                        backlog_normalized=excluded.backlog_normalized,
-                        data_source='dart_backlog',
-                        collected_at=CURRENT_TIMESTAMP
+                    ON CONFLICT(stock_code, year, quarter) DO NOTHING
                     """,
                     (
                         stock_code, corp_name, fy, fq, report_nm, rcept_no,
@@ -908,7 +1681,7 @@ def collect_backlog_quarterly(
                     ),
                 )
 
-                conn.execute(
+                quarterly_cur = conn.execute(
                     """
                     INSERT INTO dart_backlog_quarterly(
                         stock_code,fiscal_year,fiscal_quarter,report_type,
@@ -916,18 +1689,7 @@ def collect_backlog_quarterly(
                         source_excerpt,source_rcept_no,source_report_nm,source_rcept_dt,
                         source_text_hash,parser_version,updated_at
                     ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
-                    ON CONFLICT(stock_code,fiscal_year,fiscal_quarter,report_type) DO UPDATE SET
-                        backlog_amount=excluded.backlog_amount,
-                        backlog_unit=excluded.backlog_unit,
-                        backlog_amount_krw=excluded.backlog_amount_krw,
-                        backlog_confidence=excluded.backlog_confidence,
-                        source_excerpt=excluded.source_excerpt,
-                        source_rcept_no=excluded.source_rcept_no,
-                        source_report_nm=excluded.source_report_nm,
-                        source_rcept_dt=excluded.source_rcept_dt,
-                        source_text_hash=excluded.source_text_hash,
-                        parser_version=excluded.parser_version,
-                        updated_at=CURRENT_TIMESTAMP
+                    ON CONFLICT(stock_code,fiscal_year,fiscal_quarter,report_type) DO NOTHING
                     """,
                     (
                         stock_code, fy, fq, report_type,
@@ -936,10 +1698,17 @@ def collect_backlog_quarterly(
                         text_hash, PARSER_VERSION,
                     ),
                 )
-                _refresh_order_backlog_projection(conn, stock_code, report_type)
-                # backlog 변화율 트리거 적재
-                _upsert_backlog_trigger(conn, stock_code, fy, fq, report_type)
-                ok += 1
+                inserted = bool(order_cur.rowcount or quarterly_cur.rowcount)
+                if inserted:
+                    _refresh_order_backlog_projection(conn, stock_code, report_type)
+                    # backlog 변화율 트리거 적재
+                    _upsert_backlog_trigger(conn, stock_code, fy, fq, report_type)
+                    existing_periods[period_key] = {
+                        "source_rcept_no": rcept_no,
+                        "backlog_amount_krw": metric.backlog_amount_krw,
+                        "backlog_confidence": metric.backlog_confidence,
+                    }
+                    ok += 1
             except Exception:
                 errs += 1
                 logger.exception("[Backlog] parse failed %s %s", stock_code, rcept_no)
@@ -949,6 +1718,7 @@ def collect_backlog_quarterly(
                 logger.info("[Backlog] progress %s/%s ok=%s no_text=%s no_metric=%s err=%s", i, len(cands), ok, no_text, no_metric, errs)
 
         conn.commit()
+        _append_backlog_update_candidates(candidate_path, update_candidates)
         return {
             "ok": ok,
             "candidates": len(cands),
@@ -963,6 +1733,17 @@ def collect_backlog_quarterly(
             "eligible_only": eligible_only,
             "annual_only": annual_only,
             "target_codes": len(target_codes) if target_codes is not None else None,
+            "incremental": incremental,
+            "daily_call_limit": daily_call_limit,
+            "candidate_disclosures": len(all_cands),
+            "skipped_existing_rcepts": skipped_existing_rcepts,
+            "api_calls_total": call_budget.total_calls,
+            "api_calls_list": call_budget.list_calls,
+            "api_calls_document": call_budget.document_calls,
+            "api_call_budget_exhausted": call_budget_exhausted,
+            "update_candidates": len(update_candidates),
+            "update_candidate_path": str(candidate_path) if update_candidates else None,
+            "disclosure_index": freshness_stats,
         }
     finally:
         conn.close()
@@ -976,6 +1757,9 @@ def collect_order_backlog(
     missing_only: bool = False,
     eligible_only: bool = False,
     annual_only: bool = False,
+    incremental: bool = True,
+    daily_call_limit: int | None = DART_BACKLOG_DAILY_CALL_LIMIT,
+    target_rcept_nos: set[str] | None = None,
 ) -> dict:
     """지시서 호환 별칭."""
     return collect_backlog_quarterly(
@@ -986,6 +1770,9 @@ def collect_order_backlog(
         missing_only=missing_only,
         eligible_only=eligible_only,
         annual_only=annual_only,
+        incremental=incremental,
+        daily_call_limit=daily_call_limit,
+        target_rcept_nos=target_rcept_nos,
     )
 
 
@@ -1109,7 +1896,7 @@ def _upsert_backlog_trigger(conn, stock_code: str, fy: int, fq: int, report_type
     )
 
 
-if __name__ == "__main__":
+def main(argv: list[str] | None = None) -> None:
     import argparse
 
     ap = argparse.ArgumentParser(description="DART 수주잔고 분기 수집기")
@@ -1120,7 +1907,58 @@ if __name__ == "__main__":
     ap.add_argument("--missing-only", action="store_true", help="수주잔고 미포착 종목만 재파싱")
     ap.add_argument("--eligible-only", action="store_true", help="수주잔고 공시 가능성이 높은 업종만 재파싱")
     ap.add_argument("--annual-only", action="store_true", help="사업보고서만 우선 재파싱")
-    args = ap.parse_args()
+    ap.add_argument("--plan", action="store_true", help="읽기 전용 bounded re-collection manifest 생성")
+    ap.add_argument("--manifest-out", help="--plan manifest JSON 출력 경로")
+    ap.add_argument("--cursor", help="previous manifest next_cursor")
+    ap.add_argument("--batch-limit", type=int, default=BACKLOG_RECOLLECT_BATCH_CAP)
+    ap.add_argument("--apply-manifest", help="검증된 manifest에만 묶여 수집 실행")
+    ap.add_argument("--approval-ref", help="apply-manifest 별도 승인 참조")
+    args = ap.parse_args(argv)
+
+    if args.plan or args.apply_manifest:
+        if args.apply_manifest and not args.approval_ref:
+            ap.error("--apply-manifest requires --approval-ref")
+        if args.apply_manifest:
+            with open(args.apply_manifest, encoding="utf-8") as fh:
+                manifest = json.load(fh)
+            candidate_rows, existing_rows = _read_backlog_recollection_inputs(
+                args.year_from, args.year_to, args.report_type
+            )
+            current = build_backlog_recollection_manifest(
+                candidate_rows,
+                existing_rows,
+                batch_limit=manifest.get("batch_limit", args.batch_limit),
+                cursor=manifest.get("cursor"),
+            )
+            validate_backlog_recollection_manifest(manifest, current_manifest=current)
+            stats = collect_backlog_quarterly(
+                year_from=args.year_from,
+                year_to=args.year_to,
+                limit=len(manifest["candidates"]),
+                report_type=args.report_type,
+                missing_only=False,
+                eligible_only=False,
+                annual_only=args.annual_only,
+                target_rcept_nos={row["source_disclosure_key"] for row in manifest["candidates"]},
+            )
+            print(json.dumps(stats, ensure_ascii=False, indent=2))
+            raise SystemExit(0)
+
+        candidate_rows, existing_rows = _read_backlog_recollection_inputs(
+            args.year_from, args.year_to, args.report_type
+        )
+        manifest = build_backlog_recollection_manifest(
+            candidate_rows,
+            existing_rows,
+            batch_limit=args.batch_limit,
+            cursor=args.cursor,
+        )
+        output = json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        if args.manifest_out:
+            Path(args.manifest_out).write_text(output, encoding="utf-8")
+        else:
+            print(output, end="")
+        raise SystemExit(0)
 
     stats = collect_backlog_quarterly(
         year_from=args.year_from,
@@ -1132,3 +1970,7 @@ if __name__ == "__main__":
         annual_only=args.annual_only,
     )
     print(json.dumps(stats, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()

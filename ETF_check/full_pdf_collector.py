@@ -21,7 +21,7 @@ import sqlite3
 import sys
 import time
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -37,6 +37,7 @@ REFERER = (
     "index.cmd?menuId=MDC0201020103"
 )
 LOG = logging.getLogger("etf_full_pdf")
+MATURITY_REGISTRY_PATH = Path(__file__).with_name("etf_maturity_registry.json")
 
 
 def number(value: Any) -> float | None:
@@ -166,13 +167,10 @@ class KRXSession:
         self._playwright = None
         self.browser = None
         self.context = None
+        self._renewals = 0
 
-    def __enter__(self) -> "KRXSession":
-        from playwright.sync_api import sync_playwright
-
-        self._playwright = sync_playwright().start()
-        self.browser = self._playwright.chromium.launch(headless=self.headless)
-        self.context = self.browser.new_context(
+    def _new_context(self):
+        return self.browser.new_context(
             locale="ko-KR",
             user_agent=(
                 "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -180,6 +178,13 @@ class KRXSession:
                 "Chrome/124.0.0.0 Safari/537.36"
             ),
         )
+
+    def __enter__(self) -> "KRXSession":
+        from playwright.sync_api import sync_playwright
+
+        self._playwright = sync_playwright().start()
+        self.browser = self._playwright.chromium.launch(headless=self.headless)
+        self.context = self._new_context()
         self._login()
         return self
 
@@ -188,6 +193,25 @@ class KRXSession:
             self.browser.close()
         if self._playwright:
             self._playwright.stop()
+
+    def _renew(self) -> None:
+        """Replace the expired KRX context and authenticate again.
+
+        KRX can invalidate a long-running session during a full-universe run.
+        A fresh context avoids reusing the invalid cookie jar and lets the
+        current PDF request be retried without discarding completed snapshots.
+        """
+        old_context = self.context
+        self.context = None
+        if old_context:
+            try:
+                old_context.close()
+            except Exception:
+                LOG.debug("old KRX context close failed", exc_info=True)
+        self.context = self._new_context()
+        self._login()
+        self._renewals += 1
+        LOG.warning("KRX session renewed during PDF collection (renewals=%s)", self._renewals)
 
     def _login(self) -> None:
         page = self.context.new_page()
@@ -240,14 +264,25 @@ class KRXSession:
             raise KRXUnavailable("KRX authentication did not issue a client session")
 
     def fetch(self, day: str, isin: str) -> list[dict[str, Any]]:
-        response = self.context.request.post(
-            BLD_URL,
-            form={"bld": BLD_ID, "trdDd": day, "isuCd": isin},
-            headers={"X-Requested-With": "XMLHttpRequest", "Referer": REFERER},
-        )
-        text = response.text()
+        def request_pdf():
+            response = self.context.request.post(
+                BLD_URL,
+                form={"bld": BLD_ID, "trdDd": day, "isuCd": isin},
+                headers={"X-Requested-With": "XMLHttpRequest", "Referer": REFERER},
+            )
+            text = response.text()
+            return response, text
+
+        response, text = request_pdf()
         if response.status in {401, 403} or text.strip() == "LOGOUT":
-            raise KRXUnavailable("KRX session expired")
+            LOG.warning("KRX session expired while fetching ISIN %s; renewing", isin)
+            try:
+                self._renew()
+            except Exception as exc:
+                raise KRXUnavailable(f"KRX session renewal failed: {exc}") from exc
+            response, text = request_pdf()
+            if response.status in {401, 403} or text.strip() == "LOGOUT":
+                raise KRXUnavailable("KRX session expired after renewal")
         if response.status != 200:
             raise RuntimeError(f"KRX PDF HTTP {response.status}")
         payload = response.json()
@@ -360,13 +395,72 @@ def resolve_all_isin_codes(conn: sqlite3.Connection) -> dict[str, str]:
     return {str(row["isin"]): str(row["component_code"]) for row in mapped if row["isin"]}
 
 
-def response_quality_issue(rows: list[dict[str, Any]], previous_count: int | None) -> str | None:
+def _maturity_drop_exemption_applies(
+    rows: list[dict[str, Any]], ticker: str | None, day: str | None
+) -> bool:
+    """Return whether the narrow, registry-backed maturity exception applies."""
+    if not ticker or not day or not rows:
+        return False
+    try:
+        base_day = datetime.strptime(day, "%Y%m%d").date()
+    except (TypeError, ValueError):
+        return False
+    try:
+        registry = json.loads(MATURITY_REGISTRY_PATH.read_text(encoding="utf-8"))
+        if not isinstance(registry, dict):
+            raise ValueError("registry root must be an object")
+        entry = registry.get(ticker)
+        if not isinstance(entry, dict):
+            return False
+        maturity_text = entry.get("maturity")
+        source = entry.get("source")
+        verified_on = entry.get("verified_on")
+        if (
+            not isinstance(maturity_text, str)
+            or not isinstance(source, str)
+            or not isinstance(verified_on, str)
+        ):
+            raise ValueError("registry entry has invalid fields")
+        maturity = date.fromisoformat(maturity_text)
+        date.fromisoformat(verified_on)
+        if not source:
+            raise ValueError("registry source is empty")
+    except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+        LOG.warning("ETF maturity registry unavailable or malformed: %s", exc)
+        return False
+    days_before_maturity = (maturity - base_day).days
+    if not 0 <= days_before_maturity <= 45:
+        return False
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if row.get("COMPST_ISU_CD") != "KRD010010001" and row.get("COMPST_ISU_CD2") != "KRD010010001":
+            continue
+        if any((amount := number(row.get(field))) is not None and amount > 0 for field in ("COMPST_AMT", "VALU_AMT")):
+            LOG.info(
+                "ETF maturity component-drop exemption applied ticker=%s day=%s maturity=%s",
+                ticker,
+                day,
+                maturity_text,
+            )
+            return True
+    return False
+
+
+def response_quality_issue(
+    rows: list[dict[str, Any]],
+    previous_count: int | None,
+    ticker: str | None = None,
+    day: str | None = None,
+) -> str | None:
     """Reject likely truncated KRX baskets instead of publishing them as complete."""
     if not previous_count or previous_count < 10:
         return None
     weights = [number(row.get("COMPST_RTO")) for row in rows]
     weight_sum = sum(value for value in weights if value is not None)
     if len(rows) < previous_count * 0.5 and weight_sum < 80:
+        if _maturity_drop_exemption_applies(rows, ticker, day):
+            return None
         return (
             f"suspect partial PDF: components dropped {previous_count}->{len(rows)} "
             f"with weight sum {weight_sum:.2f}"
@@ -602,7 +696,7 @@ def collect(
                         if not rows:
                             final_status = "empty"
                             raise RuntimeError("KRX returned an empty PDF")
-                        issue = response_quality_issue(rows, previous_count)
+                        issue = response_quality_issue(rows, previous_count, etf.ticker, day)
                         if issue:
                             final_status = "error"
                             raise RuntimeError(issue)

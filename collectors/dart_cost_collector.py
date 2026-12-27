@@ -272,6 +272,18 @@ def collect_cost_quarterly(
         no_text = 0
         no_metric = 0
         errs = 0
+        skipped = 0
+        # 같은 공시를 같은 파서로 이미 적재한 칸은 다시 받지 않는다. 매주 처음부터 다시 받아
+        # 뒤쪽 후보에 도달하지 못했고, 사후 단위 정정값(parser_version 'cost_v2+…')까지 덮어썼다.
+        done = {
+            (str(r[0]), int(r[1]), int(r[2]), str(r[3]))
+            for r in conn.execute(
+                "SELECT stock_code,fiscal_year,fiscal_quarter,source_rcept_no,parser_version "
+                "FROM dart_cost_quarterly WHERE report_type=? AND source_rcept_no IS NOT NULL",
+                (report_type,),
+            ).fetchall()
+            if str(r[4] or "").split("+")[0] == PARSER_VERSION
+        }
 
         for i, row in enumerate(cands, start=1):
             sc = row["stock_code"]
@@ -282,7 +294,14 @@ def collect_cost_quarterly(
             fy = int(row["fiscal_year"])
             fq = int(row["fiscal_quarter"])
 
+            if (str(sc), fy, fq, str(rno)) in done:
+                skipped += 1
+                continue
+
             try:
+                # 문서 수신은 수 분씩 걸릴 수 있다. 트랜잭션을 연 채 기다리면
+                # idle_in_transaction_session_timeout(5분)에 연결이 끊긴다.
+                conn.commit()
                 raw = _fetch_document_with_key_rotation(rno)
                 if not raw:
                     no_text += 1
@@ -356,6 +375,8 @@ def collect_cost_quarterly(
             except Exception:
                 errs += 1
                 logger.exception("[Cost] parse failed %s %s", sc, rno)
+                # 실패한 종목의 쓰기만 버린다. 연결이 죽었으면 여기서 잡이 바로 실패한다.
+                conn.rollback()
 
             if i % 100 == 0:
                 conn.commit()
@@ -368,6 +389,7 @@ def collect_cost_quarterly(
             "no_text": no_text,
             "no_metric": no_metric,
             "errors": errs,
+            "skipped_already_collected": skipped,
             "year_from": year_from,
             "year_to": year_to,
             "report_type": report_type,
@@ -439,11 +461,11 @@ def collect_cogs_from_dart_api(
     # corp_code 조회
     corp_map = {}
     for row in conn.execute(
-        "SELECT DISTINCT stock_code FROM stock_universe WHERE market IN ('KOSPI','KOSDAQ') AND stock_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]' ORDER BY market_cap DESC NULLS LAST"
+        "SELECT stock_code FROM stock_universe WHERE market IN ('KOSPI','KOSDAQ') AND LENGTH(stock_code)=6 GROUP BY stock_code ORDER BY MAX(market_cap) DESC NULLS LAST"
     ).fetchall():
         corp_map[row["stock_code"]] = None
 
-    stocks = list(corp_map.keys())
+    stocks = [code for code in corp_map if re.fullmatch(r"[0-9A-Z]{6}", str(code or "").upper())]
     if limit:
         stocks = stocks[:limit]
 
@@ -604,11 +626,13 @@ def collect_cogs_quarters(
     rows = conn.execute("""
         SELECT stock_code FROM stock_universe
         WHERE market IN ('KOSPI','KOSDAQ','유가증권','코스닥')
-          AND stock_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'
+          AND LENGTH(stock_code)=6
           AND market_cap IS NOT NULL
         ORDER BY market_cap DESC{}
     """.format(f" LIMIT {limit}" if limit else "")).fetchall()
-    for r in rows: corp_map[r[0]] = None
+    for r in rows:
+        if r and re.fullmatch(r"[0-9A-Z]{6}", str(r[0] or "").upper()):
+            corp_map[r[0]] = None
     conn.close()
 
     _xml_path = "/tmp/CORPCODE.xml"
@@ -772,11 +796,13 @@ def collect_order_backlog_api(
     rows = conn.execute("""
         SELECT stock_code, stock_name FROM stock_universe
         WHERE market IN ('KOSPI','KOSDAQ','유가증권','코스닥')
-          AND stock_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'
+          AND LENGTH(stock_code)=6
           AND market_cap IS NOT NULL
         ORDER BY market_cap DESC{}
     """.format(f" LIMIT {limit}" if limit else "")).fetchall()
-    for r in rows: corp_map[r[0]] = (None, r[1])
+    for r in rows:
+        if r and re.fullmatch(r"[0-9A-Z]{6}", str(r[0] or "").upper()):
+            corp_map[r[0]] = (None, r[1])
     conn.close()
 
     _xml_path = "/tmp/CORPCODE.xml"

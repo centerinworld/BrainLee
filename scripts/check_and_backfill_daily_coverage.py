@@ -45,6 +45,7 @@ only, and only for a stock_code+date combination that has zero row today.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 import time
@@ -56,7 +57,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from db_compat import connect_primary_db  # noqa: E402
-from price_integrity import ensure_schema, gate_gap_fill_row  # noqa: E402
+from price_integrity import ensure_schema  # noqa: E402
+from price_integrity import gate_price_batch  # noqa: E402
 from collect_naver_ohlcv_today import get_naver_ohlcv, make_session  # noqa: E402
 
 
@@ -75,6 +77,47 @@ def find_missing_codes(conn, expected_date: str) -> list[str]:
         )
     }
     return sorted(universe - covered)
+
+
+def official_overlap_rows(conn, code: str, first_day: str, lookback: int = 5) -> list[tuple]:
+    """Return recent valid KRX rows used as a boundary basis for a gap fill."""
+    return [tuple(r) for r in conn.execute(
+        """SELECT bas_dt,open_price,high_price,low_price,close_price,volume
+             FROM stock_price_daily
+            WHERE stock_code=? AND bas_dt<? AND open_price>0 AND high_price>0
+              AND low_price>0 AND close_price>0
+            ORDER BY bas_dt DESC LIMIT ?""",
+        (code, first_day.replace('-', ''), lookback),
+    ).fetchall()]
+
+
+def overlap_batch(official_rows: list[tuple], code: str, day: str, row: tuple) -> list[tuple]:
+    """Build an official-overlap + candidate batch for the normal integrity gate."""
+    return [(f"{str(r[0])[:4]}-{str(r[0])[4:6]}-{str(r[0])[6:8]}", *r[1:]) for r in reversed(official_rows)] + [(day, *row)]
+
+
+def quarantine_overlap_rejection(conn, code: str, day: str, row: tuple) -> None:
+    payload = json.dumps({'date': day, 'row': list(row)}, ensure_ascii=False, default=str)
+    batch_id = hashlib.sha256((code + 'daily_coverage_backfill' + day + payload).encode()).hexdigest()
+    conn.execute(
+        """INSERT INTO price_ingestion_quarantine
+           (batch_id,stock_code,source,reason,payload,created_at)
+           VALUES(?,?,?,?,?,?) ON CONFLICT(batch_id) DO NOTHING""",
+        (batch_id, code, 'daily_coverage_backfill', 'historical_batch_without_overlap', payload,
+         datetime.now().isoformat(timespec='seconds')),
+    )
+
+
+def gate_daily_coverage_row(conn, code: str, day: str, row: tuple) -> bool:
+    """Fail closed unless the Naver gap candidate has a valid KRX overlap basis."""
+    official = official_overlap_rows(conn, code, day)
+    if not official:
+        quarantine_overlap_rejection(conn, code, day, row)
+        return False
+    return bool(gate_price_batch(
+        conn, code, overlap_batch(official, code, day, row),
+        'daily_coverage_backfill', provisional_days=0,
+    ))
 
 
 def run(expected_date: str | None = None, dry_run: bool = True) -> dict:
@@ -104,7 +147,7 @@ def run(expected_date: str | None = None, dry_run: bool = True) -> dict:
                 result["backfilled"].append({"code": code, "close": c})
                 time.sleep(0.3)
                 continue
-            accepted = gate_gap_fill_row(conn, code, expected_date, (o, h, l, c, v), "daily_coverage_backfill")
+            accepted = gate_daily_coverage_row(conn, code, expected_date, (o, h, l, c, v))
             if accepted:
                 conn.execute(
                     "INSERT INTO price_history (stock_code,date,open,high,low,close,volume) "

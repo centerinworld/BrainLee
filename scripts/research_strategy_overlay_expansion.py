@@ -174,7 +174,7 @@ def load_dilution_flags(conn: sqlite3.Connection) -> dict[str, list[TimedValue]]
         SELECT stock_code, disclosed_at, event_type,
                COALESCE(dilution_pct,0) AS dilution_pct,
                COALESCE(issue_amount,0) AS issue_amount
-        FROM dilution_events
+        FROM dilution_events_current
         WHERE disclosed_at IS NOT NULL
           AND length(stock_code)=6
           AND COALESCE(risk_amount_status, 'amount_confirmed') = 'amount_confirmed'

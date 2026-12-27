@@ -15,13 +15,22 @@ Cross-sectional percentile: PR = (B + E/2) / N × 100  → rs_score 1~99 (반올
   - listed_date: 상장 후 252거래일 이상 경과 (신규 상장 제외)
   - 종목명에 '스팩' 포함 → SPAC 제외
   - 해당 날짜 기준으로 253거래일 close 데이터가 실제로 있는 종목만
+
+주의: 유니버스는 과거 시점(as-of/PIT) ``stock_universe``가 아니라 현재
+``stock_universe``이다. 따라서 과거 날짜를 backfill한 RS는 가격 window만
+PIT-safe이고, current-universe 기준 결과로 해석해야 한다.
 """
 from __future__ import annotations
 
 import logging
+from datetime import date, timedelta
 from typing import Optional
 
+from trading_calendar import is_kr_trading_day
+
 logger = logging.getLogger(__name__)
+
+MIN_QUALIFYING_ROWS = 1000
 
 _CREATE_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS ibd_rs_daily (
@@ -63,11 +72,14 @@ def _fetch_universe_codes(conn) -> list[str]:
     return [r[0] for r in cur.fetchall()]
 
 
-def _fetch_price_matrix(conn, codes: list[str], min_rows: int = 253) -> dict[str, list[float]]:
+def _fetch_price_matrix(
+    conn, codes: list[str], min_rows: int = 253, *, calc_date: str
+) -> dict[str, list[float]]:
     """각 종목의 최근 253거래일 close 가격을 {code: [oldest…newest]} 형태로 반환.
     데이터가 min_rows 미만인 종목은 포함하지 않는다."""
     if not codes:
         return {}
+    cutoff = (date.fromisoformat(calc_date) - timedelta(days=400)).isoformat()
     placeholders = ",".join(["%s"] * len(codes))
     cur = conn.cursor()
     # 최근 400거래일만 스캔 — 전체 price_history 풀스캔에 의한 statement timeout 방지
@@ -76,16 +88,17 @@ def _fetch_price_matrix(conn, codes: list[str], min_rows: int = 253) -> dict[str
         FROM price_history
         WHERE stock_code IN ({placeholders})
           AND close > 0
-          AND date >= CURRENT_DATE - INTERVAL '400 days'
+          AND date >= %s
+          AND date <= %s
         ORDER BY stock_code, date
-    """, codes)
+    """, [*codes, cutoff, calc_date])
     rows = cur.fetchall()
 
     from collections import defaultdict
     tmp: dict[str, list[tuple[str, float]]] = defaultdict(list)
     for row in rows:
-        code, date, close = row[0], row[1], float(row[2])
-        tmp[code].append((date, close))
+        code, row_date, close = row[0], row[1], float(row[2])
+        tmp[code].append((row_date, close))
 
     result: dict[str, list[float]] = {}
     for code, price_pairs in tmp.items():
@@ -132,10 +145,66 @@ def _calc_percentile_ranks(raw_scores: dict[str, float]) -> dict[str, tuple[floa
     return result
 
 
+def _date_text(value) -> str:
+    """Normalize a DB date-like value to the ISO date used by this collector."""
+    return str(value)[:10]
+
+
+def _calc_date_error(target_date: str, qualifying_rows: int, reason: str) -> dict:
+    return {
+        "error": f"IBD RS target_date {target_date} rejected: {reason}",
+        "universe_size": 0,
+        "qualifying_rows": qualifying_rows,
+    }
+
+
+def _select_calc_date(cur, target_date: Optional[str] = None, *, min_rows: int = MIN_QUALIFYING_ROWS):
+    """Select a Korean trading day with enough positive non-index price rows.
+
+    Explicit dates are fail-closed. Auto mode ignores sparse/non-trading dates,
+    including weekend macro rows, and returns the newest dense Korean trading day.
+    """
+    if target_date:
+        try:
+            target = date.fromisoformat(target_date).isoformat()
+        except (TypeError, ValueError):
+            return None, _calc_date_error(str(target_date), 0, "invalid ISO date")
+        if not is_kr_trading_day(date.fromisoformat(target)):
+            return None, _calc_date_error(target, 0, "not a KR trading day")
+        cur.execute("""
+            SELECT COUNT(*)
+            FROM price_history
+            WHERE date = %s AND stock_code NOT LIKE '^%' AND close > 0
+        """, (target,))
+        qualifying_rows = int(cur.fetchone()[0] or 0)
+        if qualifying_rows < min_rows:
+            return None, _calc_date_error(target, qualifying_rows, f"only {qualifying_rows} qualifying price rows")
+        return target, None
+
+    cur.execute("""
+        SELECT date, COUNT(*) AS qualifying_rows
+        FROM price_history
+        WHERE stock_code NOT LIKE '^%' AND close > 0
+        GROUP BY date
+        HAVING COUNT(*) >= %s
+        ORDER BY date DESC
+    """, (min_rows,))
+    for row in cur.fetchall():
+        candidate = _date_text(row[0])
+        try:
+            if is_kr_trading_day(date.fromisoformat(candidate)):
+                return candidate, None
+        except ValueError:
+            logger.warning("[IBD RS] invalid price_history date skipped: %s", candidate)
+    return None, {"error": f"no KR trading day with at least {min_rows} qualifying price rows", "universe_size": 0}
+
+
 def compute_ibd_rs(target_date: Optional[str] = None) -> dict:
     """IBD RS를 계산해 ibd_rs_daily에 UPSERT하고 요약 결과를 반환.
 
-    target_date: 'YYYY-MM-DD'. None이면 price_history의 최신 거래일 자동 사용.
+    target_date: 'YYYY-MM-DD'. None이면 최소 1,000개 양수 비지수 가격행이
+    있는 가장 최근 한국 거래일을 사용한다. 과거 backfill은 가격 window-PIT /
+    current-universe 결과다.
     """
     import db_compat
 
@@ -144,19 +213,11 @@ def compute_ibd_rs(target_date: Optional[str] = None) -> dict:
         conn.execute("SET statement_timeout = '120s'")
         _ensure_table(conn)
 
-        # 최신 거래일 결정
+        # 최신 거래일 결정: MAX(date)는 주말 거시행 때문에 사용하지 않는다.
         cur = conn.cursor()
-        if target_date:
-            calc_date = target_date
-        else:
-            cur.execute("""
-                SELECT MAX(date) FROM price_history
-                WHERE stock_code NOT LIKE '^%'
-                  AND close > 0
-            """)
-            calc_date = cur.fetchone()[0]
-            if not calc_date:
-                return {"error": "price_history에 데이터 없음"}
+        calc_date, selection_error = _select_calc_date(cur, target_date)
+        if selection_error:
+            return selection_error
 
         logger.info(f"[IBD RS] 계산 날짜: {calc_date}")
 
@@ -165,14 +226,14 @@ def compute_ibd_rs(target_date: Optional[str] = None) -> dict:
         existing = cur.fetchone()[0]
         if existing > 0:
             logger.info(f"[IBD RS] {calc_date} 이미 계산됨 ({existing}건) — 스킵")
-            return {"date": calc_date, "skipped": True, "universe_size": existing}
+            return {"date": calc_date, "skipped": True, "skipped_reason": "already_computed", "universe_size": existing, "inserted": 0}
 
         # 유니버스 종목 로드
         universe_codes = _fetch_universe_codes(conn)
         logger.info(f"[IBD RS] 유니버스 후보: {len(universe_codes)}종목")
 
         # 가격 매트릭스 로드 (253거래일)
-        price_matrix = _fetch_price_matrix(conn, universe_codes)
+        price_matrix = _fetch_price_matrix(conn, universe_codes, calc_date=calc_date)
         logger.info(f"[IBD RS] 가격 데이터 충분 종목: {len(price_matrix)}종목")
 
         # RS_Raw 계산
@@ -208,7 +269,7 @@ def compute_ibd_rs(target_date: Optional[str] = None) -> dict:
             conn.commit()
 
         logger.info(f"[IBD RS] UPSERT 완료: {universe_size}건 → ibd_rs_daily")
-        return {"date": calc_date, "universe_size": universe_size, "computed": True}
+        return {"date": calc_date, "universe_size": universe_size, "inserted": universe_size, "computed": True}
 
     except Exception as exc:
         logger.error(f"[IBD RS] compute 오류: {exc}", exc_info=True)

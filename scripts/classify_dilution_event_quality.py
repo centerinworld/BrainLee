@@ -144,7 +144,7 @@ def main() -> None:
     rows = conn.execute(
         """
         SELECT id, event_type, report_nm, data_source, issue_amount, dilution_pct
-        FROM dilution_events
+        FROM dilution_events_current
         """
     ).fetchall()
     status_counts: Counter[str] = Counter()

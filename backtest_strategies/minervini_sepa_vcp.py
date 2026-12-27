@@ -335,6 +335,7 @@ def run_backtest_minervini_sepa_vcp(
     chart_confluence: bool = False,
     run_name: str = None,
     run_id: str = None,
+    data_asof_ts: str = None,
 ) -> str:
     """Minervini SEPA + VCP 통합 전략 백테스트.
 
@@ -374,6 +375,7 @@ def run_backtest_minervini_sepa_vcp(
         max_positions=max_positions,
         run_name=run_name or f"Minervini {suffix} {start_date[:7]}~{end_date[:7]}",
         run_id=run_id,
+        data_asof_ts=data_asof_ts,
         stop_loss=STOP_LOSS_PCT,
         take_profit=TAKE_PROFIT_PCT,
         trail_stop=TRAIL_STOP_PCT,

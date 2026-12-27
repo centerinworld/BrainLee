@@ -51,6 +51,7 @@ reports/
 
 # API/Runtime state
 .api_quota_state.json
+.api_quota_state.json.lock
 *.bak
 *.bak2
 *.bak3
@@ -67,6 +68,10 @@ hs_trade_lab/data/customs_downloads/
 hs_trade_lab/data/daily_refresh_summary.json
 hs_trade_lab/tmp/
 hs_trade_lab/tmp_*
+
+# data/ 런타임 생성 파일 (스크립트 진행 상태, 배당 확인 결과 등)
+data/dart_dividend_checked.json
+data/dart_key2_bulk_usage.json
 
 # research_outputs: 자동 생성 리서치/백테스트 산출물 (JSON 덤프·일별 감사 리포트,
 # 재실행으로 재생성 가능) — 커밋 대상 아님. 예외: 지속 갱신되는 요약 파일만 추적.
@@ -107,3 +112,17 @@ data/strict_generic_matrix_20260712.json
 .naver_cafe_cookie.tmp
 .naver_cafe_browser_profile*/
 env_overrides/
+.register_explained_exceptions.lock
+.register_explained_exceptions_*.lock
+run/*.lock
+logs_*.png
+
+# 2026-12-16 runtime data / login profiles / temp (never commit)
+data/news_assets/
+browser_profiles/
+codex_tmp/
+pytest-of-brainlee/
+*.bak_*
+*.db.bak*
+"browser_profiles/
+scripts/ops/ingest_trillion_sourcebook_batches.py

@@ -119,15 +119,6 @@ const MarketRadarView = React.memo(({ initialSector = 'semiconductor' } = {}) =>
     if (country === 'JP') return n.toLocaleString('en-US', {maximumFractionDigits:0});
     return n.toLocaleString('en-US', {maximumFractionDigits:2});
   };
-  const fmtPct = (v, digits = 1) => v == null ? '-' : `${Number(v) > 0 ? '+' : ''}${Number(v).toFixed(digits)}%`;
-  const fmtEok = (v) => v == null ? '-' : `${Number(v) > 0 ? '+' : ''}${Math.round(Number(v)).toLocaleString('ko-KR')}억`;
-  const stageStyle = (stage) => ({
-    ENTRY_NOW:   { bg:'rgba(22,163,74,0.16)',  border:'#15803d', color:'#15803d' },
-    EARLY_WATCH: { bg:'rgba(217,119,6,0.16)', border:'#b45309', color:'#b45309' },
-    HOLD_LEADER: { bg:'rgba(37,99,235,0.14)', border:'#2563eb', color:'#2563eb' },
-    WAIT:        { bg:'rgba(100,116,139,0.10)',border:'#1e293b', color:'#334155' },
-    AVOID:       { bg:'rgba(220,38,38,0.12)',  border:'#dc2626', color:'#dc2626' },
-  }[stage] || { bg:'rgba(100,116,139,0.10)', border:'#1e293b', color:'#334155' });
 
   /* ── CSV 내보내기 ────────────────────────────────────────────── */
   const handleExport = () => {

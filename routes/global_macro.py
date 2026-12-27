@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 from bisect import bisect_right
 from config import IS_POSTGRES
 from pathlib import Path
+from endpoint_swr_cache import BoundedTTLMap, swr_endpoint
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -270,7 +271,13 @@ def _seed_categories():
 _init_tables()
 
 # ── 캐시 ──────────────────────────────────────────────────────────────────────
-_cache: dict = {}
+# category/latest keys include query parameters. Bound both key count and
+# retained response size; the endpoint keeps its existing explicit TTL checks.
+_cache = BoundedTTLMap(
+    max_entries=128,
+    max_bytes=16 * 1024 * 1024,
+    max_entry_bytes=2 * 1024 * 1024,
+)
 _CACHE_TTL = 600  # 10분
 _KOREA_FOCUS_CODES = [
     "KR_BASE_RATE",
@@ -1348,7 +1355,7 @@ def get_latest(
         if category:
             params.append(category.upper())
         rows = conn.execute(f"""
-            SELECT c.code, c.name, c.name_en, c.category, c.subcategory,
+            SELECT c.code, c.name, c.name_en, c.category, c.category AS country, c.subcategory,
                    c.unit, c.source, c.frequency, c.importance,
                    d.date, d.value, d.prev_value, d.change_pct
             FROM global_macro_categories c
@@ -1394,6 +1401,7 @@ def get_timeseries(code: str, days: int = Query(365)):
 
 
 @router.get("/dashboard")
+@swr_endpoint(("global-macro", "dashboard"), 300)
 def get_dashboard():
     """대시보드용 핵심 지표 묶음"""
     def _q():
@@ -1685,6 +1693,7 @@ def get_collection_log(limit: int = Query(50)):
 
 
 @router.get("/roadmap")
+@swr_endpoint(("global-macro", "roadmap"), 900)
 def get_roadmap():
     """12주 구축 로드맵"""
     conn = _conn()
@@ -1872,6 +1881,7 @@ def get_roadmap():
 
 
 @router.get("/stats")
+@swr_endpoint(("global-macro", "stats"), 300)
 def get_stats():
     """수집 현황 통계"""
     conn = _conn()

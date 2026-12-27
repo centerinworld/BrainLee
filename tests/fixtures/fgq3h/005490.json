@@ -1,0 +1,25 @@
+{
+  "stock_code": "005490",
+  "market": "KOSPI",
+  "market_cap": 204046.9,
+  "report_type": "CFS",
+  "year": 2026,
+  "quarter": 3,
+  "source_url": "https://wcomp.fnguide.com/CompanyInfo/Finance?cmp_cd=005490",
+  "fetched_at": "2026-11-28T03:39:18Z",
+  "data": {
+    "revenue": 19141479000000.0,
+    "operating_profit": 944716000000.0,
+    "net_income": 241487000000.0,
+    "operating_cf": 1029340000000.0,
+    "investing_cf": -2403442000000.0,
+    "financing_cf": 1771493000000.0,
+    "cash_end": 6446933000000.0,
+    "depreciation": 903193000000.0,
+    "_provenance": {
+      "parser_version": "wcomp_parser_v2_parent_preferred",
+      "net_income_basis": "parent_preferred"
+    }
+  },
+  "annual_2026": {}
+}

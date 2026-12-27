@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import argparse
 import math
 import statistics
 import sys
@@ -10,7 +11,9 @@ from datetime import date, datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
+# The workspace root has a legacy config.py; force runtime imports so this
+# audit always reads the PostgreSQL primary regardless of cwd.
+if not sys.path or sys.path[0] != str(ROOT):
     sys.path.insert(0, str(ROOT))
 
 from db_utils import connect_stock_db  # noqa: E402
@@ -19,7 +22,9 @@ OUT = ROOT / "research_outputs" / "forward_validation_latest.json"
 TARGET_HORIZON = 20
 MIN_SIGNALS = 30
 MIN_CALENDAR_DAYS = 90
-ALLOWED_STRATEGIES = ("v_gc", "v_contract_momentum")
+ALLOWED_STRATEGIES = (
+    "v_gc", "v_contract_momentum", "v2", "sector_focus", "sc_v2", "sc_sector_focus",
+)
 
 
 def wilson_interval(wins: int, total: int, z: float = 1.96) -> tuple[float | None, float | None]:
@@ -32,14 +37,15 @@ def wilson_interval(wins: int, total: int, z: float = 1.96) -> tuple[float | Non
     return (centre - margin) / denominator, (centre + margin) / denominator
 
 
-def audit() -> dict:
-    conn = connect_stock_db()
+def audit(*, persist: bool = True) -> dict:
+    conn = connect_stock_db(readonly=True)
+    strategy_placeholders = ",".join("?" for _ in ALLOWED_STRATEGIES)
     rows = conn.execute(
-        """SELECT s.strategy_id,s.signal_date,s.stock_code,s.available_at,
+        f"""SELECT s.strategy_id,s.signal_date,s.stock_code,s.available_at,
                   s.signal_payload_json,o.return_pct,o.max_gain_pct,o.max_loss_pct,o.status
            FROM live_signal_registry s JOIN live_signal_outcomes o ON o.signal_id=s.signal_id
            WHERE s.action='BUY_CANDIDATE' AND o.horizon_days=?
-             AND s.strategy_id IN (?,?)
+             AND s.strategy_id IN ({strategy_placeholders})
            ORDER BY s.strategy_id,s.available_at,s.signal_date""",
         (TARGET_HORIZON, *ALLOWED_STRATEGIES),
     ).fetchall()
@@ -99,10 +105,17 @@ def audit() -> dict:
                    "min_calendar_days": MIN_CALENDAR_DAYS, "no_automatic_live_approval": True},
         "strategies": strategies,
     }
-    OUT.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    if persist:
+        OUT.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
     conn.close()
     return result
 
 
 if __name__ == "__main__":
-    print(json.dumps(audit(), ensure_ascii=False, indent=2))
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--no-persist", action="store_true",
+        help="read-only audit: do not overwrite forward_validation_latest.json",
+    )
+    args = parser.parse_args()
+    print(json.dumps(audit(persist=not args.no_persist), ensure_ascii=False, indent=2))

@@ -24,6 +24,7 @@ import {
 } from './strategyResearchGate';
 import BacktestView from './BacktestView';
 import FactorValidationPanel, { QuantStatsPanel } from './FactorValidationPanel';
+import { EvidenceBadge, MetricValue } from './EvidenceBadge';
 import PriceIntegrityCard from './PriceIntegrityCard';
 import Screener from './Screener';
 
@@ -53,6 +54,7 @@ const STRATEGY_HUB_STRATEGIES = [
   { key:'earnings_conviction', label:'V-EARNINGS 실적가속집중배분', screenTab:'combo', comboLogic:null, color:'#a16207' },
   { key:'moonshot_turnaround', label:'V-MOONSHOT 턴어라운드발굴', screenTab:'combo', comboLogic:null, color:'#c026d3' },
   { key:'contract_momentum', label:'V-CONTRACT 해외수주', screenTab:'combo', comboLogic:null, color:'#2563eb' },
+  { key:'rank_accumulation', label:'V-ACCUM 상대순위 매집(보조)', screenTab:'trend', comboLogic:null, color:'#0f766e' },
 ];
 const STRATEGY_HUB_PERIOD_LABELS = ['20.3~21.11\n상승장','21.12~22.10\n하락장','22.11~23.10\n회복장','23.11~24.12\nAI랠리','24.6~25.5\n최근','25.6~26.3\n최신'];
 const STRATEGY_HUB_PERIOD_COLORS = ['#dc2626','#2563eb','#b45309','#dc2626','#334155','#0891b2'];
@@ -65,6 +67,21 @@ const STRATEGY_HUB_PERIOD_COLORS = ['#dc2626','#2563eb','#b45309','#dc2626','#33
 // earnings_conviction/moonshot_turnaround는 신규 실측치 반영(이전엔 이 표에 없었음).
 const STRATEGY_HUB_CONTINUOUS_RETURNS = {};
 
+// 2026-10-17: 독립 전략 슬리브 최적 후보. 실거래 수치가 아니라 고정 run 원장으로
+// 재현한 연구 스냅샷이며, 통합 MDD·90일 모의체결 게이트 전에는 자동주문에 쓰지 않는다.
+const ISOLATED_SLEEVE_CANDIDATE = {
+  label: '독립 슬리브 후보 · sector_focus 70% + v2 30%',
+  ticketPct: '6%',
+  median: 524.52,
+  minimum: 484.79,
+  maximum: 545.14,
+  cv: 3.06,
+  recent: 16.69,
+  integratedMdd: -36.86,
+  costStress3x: 482.29,
+  status: '연구 후보 · 자동주문 차단',
+};
+
 
 // ── StrategyHub (module-level: App 재렌더와 무관하게 안정적인 컴포넌트 identity 유지) ──
   // 모듈 레벨 캐시: StrategyHub가 예기치 않게 반복 마운트/언마운트되어도(예: 부모 재렌더에 의한
@@ -74,7 +91,7 @@ const STRATEGY_HUB_CONTINUOUS_RETURNS = {};
   // 2026-09-27(사용자 지시): 전략 센터 내부 탭(성과 매트릭스/1억원 연속운용/전략 설명/검증 이력/팩터 검증/데이터 라우팅)을
   // Stock Info처럼 왼쪽 메뉴(+ 섹션)에서 바로 열 수 있게 initialHubTab을 받는다. MarketRadarView의 initialSector와 같은 패턴.
   const StrategyHub = ({ changeStock, changeTab, initialHubTab = 'matrix' }) => {
-    const [hubTab, setHubTab]             = React.useState(initialHubTab);
+    const [hubTab]             = React.useState(initialHubTab);
     const [selectedStrat, setSelectedStrat] = React.useState('high_profit_compound');
     // 전략을 고르면 성과 매트릭스는 그대로 두고 그 아래/옆에 추천 종목 패널만 연다(2026-10-05)
     const [picked, setPicked] = React.useState(false);
@@ -95,6 +112,8 @@ const STRATEGY_HUB_CONTINUOUS_RETURNS = {};
     const [strategyDataLab, setStrategyDataLab] = React.useState(null);
     const [backtestMatrix, setBacktestMatrix] = React.useState(() => _strategyHubMatrixCache);
     const [backtestMatrixError, setBacktestMatrixError] = React.useState('');
+    const [strategyCenterAudit, setStrategyCenterAudit] = React.useState(null);
+    const [forwardValidation, setForwardValidation] = React.useState(null);
     // QuantStats 요약(연구 산출물): 전략별 Sharpe·MDD·CAGR와 곡선 출처(engine=실측, 근사=거래로그+가격 MTM)
     const [qsMap, setQsMap] = React.useState({});
     React.useEffect(() => {
@@ -175,6 +194,20 @@ const STRATEGY_HUB_CONTINUOUS_RETURNS = {};
         .then(r => r.json())
         .then(d => setStrategyResearch(d))
         .catch(() => {});
+    }, []);
+
+    React.useEffect(() => {
+      fetch(API('/api/backtest/strategy-center-audit'))
+        .then(r => r.ok ? r.json() : null)
+        .then(d => setStrategyCenterAudit(d))
+        .catch(() => setStrategyCenterAudit(null));
+    }, []);
+
+    React.useEffect(() => {
+      fetch(API('/api/backtest/forward-validation'))
+        .then(r => r.ok ? r.json() : null)
+        .then(d => setForwardValidation(d))
+        .catch(() => setForwardValidation(null));
     }, []);
 
     React.useEffect(() => {
@@ -264,6 +297,8 @@ const STRATEGY_HUB_CONTINUOUS_RETURNS = {};
       (backtestMatrix?.strategies || []).map(item => [item.strategy, item.governance || {}]),
     );
     const TIER_KO = { live_eligible:'실전 승인', paper_core:'종이운용 핵심', offensive_satellite:'공격 위성', validation_queue:'검증 대기', retired:'퇴역' };
+    const READINESS_KO = { research:'연구 전용', validated:'검증 완료', paper:'종이운용 가능', limited_live:'제한 운용 승인', operational:'운영 후보' };
+    const readinessColor = { research:'#b45309', validated:'#2563eb', paper:'#047857', limited_live:'#7c3aed', operational:'#0f766e' };
     const governanceBadges = (g) => {
       const b = [];
       if (g?.decision_flag === 'forward_validation_pending_60d') b.push({ text:'전진 검증 중', color:'#7c3aed', title:'60거래일 전진 검증 조건부 승격(W6 결정, REVIEW_PLAN §34-3)' });
@@ -285,7 +320,7 @@ const STRATEGY_HUB_CONTINUOUS_RETURNS = {};
       if (availableStrategies.length > 0 && !availableStrategies.some(strategy => strategy.key === selectedStrat)) {
         setSelectedStrat(availableStrategies[0].key);
       }
-    }, [backtestMatrix, selectedStrat]);
+    }, [availableStrategies, selectedStrat]);
     React.useEffect(() => {
       if (!selectedStrat) return;
       let cancelled = false;
@@ -361,7 +396,6 @@ const STRATEGY_HUB_CONTINUOUS_RETURNS = {};
     const qualitySweepRun = (topN) => qualityOverlaySweepRuns.find(r => Number(r.top_n) === topN) || {};
     const qualityBtMetric = (name) => qualityOverlayBtSummaries.find(r => r.name === name) || {};
     const qBaseTop20 = qualityRankMetric('monthly_top20_model');
-    const qBalancedTop20 = qualityRankMetric('monthly_top20_quality_balanced');
     const qSweepTop10Base = qualitySweepRun(10).baseline_test || {};
     const qSweepTop10Best = (qualitySweepRun(10).robust_candidates || [])[0] || {};
     const qBtModelTop10 = qualityBtMetric('test_2024h2_2026_model_top10');
@@ -386,16 +420,6 @@ const STRATEGY_HUB_CONTINUOUS_RETURNS = {};
         body: 'StockEasy 2026-06-28 스냅샷으로 전수 대조했습니다. 두산에너빌리티는 원자력으로 분리, 솔브레인홀딩스→솔브레인, 인터플렉스→이수페타시스, 펄어비스/091990 바이오 오염 제거, 현대건설→HD현대중공업 교정을 반영했습니다.',
       },
     ];
-
-    // 연구 화면(팩터 검증)은 사용자 검토 전이라 기능 플래그로 가린다: 브라우저 콘솔에서 localStorage.setItem('research_lab_tab','1') 후 새로고침
-    const showFactorTab = (() => { try { return localStorage.getItem('research_lab_tab') === '1'; } catch { return false; } })();
-    const hubTabStyle = (key) => ({
-      padding:'0.35rem 1rem', borderRadius:'8px', cursor:'pointer', fontSize:'0.82rem',
-      fontWeight: hubTab===key ? 700 : 400,
-      border: `1px solid ${hubTab===key ? 'rgba(217,119,6,0.55)' : 'var(--glass-border)'}`,
-      background: hubTab===key ? 'rgba(217,119,6,0.14)' : 'transparent',
-      color: hubTab===key ? '#b45309' : 'var(--text-secondary)',
-    });
 
     return (
       <div className="fade-in" style={{display:'flex',flexDirection:'column',gap:'0.75rem'}}>
@@ -731,6 +755,138 @@ const STRATEGY_HUB_CONTINUOUS_RETURNS = {};
           </div>
         )}
 
+        {hubTab==='matrix' && strategyCenterAudit && (
+          <div style={{padding:'0.7rem 0.9rem',borderRadius:8,
+            background:'rgba(180,83,9,0.07)',border:'1px solid rgba(180,83,9,0.28)',
+            color:'#92400e',fontSize:'0.72rem',lineHeight:1.6}}>
+            <div style={{fontWeight:800,marginBottom:3}}>재검증 감사 · {strategyCenterAudit.selected_suite_count || 0}개 전략 / {strategyCenterAudit.period_cell_count || 0}개 구간</div>
+            <div>
+              수정 후 재검증 후보 <b>{strategyCenterAudit.counts?.revalidate_after_repair || 0}</b>개 · 방법론 재검증 필요 <b>{strategyCenterAudit.counts?.blocked_by_methodology || 0}</b>개 · 그중 성과 유망 <b>{strategyCenterAudit.promising_but_blocked_count || 0}</b>개
+            </div>
+            <div style={{marginTop:3,color:'#78350f'}}>
+              최신 선택 구간 종료일: <b>{strategyCenterAudit.latest_selected_end_date || '-'}</b>. 데이터·방법론 차단 전략의 과거 수익률은 매수 근거로 자동 승격하지 않습니다.
+            </div>
+            {(strategyCenterAudit.repair_candidates || []).length > 0 && (
+              <div style={{marginTop:3,color:'#9a3412'}}>수정 후 재실행 대상: {strategyCenterAudit.repair_candidates.join(', ')}</div>
+            )}
+            {strategyCenterAudit.latest_revalidation?.strategies && (
+              <div style={{marginTop:3,color:'#7c2d12'}}>
+                최근 재검증 결과:{' '}
+                {Object.entries(strategyCenterAudit.latest_revalidation.strategies).map(([key, value]) =>
+                  `${key} ${value.average_return_pct == null ? '-' : `${value.average_return_pct >= 0 ? '+' : ''}${value.average_return_pct}%`}`
+                ).join(' · ')} · 선택 반영 안 함
+              </div>
+            )}
+            {strategyCenterAudit.latest_integrity_audit?.strategies && (
+              <div style={{marginTop:5,color:'#1f2937'}}>
+                무결성 감사: 스위트 {strategyCenterAudit.latest_integrity_audit.suite_count || 0}/10개 등록 · 생존편향/가격무결성 통과{' '}
+                <b>{strategyCenterAudit.latest_integrity_audit.strategies.filter(x => x.price_integrity_passed).length}</b>개 · 재현성 통과{' '}
+                <b>{strategyCenterAudit.latest_integrity_audit.strategies.filter(x => x.reproducibility_status === 'passed').length}</b>개 · 승격 준비{' '}
+                <b>{strategyCenterAudit.latest_integrity_audit.promotion_count || 0}</b>개
+                <div style={{marginTop:3,color:'#4b5563'}}>
+                  {strategyCenterAudit.latest_integrity_audit.strategies.map(x =>
+                    `${x.strategy}: ${x.promotion_status === 'ready' ? '통과' : `보류(${(x.blockers || []).join(', ')})`}`
+                  ).join(' · ')}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {hubTab==='matrix' && forwardValidation && (
+          <div data-testid="forward-validation-status" style={{padding:'0.7rem 0.9rem',borderRadius:8,
+            background:'rgba(30,64,175,0.06)',border:'1px solid rgba(37,99,235,0.28)',
+            color:'#1e3a8a',fontSize:'0.72rem',lineHeight:1.6}}>
+            {(() => {
+              const policy = forwardValidation.policy || {};
+              const statusLabel = {
+                passed: '통과',
+                early_fail: '조기 실패',
+                collecting: '전진검증 진행 중',
+                not_started: '미시작',
+                unreadable: '결과 읽기 실패',
+              }[forwardValidation.status] || '확인 필요';
+              const statusColor = forwardValidation.status === 'passed' ? '#047857'
+                : forwardValidation.status === 'early_fail' || forwardValidation.status === 'unreadable' ? '#b91c1c'
+                : '#1d4ed8';
+              return <>
+                <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',gap:'0.5rem',flexWrap:'wrap'}}>
+                  <div style={{fontWeight:800}}>전진검증 실측 · {forwardValidation.checked_at || '아직 실행 전'}</div>
+                  <span style={{fontWeight:800,color:statusColor}}>{statusLabel}</span>
+                </div>
+                <div style={{marginTop:3,color:'#334155'}}>
+                  정책: {policy.horizon_days || 20}거래일 성과 · 전략별 최소 {policy.min_signals || 30}개 신호 · 최소 {policy.min_calendar_days || 90}일 경과
+                  {policy.no_automatic_live_approval ? ' · 표본 충족 전 자동 승격 차단' : ''}
+                </div>
+                {forwardValidation.status === 'collecting' && (
+                  <div style={{marginTop:3,color:'#1d4ed8',fontWeight:700}}>
+                    현재 상태: 전진검증 진행 중 · 신규 신호를 거래일별로 등록하고 20거래일 경과 후 성과를 자동 계산합니다.
+                  </div>
+                )}
+                {(forwardValidation.strategies || []).length > 0 ? (
+                  <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(210px,1fr))',gap:'0.45rem',marginTop:'0.5rem'}}>
+                    {forwardValidation.strategies.map((item) => {
+                      const itemStatus = item.status === 'passed' ? '통과' : item.status === 'early_fail' ? '조기 실패' : '표본 수집 중';
+                      const itemColor = item.status === 'passed' ? '#047857' : item.status === 'early_fail' ? '#b91c1c' : '#1d4ed8';
+                      const completed = Number(item.completed || 0);
+                      const pending = Number(item.pending || 0);
+                      return <div key={`${item.strategy}-${item.strategy_version || ''}`} style={{padding:'0.45rem 0.55rem',border:'1px solid rgba(30,64,175,0.16)',borderRadius:6,background:'rgba(255,255,255,0.52)'}}>
+                        <div style={{display:'flex',justifyContent:'space-between',gap:'0.4rem'}}>
+                          <b>{item.strategy}</b><b style={{color:itemColor}}>{itemStatus}</b>
+                        </div>
+                        <div style={{marginTop:2,color:'#334155'}}>
+                          완료 <MetricValue row={item} metric="completed" value={completed} digits={0} denominator={item.signal_denominator ?? policy.min_signals} /> · 대기 <MetricValue row={item} metric="pending" value={pending} digits={0} denominator={item.signal_denominator ?? policy.min_signals} /> · 경과 <MetricValue row={item} metric="elapsed_calendar_days" value={item.elapsed_calendar_days} digits={0} denominator={item.calendar_denominator} />
+                        </div>
+                        <div style={{color:'#475569'}}>
+                          평균 <MetricValue row={item} metric="mean_return_pct" value={item.mean_return_pct} digits={2} denominator={item.completed ?? completed} /> · 승률 <MetricValue row={item} metric="win_rate_pct" value={item.win_rate_pct} digits={2} denominator={item.completed ?? completed} />
+                        </div>
+                      </div>;
+                    })}
+                  </div>
+                ) : (
+                  <div style={{marginTop:4,color:'#475569'}}>전진검증 신호가 아직 등록되지 않았습니다. 다음 거래일 수집 체인에서 등록합니다.</div>
+                )}
+              </>;
+            })()}
+          </div>
+        )}
+
+        {hubTab === 'matrix' && (
+          <div data-testid="isolated-sleeve-candidate" className="glass-panel" style={{
+            padding:'0.8rem 0.95rem', border:'1px solid rgba(5,150,105,0.35)',
+            background:'rgba(5,150,105,0.06)', color:'#065f46',
+          }}>
+            <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',gap:'0.7rem',flexWrap:'wrap'}}>
+              <div>
+                <div style={{fontWeight:900,fontSize:'0.84rem'}}>🏅 현재 최선 연구 후보</div>
+                <div style={{fontSize:'0.72rem',marginTop:3}}>{ISOLATED_SLEEVE_CANDIDATE.label} · 슬리브 티켓 {ISOLATED_SLEEVE_CANDIDATE.ticketPct}<EvidenceBadge row={{}} metric="ticketPct" denominator={1} status="미분류" /></div>
+              </div>
+              <span style={{padding:'0.2rem 0.5rem',borderRadius:6,fontSize:'0.64rem',fontWeight:800,border:'1px solid rgba(180,83,9,0.35)',color:'#b45309'}}>
+                <EvidenceBadge row={{}} metric="candidate" denominator={12} status="미분류" />
+              </span>
+            </div>
+            <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(105px,1fr))',gap:'0.4rem',marginTop:'0.65rem'}}>
+              {[
+                ['중앙값', ISOLATED_SLEEVE_CANDIDATE.median],
+                ['12회 최저', ISOLATED_SLEEVE_CANDIDATE.minimum],
+                ['12회 최고', ISOLATED_SLEEVE_CANDIDATE.maximum],
+                ['CV', ISOLATED_SLEEVE_CANDIDATE.cv],
+                ['최근 1년', ISOLATED_SLEEVE_CANDIDATE.recent],
+                ['통합 MDD', ISOLATED_SLEEVE_CANDIDATE.integratedMdd],
+                ['비용 3배', ISOLATED_SLEEVE_CANDIDATE.costStress3x],
+              ].map(([label,value]) => (
+                <div key={label} style={{padding:'0.42rem 0.5rem',borderRadius:6,background:'rgba(255,255,255,0.7)',border:'1px solid rgba(5,150,105,0.16)'}}>
+                  <div style={{fontSize:'0.6rem',color:'#475569'}}>{label}</div>
+                  <div style={{fontSize:'0.82rem',fontWeight:900,color:'#047857',marginTop:2}}><MetricValue row={{}} metric={label} value={value} digits={2} denominator={12} status="미분류" />%</div>
+                </div>
+              ))}
+            </div>
+            <div style={{fontSize:'0.66rem',lineHeight:1.5,color:'#334155',marginTop:'0.55rem'}}>
+              독립 현금·포지션 슬리브 기준 연구 스냅샷입니다. 통합 MDD와 비용 스트레스는 계산됐지만 PIT·90일 모의체결·실행 체결 검증이 끝나기 전에는 실거래 추천·자동주문에 사용하지 않습니다.
+            </div>
+          </div>
+        )}
+
 	        {/* ── 3. 전략 선택 (탭 버튼은 왼쪽 메뉴와 중복이라 제거, 2026-10-05) ── */}
 		        {hubTab === 'matrix' && (
 		        <div style={{display:'flex',gap:'0.5rem',alignItems:'center',flexWrap:'wrap'}}>
@@ -761,6 +917,12 @@ const STRATEGY_HUB_CONTINUOUS_RETURNS = {};
               <div style={{display:'flex',gap:'0.35rem',flexWrap:'wrap',justifyContent:'flex-end'}}>
                 <span style={{fontSize:'0.64rem',fontWeight:800,padding:'0.18rem 0.45rem',borderRadius:5,border:'1px solid rgba(15,23,42,0.2)',color:'#334155'}}>
                   {TIER_KO[selectedGovernance.tier] || selectedGovernance.tier || 'unknown'}
+                </span>
+                <span
+                  title={(selectedGovernance.promotion_blockers || []).length ? `승격 차단: ${selectedGovernance.promotion_blockers.join(', ')}` : '현재 검증 계약 기준의 다음 실행 단계'}
+                  style={{fontSize:'0.64rem',fontWeight:800,padding:'0.18rem 0.45rem',borderRadius:5,border:`1px solid ${(readinessColor[selectedGovernance.readiness_state] || '#64748b')}55`,color:readinessColor[selectedGovernance.readiness_state] || '#64748b'}}
+                >
+                  {READINESS_KO[selectedGovernance.readiness_state] || '상태 미정'}
                 </span>
                 {governanceBadges(selectedGovernance).map(b => (
                   <span key={b.text} title={b.title} style={{fontSize:'0.64rem',fontWeight:800,padding:'0.18rem 0.45rem',borderRadius:5,border:`1px solid ${b.color}55`,color:b.color}}>{b.text}</span>
@@ -918,6 +1080,10 @@ const STRATEGY_HUB_CONTINUOUS_RETURNS = {};
                 <span style={{fontSize:'0.66rem',color:'#b45309',fontWeight:600}}>
                   실행 명세·run hash가 없는 결과는 레거시 참고값이며 전략 추천과 순위 산정에 사용하지 않습니다.
                 </span>
+                <span style={{fontSize:'0.66rem',color:'var(--text-secondary)'}}>
+                  구간 수익률은 6개 구간 백테스트 결과입니다. PIT 검증·PIT 근사·레거시는 실행 완료 여부가 아니라 데이터 검증 수준이며,
+                  연속운용 실측은 별도 단일계좌 실행이 있는 전략만 표시합니다.
+                </span>
                 <label style={{fontSize:'0.68rem',display:'flex',alignItems:'center',gap:4,cursor:'pointer'}}>
                   <input type="checkbox" checked={showRetired} onChange={e => setShowRetired(e.target.checked)} />
                   퇴역 포함 보기 ({availableStrategies.filter(s => (strategyGovernance[s.key] || {}).tier === 'retired').length})
@@ -954,7 +1120,7 @@ const STRATEGY_HUB_CONTINUOUS_RETURNS = {};
                       <th style={{...thSt,minWidth:'76px',textAlign:'center',fontSize:'0.66rem',background:'rgba(5,150,105,0.18)',borderLeft:'2px solid rgba(5,150,105,0.4)',cursor:'pointer',userSelect:'none'}}
 	                        title="클릭: 누적수익 정렬 (오름/내림 토글)"
 	                        onClick={() => setStratSort(p => ({ key:'cum', dir: p.key==='cum' && p.dir==='desc' ? 'asc' : 'desc' }))}
-	                      >연속운용 실측 {stratSort.key==='cum' ? (stratSort.dir==='desc' ? '▼' : '▲') : '↕'}<br/><span style={{fontSize:'0.55rem',opacity:0.7}}>2020.03~2026.03 단일계좌, 참고용(미등록)</span></th>
+                      >연속운용 실측 {stratSort.key==='cum' ? (stratSort.dir==='desc' ? '▼' : '▲') : '↕'}<br/><span style={{fontSize:'0.55rem',opacity:0.7}}>2020.03~2026.03 단일계좌, 참고용(미등록)</span></th>
                       <th style={{...thSt,minWidth:'96px',textAlign:'center',fontSize:'0.66rem'}} title="QuantStats 일간 곡선 기준. 근사=거래로그+가격 MTM 재구성(엔진 MDD와 일치 확인된 전략만 신뢰)">QuantStats<br/><span style={{fontSize:'0.55rem',opacity:0.6}}>Sharpe · MDD</span></th>
                       <th style={{...thSt,minWidth:'130px',textAlign:'left',fontSize:'0.66rem'}}>강점 요약</th>
                     </tr>
@@ -1071,8 +1237,14 @@ const STRATEGY_HUB_CONTINUOUS_RETURNS = {};
                                   color: cumRet == null ? 'rgba(15,23,42,0.88)' : cumRet > 200 ? '#047857' : cumRet > 50 ? '#047857' : cumRet >= 0 ? 'rgba(15,23,42,0.6)' : '#2563eb',
                                   fontWeight: cumRet != null && cumRet > 100 ? 800 : 600,
                                   fontSize:'0.8rem'}}
-                                  title={cumTrades ? `거래 ${cumTrades}건, 승률 ${contReturns[s.key]?.win}%` : ''}>
-                                  {cumRet == null ? '미실측' : (cumRet >= 0 ? '+' : '') + cumRet + '%'}
+                                  title={cumTrades
+                                    ? `연속운용 실측: 거래 ${cumTrades}건, 승률 ${contReturns[s.key]?.win}%`
+                                    : (validRets.length
+                                      ? `연속운용 실측 결과 없음. 6개 구간 백테스트 평균은 ${s.dynAvg >= 0 ? '+' : ''}${s.dynAvg}%이며, 두 값은 서로 다른 실행입니다.`
+                                      : '구간 백테스트 결과 없음')}>
+                                  {cumRet == null ? (
+                                    validRets.length ? <><span style={{fontSize:'0.62rem',color:'#b45309'}}>연속운용 없음</span><br/><span style={{fontSize:'0.68rem'}}>구간 평균 {s.dynAvg >= 0 ? '+' : ''}{s.dynAvg}%</span></> : '구간 결과 없음'
+                                  ) : (cumRet >= 0 ? '+' : '') + cumRet + '%'}
                                 </td>
                               </React.Fragment>
                             );
@@ -1419,7 +1591,6 @@ const STRATEGY_HUB_CONTINUOUS_RETURNS = {};
             {/* ── Risk Parity 포지션 사이즈 분석 ── */}
             {rpAnalysis && rpAnalysis.positions?.length > 0 && (() => {
               const oversize = rpAnalysis.positions.filter(p => p.sizing_status === 'OVERSIZE');
-              const undersize = rpAnalysis.positions.filter(p => p.sizing_status === 'UNDERSIZE');
               const portRisk = rpAnalysis.portfolio_daily_risk_pct;
               const rp = rpAnalysis.rp_params;
               return (
@@ -1509,7 +1680,7 @@ const STRATEGY_HUB_CONTINUOUS_RETURNS = {};
 	          </div>
 	        )}
 
-		        {hubTab === 'continuous' && false && (() => {
+	        {hubTab === '__disabled_continuous_legacy__' && (() => {
 	          const rows = [...STRATEGY_HUB_STRATEGIES]
 	            .filter(s => contReturns[s.key])
 	            .map(s => {
@@ -1602,7 +1773,7 @@ const STRATEGY_HUB_CONTINUOUS_RETURNS = {};
 	        )}
 
 	        {hubTab === 'ledger' && <ExperimentLedgerPanel />}
-	        {hubTab === 'factor' && showFactorTab && <><FactorValidationPanel /><QuantStatsPanel /></>}
+        {hubTab === 'factor' && <><FactorValidationPanel /><QuantStatsPanel /></>}
 
         {hubTab === 'data-lab' && (
           <div style={{display:'flex',flexDirection:'column',gap:'0.75rem'}}>
@@ -1698,7 +1869,10 @@ const ExperimentLedgerPanel = () => {
     setError('');
     const qs = key ? `?strategy_key=${encodeURIComponent(key)}` : '';
     fetch(API(`/api/backtest/experiment-ledger${qs}`))
-      .then(r => r.json())
+      .then(r => {
+        if (!r.ok) throw new Error(`API ${r.status}`);
+        return r.json();
+      })
       .then(d => {
         setItems(d.items || []);
         setStrategyKeys(d.strategy_keys || []);

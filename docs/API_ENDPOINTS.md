@@ -1,6 +1,6 @@
 # API 엔드포인트 목록 (자동 생성)
 
-> `scripts/ops/gen_api_doc.py` 생성 — 2026-10-14 기준 522개 / 그룹 62개. **수동 편집 금지**(서버 기동 후 재실행). 파라미터는 `http://127.0.0.1:8000/docs`.
+> `scripts/ops/gen_api_doc.py` 생성 — 2026-10-21 기준 544개 / 그룹 65개. **수동 편집 금지**(서버 기동 후 재실행). 파라미터는 `http://127.0.0.1:8000/docs`.
 
 ## `/` (1)
 `GET /`
@@ -14,8 +14,8 @@
 ## `/api/antigravity` (1)
 `GET /monitoring-status`
 
-## `/api/backtest` (43)
-`GET /combinations/list`, `POST /combinations/simulate`, `GET /continuous-returns`, `GET /experiment-ledger`, `GET /hardening-plan`, `GET /list`, `GET /matrix`, `GET /monthly-picks`, `GET /registry`, `GET /registry/candidates`, `POST /registry/select`, `POST /registry/suites`, `POST /run`, `POST /run-all-matrix`, `POST /run-composite`, `POST /run-deep-recovery`, `POST /run-golden-cross`, `POST /run-high-profit-compound`, `POST /run-low-base-breakout`, `POST /run-minervini`, `POST /run-recovery`, `POST /run-regime-adaptive`, `POST /run-sector`, `POST /run-turnaround`, `POST /run-v1`, `POST /run-v1-dart`, `POST /run-v1-value`, `POST /run-v10`, `POST /run-v10-hs`, `POST /run-v11`, `POST /run-v11-hs`, `POST /run-v12`, `POST /run-v2`, `POST /run-v5`, `POST /run-v8`, `POST /run-vbr`, `GET /security-master/{stock_code}`, `GET /strategies`, `POST /strategy-research/rebuild`, `GET /strategy-research/summary`, `GET /verification/{run_hash}`, `GET /{run_id}`, `DELETE /{run_id}`
+## `/api/backtest` (45)
+`GET /combinations/list`, `POST /combinations/simulate`, `GET /continuous-returns`, `GET /experiment-ledger`, `GET /forward-validation`, `GET /hardening-plan`, `GET /list`, `GET /matrix`, `GET /monthly-picks`, `GET /registry`, `GET /registry/candidates`, `POST /registry/select`, `POST /registry/suites`, `POST /run`, `POST /run-all-matrix`, `POST /run-composite`, `POST /run-deep-recovery`, `POST /run-golden-cross`, `POST /run-high-profit-compound`, `POST /run-low-base-breakout`, `POST /run-minervini`, `POST /run-recovery`, `POST /run-regime-adaptive`, `POST /run-sector`, `POST /run-turnaround`, `POST /run-v1`, `POST /run-v1-dart`, `POST /run-v1-value`, `POST /run-v10`, `POST /run-v10-hs`, `POST /run-v11`, `POST /run-v11-hs`, `POST /run-v12`, `POST /run-v2`, `POST /run-v5`, `POST /run-v8`, `POST /run-vbr`, `GET /security-master/{stock_code}`, `GET /strategies`, `GET /strategy-center-audit`, `POST /strategy-research/rebuild`, `GET /strategy-research/summary`, `GET /verification/{run_hash}`, `GET /{run_id}`, `DELETE /{run_id}`
 
 ## `/api/buy-candidates` (6)
 `GET /`, `POST /`, `GET /auto-board`, `GET /short-sell/{stock_code}`, `PATCH /{stock_code}`, `DELETE /{stock_code}`
@@ -25,6 +25,9 @@
 
 ## `/api/cash-conversion-signals` (3)
 `POST /rebuild`, `GET /stock/{stock_code}`, `GET /top`
+
+## `/api/cherry-notes` (5)
+`GET /company/{code}/timeline`, `GET /insights`, `GET /summary`, `GET /thread`, `GET /threads`
 
 ## `/api/cherry-screener` (4)
 `GET /`, `GET /analysis/{stock_code}`, `GET /detail/{stock_code}`, `POST /precompute`
@@ -58,6 +61,9 @@
 
 ## `/api/employment-v2` (8)
 `GET /annual-top`, `GET /annual-trend`, `GET /chart`, `GET /insurance`, `GET /insurance/chart`, `GET /quality`, `GET /trend`, `GET /yearly`
+
+## `/api/energy-outlook` (4)
+`GET /company/{code}`, `GET /posts`, `GET /research`, `GET /summary`
 
 ## `/api/etf-check` (8)
 `GET /etf-list/{stock_code}`, `GET /search`, `GET /source-control`, `GET /status`, `GET /tab1`, `GET /tab2`, `GET /tab3`, `GET /tab4`
@@ -113,8 +119,8 @@
 ## `/api/order-contracts` (7)
 `GET /backlog/{stock_code}`, `POST /collect/today`, `POST /collect/{stock_code}`, `GET /screener/surge`, `GET /stock/{stock_code}`, `DELETE /{contract_id}`, `PATCH /{contract_id}/verify`
 
-## `/api/paper-trading` (3)
-`POST /fill`, `POST /intake`, `GET /summary`
+## `/api/paper-trading` (4)
+`POST /fill`, `POST /intake`, `GET /stockeasy-mirror`, `GET /summary`
 
 ## `/api/peer-compare` (1)
 `GET /compare`
@@ -160,6 +166,9 @@
 
 ## `/api/strategy-data-lab` (1)
 `GET /overview`
+
+## `/api/surge-drop` (10)
+`GET /backtest`, `GET /candidates`, `GET /compare`, `GET /operational`, `GET /strategy`, `GET /strategy-candidates`, `POST /virtual/fill`, `POST /virtual/intake`, `GET /virtual/summary`, `GET /walk-forward`
 
 ## `/api/sysmap` (1)
 `GET /overview`

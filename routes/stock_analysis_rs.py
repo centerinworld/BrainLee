@@ -6,21 +6,19 @@ import os
 import sqlite3
 import threading
 import statistics
-import base64
 import time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Query
-import requests
+from endpoint_swr_cache import endpoint_swr_cache, swr_endpoint
 
 router = APIRouter()
 
 DB_PATH = "/Volumes/Realtek_NVME/stock_dashboard/runtime/stock.db"
 CACHE_PATH = "/Volumes/Realtek_NVME/stock_dashboard/runtime/scratch/stock_analysis_rs_cache.json"
 KST = timezone(timedelta(hours=9))
-STOCKEASY_API_BASE = "https://stockeasy.intellio.kr/stockdata"
 OPEN_SLOT_MINUTES = 10
 OPEN_TTL_SEC = 600
 CLOSED_TTL_SEC = 86400
@@ -29,6 +27,8 @@ CLOSED_TTL_SEC = 86400
 _cache_file_lock = threading.Lock()
 _compute_events: dict[str, threading.Event] = {}
 _compute_events_lock = threading.Lock()
+_THEME_MEMBERSHIP_SNAPSHOT_READY = False
+_THEME_MEMBERSHIP_SNAPSHOT_READY_LOCK = threading.Lock()
 
 
 def _conn() -> sqlite3.Connection:
@@ -214,19 +214,27 @@ def _fetch_sector_maps(conn: sqlite3.Connection) -> tuple[dict[str, list[str]], 
 
 
 def _ensure_theme_membership_snapshot(conn: sqlite3.Connection) -> None:
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS theme_membership_snapshot (
-            snapshot_date TEXT NOT NULL,
-            stock_code TEXT NOT NULL,
-            stock_name TEXT,
-            theme TEXT NOT NULL,
-            taxonomy TEXT NOT NULL,
-            source TEXT NOT NULL,
-            captured_at TEXT DEFAULT CURRENT_TIMESTAMP,
-            PRIMARY KEY (snapshot_date, stock_code, theme, taxonomy, source)
-        )
-    """)
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_theme_snapshot_date ON theme_membership_snapshot(snapshot_date, taxonomy)")
+    global _THEME_MEMBERSHIP_SNAPSHOT_READY
+    if _THEME_MEMBERSHIP_SNAPSHOT_READY:
+        return
+    with _THEME_MEMBERSHIP_SNAPSHOT_READY_LOCK:
+        if _THEME_MEMBERSHIP_SNAPSHOT_READY:
+            return
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS theme_membership_snapshot (
+                snapshot_date TEXT NOT NULL,
+                stock_code TEXT NOT NULL,
+                stock_name TEXT,
+                theme TEXT NOT NULL,
+                taxonomy TEXT NOT NULL,
+                source TEXT NOT NULL,
+                captured_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (snapshot_date, stock_code, theme, taxonomy, source)
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_theme_snapshot_date ON theme_membership_snapshot(snapshot_date, taxonomy)")
+        conn.commit()
+        _THEME_MEMBERSHIP_SNAPSHOT_READY = True
 
 
 def capture_theme_membership_snapshot(snapshot_date: str | None = None) -> dict:
@@ -286,7 +294,7 @@ def _latest_universe(conn: sqlite3.Connection) -> dict[str, dict]:
 def _fetch_recent_prices(conn: sqlite3.Connection, code_meta: dict[str, dict], n: int = 260, as_of: str | None = None) -> dict[str, list[sqlite3.Row]]:
     if not code_meta:
         return {}
-    placeholders = ",".join("?" * len(code_meta))
+    values = ",".join("(?)" for _ in code_meta)
     date_filter = "AND p.date <= ?" if as_of else ""
     params = list(code_meta.keys())
     if as_of:
@@ -294,18 +302,19 @@ def _fetch_recent_prices(conn: sqlite3.Connection, code_meta: dict[str, dict], n
     params.append(n)
     rows = conn.execute(
         f"""
-        WITH ranked AS (
-          SELECT p.stock_code, p.date, p.close, p.volume, COALESCE(p.trade_amount,0) trade_amount,
-                 ROW_NUMBER() OVER (PARTITION BY p.stock_code ORDER BY p.date DESC) rn
-          FROM price_history p
-          WHERE p.stock_code IN ({placeholders})
-            AND p.close > 0
-            {date_filter}
-        )
-        SELECT stock_code, date, close, volume, trade_amount
-        FROM ranked
-        WHERE rn <= ?
-        ORDER BY stock_code, date DESC
+        WITH v(code) AS (VALUES {values})
+        SELECT v.code AS stock_code, p.date, p.close, p.volume, COALESCE(p.trade_amount,0) trade_amount
+        FROM v
+        CROSS JOIN LATERAL (
+            SELECT p.date, p.close, p.volume, p.trade_amount
+            FROM price_history p
+            WHERE p.stock_code=v.code
+              AND p.close > 0
+              {date_filter}
+            ORDER BY p.date DESC
+            LIMIT ?
+        ) p
+        ORDER BY v.code, p.date DESC
         """,
         params,
     ).fetchall()
@@ -316,19 +325,28 @@ def _fetch_recent_prices(conn: sqlite3.Connection, code_meta: dict[str, dict], n
 
 
 def _fetch_bench_series(conn: sqlite3.Connection, as_of: str | None = None) -> dict[str, list[float]]:
+    benchmark_codes = ("KOSPI", "KOSDAQ", "^KS11", "^KQ11")
+    values = ",".join("(?)" for _ in benchmark_codes)
     date_filter = "AND date <= ?" if as_of else ""
-    params = [as_of] if as_of else []
+    params = list(benchmark_codes)
+    if as_of:
+        params.append(as_of)
+    params.append(260)
     rows = conn.execute(
         f"""
-        WITH ranked AS (
-          SELECT stock_code, date, close,
-                 ROW_NUMBER() OVER (PARTITION BY stock_code ORDER BY date DESC) rn
-          FROM price_history
-          WHERE stock_code IN ('KOSPI','KOSDAQ','^KS11','^KQ11')
-            AND close > 0
-            {date_filter}
-        )
-        SELECT stock_code, close FROM ranked WHERE rn <= 260 ORDER BY stock_code, rn
+        WITH v(code) AS (VALUES {values})
+        SELECT v.code AS stock_code, p.close
+        FROM v
+        CROSS JOIN LATERAL (
+            SELECT p.date, p.close
+            FROM price_history p
+            WHERE p.stock_code=v.code
+              AND p.close > 0
+              {date_filter}
+            ORDER BY p.date DESC
+            LIMIT ?
+        ) p
+        ORDER BY v.code, p.date DESC
         """,
         params,
     ).fetchall()
@@ -352,54 +370,6 @@ def _fetch_ibd_rs_map(conn) -> tuple[dict[str, int], str | None]:
         return {str(r["stock_code"]): int(r["rs_score"]) for r in rows}, str(latest)
     except Exception:
         return {}, None
-
-
-def _base36(n: int) -> str:
-    chars = "0123456789abcdefghijklmnopqrstuvwxyz"
-    if n == 0:
-        return "0"
-    out = ""
-    while n:
-        n, rem = divmod(n, 36)
-        out = chars[rem] + out
-    return out
-
-
-def _stockeasy_app_token() -> str:
-    bucket = int(time.time() // 30)
-    sig = ((0x45D9F3B * bucket) ^ 0xDEADBEEF) & 0xFFFFFFFF
-    return base64.b64encode(f"{bucket}.{_base36(sig)}".encode("utf-8")).decode("ascii")
-
-
-def _fetch_stockeasy_sector_rs(sector_level: str = "major", top_n: int = 10) -> list[dict]:
-    try:
-        url = f"{STOCKEASY_API_BASE}/api/v1/rs/sectors?top_n={top_n}&sector_level={sector_level}"
-        r = requests.get(
-            url,
-            headers={
-                "Accept": "application/json",
-                "User-Agent": "Mozilla/5.0",
-                "X-App-Token": _stockeasy_app_token(),
-            },
-            timeout=3,
-        )
-        if not r.ok:
-            return []
-        j = r.json()
-        if j.get("status") != "success":
-            return []
-        out = []
-        for it in j.get("data") or []:
-            dist = it.get("distribution") or {}
-            cnt = int((dist.get("strong") or 0) + (dist.get("neutral") or 0) + (dist.get("weak") or 0))
-            out.append({
-                "sector": str(it.get("sector_name") or "").strip(),
-                "avg_rs": round(float(it.get("weighted_avg_rs") or 0.0), 2),
-                "count": cnt,
-            })
-        return [x for x in out if x.get("sector")]
-    except Exception:
-        return []
 
 
 def _compute_rs_dashboard() -> dict:
@@ -689,7 +659,31 @@ def _compute_52w_high_dashboard() -> dict:
     try:
         as_of = _latest_full_price_date(conn)
         code_meta = _latest_universe(conn)
-        by_code = _fetch_recent_prices(conn, code_meta, 260, as_of=as_of)
+        by_code: dict[str, list[sqlite3.Row]] = defaultdict(list)
+        if code_meta:
+            values = ",".join("(?)" for _ in code_meta)
+            params = list(code_meta.keys()) + ([as_of] if as_of else []) + [260]
+            date_filter = "AND p.date <= ?" if as_of else ""
+            recent_rows = conn.execute(
+                f"""
+                WITH v(code) AS (VALUES {values})
+                SELECT v.code AS stock_code, p.date, p.close, p.volume, COALESCE(p.trade_amount,0) trade_amount
+                FROM v
+                CROSS JOIN LATERAL (
+                    SELECT p.date, p.close, p.volume, p.trade_amount
+                    FROM price_history p
+                    WHERE p.stock_code=v.code
+                      AND p.close > 0
+                      {date_filter}
+                    ORDER BY p.date DESC
+                    LIMIT ?
+                ) p
+                ORDER BY v.code, p.date DESC
+                """,
+                params,
+            ).fetchall()
+            for row in recent_rows:
+                by_code[str(row["stock_code"])].append(row)
         major_map, middle_map = _fetch_sector_maps(conn)
 
         out = []
@@ -976,10 +970,13 @@ def get_theme_composition():
 
 @router.post("/theme-composition/capture")
 def capture_theme_composition():
-    return capture_theme_membership_snapshot()
+    result = capture_theme_membership_snapshot()
+    endpoint_swr_cache.pop(("stock-analysis-rs", "theme-composition-tags"))
+    return result
 
 
 @router.get("/theme-composition/tags")
+@swr_endpoint(("stock-analysis-rs", "theme-composition-tags"), 180)
 def get_tag_theme_composition():
     """Compare only like-for-like daily snapshots of the RS tag taxonomy."""
     conn = _conn()

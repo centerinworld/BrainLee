@@ -19,6 +19,7 @@ from issuer_pdf_fallback import validated_domestic_exceptions
 DOMESTIC_CODE = re.compile(r"^[0-9]{6}$")
 MIN_SAMPLE_SIZE = 60
 MAX_ISSUER_LAG_DAYS = 10
+MIN_PARTIAL_COVERAGE = 0.99
 
 
 def initialize(conn: sqlite3.Connection) -> None:
@@ -162,6 +163,19 @@ def _quality_gate(conn: sqlite3.Connection, day: str) -> dict:
             failures.append("amount_median_smape")
     elif not control or control["mode"] != "krx_primary" or int(control["consecutive_pass_days"] or 0) < 5:
         failures.append("direct_source_not_certified")
+    # Exceptions can satisfy the membership gate, but their source PDF is
+    # still non-success and must remain in the publication receipt.
+    failed_etfs = [
+        {"etf_ticker": ticker, "status": status}
+        for ticker, status in rows
+        if status != "success"
+    ]
+    partial = bool(
+        failed_etfs
+        and (successful + len(exceptions)) / max(universe, 1) >= MIN_PARTIAL_COVERAGE
+        and scale == universe_raw
+        and set(failures).issubset({"domestic_membership_unresolved"})
+    )
     return {
         "universe": universe,
         "snapshots": len(rows),
@@ -175,6 +189,10 @@ def _quality_gate(conn: sqlite3.Connection, day: str) -> dict:
         "exceptions": exceptions,
         "unresolved": unresolved,
         "failures": failures,
+        "partial": partial,
+        "quality": "partial" if partial else ("complete" if not failures else "blocked"),
+        "coverage_ratio": round(successful / max(universe, 1), 4),
+        "failed_etfs": failed_etfs,
     }
 
 
@@ -206,7 +224,7 @@ def publish(day: str, db_path: Path = DB_PATH) -> dict:
     conn = connect(db_path)
     initialize(conn)
     gate = _quality_gate(conn, day)
-    if gate["failures"]:
+    if gate["failures"] and not gate["partial"]:
         conn.close()
         raise RuntimeError(json.dumps(gate, ensure_ascii=False))
 
@@ -278,6 +296,8 @@ def publish(day: str, db_path: Path = DB_PATH) -> dict:
         "aggregation": "KRX_MDCSTAT05001 valuation_amount * KIS listed_shares/CU",
     }
     with conn:
+        details["quality"] = "partial" if gate["partial"] else "complete"
+        details["failed_etfs"] = gate["failed_etfs"]
         conn.execute(
             "DELETE FROM etf_inclusion_daily WHERE trade_date=? AND scope_label='K-ETF'",
             (trade_date,),
@@ -313,6 +333,9 @@ def publish(day: str, db_path: Path = DB_PATH) -> dict:
         "price_coverage": price_count / len(records),
         "market_cap_coverage": market_cap_count / len(records),
         "exceptions": gate["exceptions"],
+        "quality": details["quality"],
+        "partial": gate["partial"],
+        "failed_etfs": gate["failed_etfs"],
     }
 
 
@@ -346,7 +369,22 @@ def main() -> None:
     args = parser.parse_args()
     db_path = Path(args.db)
     day = args.date or latest_publishable_date(db_path)
-    print(json.dumps(publish(day, db_path), ensure_ascii=False, indent=2))
+    try:
+        result = publish(day, db_path)
+        from collection_health import record_collection_outcome
+        record_collection_outcome(
+            "ETF수집점검", attempted=result["published"], inserted=result["published"],
+            status=("partial" if result["partial"] else
+                    ("success" if result["published"] > 0 else "failed")),
+            details={"base_date": result["base_date"], "output_count": result["published"],
+                     "positive_rows": result["positive"], "quality": result["quality"],
+                     "partial": result["partial"], "failed_etfs": result["failed_etfs"]},
+        )
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    except Exception as exc:
+        from collection_health import record_collection_outcome
+        record_collection_outcome("ETF수집점검", exception=exc, status="failed")
+        raise
 
 
 if __name__ == "__main__":

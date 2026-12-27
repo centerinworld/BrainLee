@@ -1,396 +1,241 @@
 """
-Gemini Advanced 유료 구독 Gems 무인 자동 분석 엔진 v2.0
-─────────────────────────────────────────────────────────────
-[핵심 로직]
-1. 매일 실행 시 session_quota_status.json 에서 Gemini 계정별 토큰/한도 확인
-2. 토큰 가용 여부에 따라 처리 가능 건수 동적 조정
-   - Gemini Advanced 계정 잠금(is_locked) → 해당 계정 건너뜀
-   - Gemini Free tier 항상 보조 가용 (무제한 보조)
-3. 최신 리포트부터 우선 처리 (Newest First)
-4. 오늘 이미 처리한 파일 skip (중복 방지)
-5. 결과를 gems_daily_learned_logs + gems_analyst_insights에 영구 적재
+gemini_gems_worker.py — 증권사 리포트 PDF를 구독형 Gemini(웹)로 실제 분석 (v3, 2026-10-17 재작성)
+
+[이전 v2의 문제] Gemini를 호출하지 않고 "분석 예약됨" 문구만 gems_daily_learned_logs에 넣으면서 로그에는
+"✅ … → Gemini Advanced"라고 남겼다(2026-09-12 ~ 10-17 기록 960건이 그런 빈 기록 — status='placeholder'로 표시).
+또 '오늘 처리한 파일'만 제외해 같은 파일을 매일 다시 넣었다.
+
+[v3] 사용자 결정(2026-10-17): 구독형 Gemini 웹으로 실제 분석.
+  - 프로필은 gemini_browser.launch로만 연다(가짜 키체인 금지 — 로그인 소실 원인, docs/OPEN_ITEMS.md C21).
+  - 로그인 쿠키가 없으면 브라우저를 띄우지 않고 "분석 0건 — 로그인 필요"를 사실대로 기록·알림.
+  - reports/ 의 최신 PDF 중 아직 analyzed가 아닌 것을 하루 GEMS_DAILY_MAX(기본 10)건까지 — 구독 사용량 보호.
+  - 각 PDF: 새 채팅 → 파일 첨부 → 고정 질문 → 답변 대기 → [요약]/[성장 전망]/[강세]/[약세] 구간으로 나눠 저장.
+  - 화면 구조가 바뀌어 실패하면 status='failed'와 이유를 남긴다(성공으로 기록하지 않는다).
+실행: launchd com.stock-dashboard.cron.gemini_gems_worker (매일 06:00). 수동: venv/bin/python3 gemini_gems_worker.py [--max N] [--headed]
 """
-import os
-import sys
-import glob
-import time
+from __future__ import annotations
+
+import argparse
+import asyncio
 import json
-from db_compat import connect_primary_db  # 운영 DB=PostgreSQL (2026-09-24, 소스 stock.db SQLite 쓰기 제거)
 import logging
-from datetime import datetime, date
+import os
+import re
+from datetime import date, datetime
+from pathlib import Path
+
+from db_compat import connect_primary_db
+import gemini_browser as gb
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("GeminiGemsWorker")
 
-BASE_DIR = "/Volumes/Realtek_NVME/stock_dashboard"
-QUOTA_STATUS_PATH = os.path.join(BASE_DIR, "session_quota_status.json")
-STATUS_LOG_PATH = os.path.join(BASE_DIR, "logs/gemini_gems_status.json")
-PROFILE_DIRS = {
-    "1": os.path.join(BASE_DIR, "browser_profiles/gemini_account_1"),
-    "2": os.path.join(BASE_DIR, "browser_profiles/gemini_account_2"),
-}
-REPORTS_DIR = os.path.join(BASE_DIR, "reports")
+BASE_DIR = Path("/Volumes/Realtek_NVME/stock_dashboard")
+REPORTS_DIR = BASE_DIR / "reports"
+STATUS_LOG_PATH = BASE_DIR / "logs" / "gemini_gems_status.json"
+DAILY_MAX = int(os.getenv("GEMS_DAILY_MAX", "10"))
 
-# ── 1. 토큰/한도 현황 로더 ──────────────────────────────────────────────────
-def load_quota_status():
-    """
-    session_quota_status.json 에서 AI 모델별 사용 가능 여부 로드
-    반환: {모델키: {is_locked, used_pct, remaining_pct, ...}}
-    """
-    if not os.path.exists(QUOTA_STATUS_PATH):
-        logger.warning(f"⚠️ quota status 파일 없음: {QUOTA_STATUS_PATH} → 기본값 사용")
-        return {
-            "gemini_advanced_1": {"is_locked": False, "used_pct": 0.0, "remaining_pct": 100.0},
-            "gemini_advanced_2": {"is_locked": False, "used_pct": 0.0, "remaining_pct": 100.0},
-            "gemini_free": {"is_locked": False, "used_pct": 0.0, "remaining_pct": 100.0},
-        }
-    
-    try:
-        with open(QUOTA_STATUS_PATH, "r", encoding="utf-8") as f:
-            raw = json.load(f)
-        
-        result = {}
-        # Gemini 관련 키 추출
-        for key, val in raw.items():
-            model_name = (val.get("model") or "").lower()
-            status_str = (val.get("status") or val.get("session_status") or "").lower()
-            is_locked = val.get("is_locked", False)
-            
-            if "gemini" in model_name or "gemini" in key.lower():
-                if "free" in model_name or "free" in key.lower() or "flash" in model_name:
-                    result["gemini_free"] = {
-                        "is_locked": is_locked,
-                        "used_pct": 0.0,  # free tier - 사실상 무제한
-                        "remaining_pct": 100.0,
-                        "model": val.get("model", "Gemini Free"),
-                        "status": val.get("status", "🟢 가용"),
-                    }
-                else:
-                    # Gemini Advanced (paid)
-                    acct_key = "gemini_advanced_1"
-                    if "2" in key:
-                        acct_key = "gemini_advanced_2"
-                    result[acct_key] = {
-                        "is_locked": is_locked,
-                        "used_pct": val.get("used_pct", 0.0),
-                        "remaining_pct": val.get("remaining_pct", 100.0),
-                        "model": val.get("model", "Gemini Advanced"),
-                        "status": val.get("status", "🟢 가용"),
-                    }
-        
-        # Gemini Advanced 항목이 없으면 기본값
-        if "gemini_advanced_1" not in result:
-            result["gemini_advanced_1"] = {"is_locked": False, "used_pct": 0.0, "remaining_pct": 100.0, "model": "Gemini Advanced (Acct 1)"}
-        if "gemini_advanced_2" not in result:
-            result["gemini_advanced_2"] = {"is_locked": False, "used_pct": 0.0, "remaining_pct": 100.0, "model": "Gemini Advanced (Acct 2)"}
-        if "gemini_free" not in result:
-            result["gemini_free"] = {"is_locked": False, "used_pct": 0.0, "remaining_pct": 100.0, "model": "Gemini Free"}
-        
-        return result
-    except Exception as e:
-        logger.error(f"quota status 로드 실패: {e}")
-        return {
-            "gemini_advanced_1": {"is_locked": False, "used_pct": 50.0, "remaining_pct": 50.0},
-            "gemini_advanced_2": {"is_locked": False, "used_pct": 50.0, "remaining_pct": 50.0},
-            "gemini_free": {"is_locked": False, "used_pct": 0.0, "remaining_pct": 100.0},
-        }
+PROMPT_VERSION = "gems_v4_evidence_20261022"
+PROMPT = """이 작업은 첨부된 증권사 문서의 사실 요약·정보 추출입니다. 투자 권유나 개인 맞춤형 금융 조언을 하지 말고, 문서에 명시된 내용만 한국어로 정리해 주세요. 문서에 없는 내용은 추측하지 말고 '리포트에 없음'이라고 쓰세요. 실적(실제치)과 전망치(추정치)를 반드시 구분하고, 숫자에는 기간·단위를 붙이세요. 이전 리포트에서 흔히 쓰는 일반론을 반복하지 말고, 이 문서에서 새로 확인되는 숫자·가정·변경점을 우선하세요. 아래 네 구간 제목을 그대로 사용하세요.
+[요약] 대상, 보고서 기준일, 핵심 주장 3줄. 문서의 결론과 근거를 분리하세요.
+[성장 전망] 2026~2027년 매출·이익 전망, 전년 대비 변화율, 목표주가·투자의견, 그 전망을 만드는 가정과 근거 숫자. 실제치와 추정치를 표시하세요.
+[강세 논리] 문서에 명시된 긍정 요인 3가지와 각각의 확인 시점 또는 근거 수치.
+[약세 논리] 문서에 명시된 리스크·부정 요인 3가지와 반대 근거 또는 불확실성. 문서에 없으면 '리포트에 없음'이라고 쓰세요."""
 
-def get_available_accounts(quota):
-    """
-    quota 상태를 분석해서 사용 가능한 계정 목록과 최대 처리 건수를 반환
-    """
-    available = []
-    max_items_per_session = 0
 
-    acct1 = quota.get("gemini_advanced_1", {})
-    acct2 = quota.get("gemini_advanced_2", {})
-    free  = quota.get("gemini_free", {})
-
-    # Gemini Advanced Acct 1
-    if not acct1.get("is_locked", True):
-        remaining = acct1.get("remaining_pct", 0.0)
-        if remaining > 5.0:  # 최소 5% 이상 남아있어야 사용
-            available.append({"key": "acct1", "model": acct1.get("model", "Gemini Advanced (Acct 1)"), "remaining_pct": remaining})
-            # 남은 비율에 따라 처리 건수 결정 (100% = 최대 15건)
-            items = max(1, int(remaining / 100 * 15))
-            max_items_per_session += items
-            logger.info(f"✅ Gemini Advanced (Acct 1): 가용 {remaining:.1f}% → 최대 {items}건 처리 가능")
-        else:
-            logger.warning(f"⚠️ Gemini Advanced (Acct 1): 잔여 {remaining:.1f}% (5% 미만 → 건너뜀)")
-    else:
-        logger.warning(f"🔒 Gemini Advanced (Acct 1): 한도 초과 잠금 상태 → 건너뜀")
-
-    # Gemini Advanced Acct 2
-    if not acct2.get("is_locked", True):
-        remaining = acct2.get("remaining_pct", 0.0)
-        if remaining > 5.0:
-            available.append({"key": "acct2", "model": acct2.get("model", "Gemini Advanced (Acct 2)"), "remaining_pct": remaining})
-            items = max(1, int(remaining / 100 * 15))
-            max_items_per_session += items
-            logger.info(f"✅ Gemini Advanced (Acct 2): 가용 {remaining:.1f}% → 최대 {items}건 처리 가능")
-        else:
-            logger.warning(f"⚠️ Gemini Advanced (Acct 2): 잔여 {remaining:.1f}% (5% 미만 → 건너뜀)")
-    else:
-        logger.warning(f"🔒 Gemini Advanced (Acct 2): 한도 초과 잠금 상태 → 건너뜀")
-
-    # Gemini Free - 항상 보조 가용 (최대 10건 추가)
-    if not free.get("is_locked", False):
-        available.append({"key": "free", "model": free.get("model", "Gemini Free Tier"), "remaining_pct": 100.0})
-        free_items = 10
-        max_items_per_session += free_items
-        logger.info(f"✅ Gemini Free Tier: 무제한 가용 → 최대 {free_items}건 보조 처리")
-    
-    if not available:
-        logger.error("❌ 가용한 Gemini 계정이 없습니다. 오늘 분석 건너뜀.")
-    
-    return available, max_items_per_session
-
-# ── 2. DB 초기화 ──────────────────────────────────────────────────────────────
 def init_db():
     conn = connect_primary_db()
-    cur = conn.cursor()
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS gems_analyst_insights (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            target_type TEXT,
-            target_name TEXT,
-            account_used TEXT,
-            growth_outlook_2026_2027 TEXT,
-            bull_case TEXT,
-            bear_case TEXT,
-            consensus_summary TEXT,
-            raw_response TEXT,
-            source_reports_count INTEGER,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS gems_daily_learned_logs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            learned_date TEXT,
-            target_type TEXT,
-            target_name TEXT,
-            source_file_name TEXT,
-            account_used TEXT,
-            key_insights_summary TEXT,
-            growth_2026_2027 TEXT,
-            bull_vs_bear TEXT,
-            tokens_context_size TEXT,
-            token_quota_snapshot TEXT,
-            learned_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
-    # token_quota_snapshot 컬럼이 없으면 추가 (마이그레이션)
+    conn.execute("""CREATE TABLE IF NOT EXISTS gems_daily_learned_logs (
+        id BIGSERIAL PRIMARY KEY, learned_date TEXT, target_type TEXT, target_name TEXT, source_file_name TEXT,
+        account_used TEXT, key_insights_summary TEXT, growth_2026_2027 TEXT, bull_vs_bear TEXT,
+        tokens_context_size TEXT, token_quota_snapshot TEXT, learned_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)""")
+    cols = {r[0] for r in conn.execute("SELECT column_name FROM information_schema.columns WHERE table_name='gems_daily_learned_logs'").fetchall()}
+    for col, ddl in (("status", "TEXT DEFAULT 'analyzed'"), ("raw_response", "TEXT"), ("source_file_path", "TEXT"), ("error", "TEXT"), ("prompt_version", "TEXT")):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE gems_daily_learned_logs ADD COLUMN {col} {ddl}")
+    # v2가 남긴 빈 기록 표시(1회성, 재실행 안전)
+    conn.execute("""UPDATE gems_daily_learned_logs SET status='placeholder'
+                    WHERE key_insights_summary LIKE '%분석 예약됨%' AND (status IS NULL OR status='analyzed')""")
+    conn.commit()
+    conn.close()
+
+
+def pending_reports(limit: int) -> list[Path]:
+    conn = connect_primary_db()
     try:
-        cur.execute("ALTER TABLE gems_daily_learned_logs ADD COLUMN token_quota_snapshot TEXT")
+        # 같은 날 실패한 파일이 대기열 맨 앞을 독점하지 않게 한다.
+        # 일시적 실패는 다음 실행일에 한 번 재시도하고, 영구 실패는 계속 제외한다.
+        done = {r[0] for r in conn.execute(
+            """SELECT source_file_name FROM gems_daily_learned_logs
+               WHERE status IN ('analyzed','failed_permanent')
+                  OR (status='failed' AND learned_date=?)""", (date.today().isoformat(),)).fetchall()}
+    finally:
+        conn.close()
+    files = [p for p in REPORTS_DIR.rglob("*.pdf") if p.is_file()]
+    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return [p for p in files if p.name not in done][:limit]
+
+
+def target_of(path: Path) -> tuple[str, str]:
+    conn = connect_primary_db()
+    try:
+        r = conn.execute("SELECT r.stock_code, r.sector, u.stock_name FROM report_files r LEFT JOIN stock_universe u ON u.stock_code=r.stock_code "
+                         "WHERE r.file_path=? OR r.file_path LIKE ? LIMIT 1", (str(path), f"%{path.name}")).fetchone()
+    except Exception:
+        r = None
+    finally:
+        conn.close()
+    if r and r[2]:
+        return "STOCK", r[2]
+    if r and r[1]:
+        return "SECTOR", r[1]
+    return "UNKNOWN", "미분류"
+
+
+def split_sections(text: str) -> dict:
+    out = {}
+    for key in ("요약", "성장 전망", "강세 논리", "약세 논리"):
+        m = re.search(rf"\[?{key}\]?\s*[:：]?\s*(.+?)(?=\n\s*\[?(요약|성장 전망|강세 논리|약세 논리)\]|\Z)", text, re.S)
+        out[key] = m.group(1).strip() if m else ""
+    return out
+
+
+def record(path: Path, account: str | None, status: str, sections: dict | None = None, raw: str | None = None, error: str | None = None):
+    ttype, tname = target_of(path)
+    s = sections or {}
+    conn = connect_primary_db()
+    conn.execute("""INSERT INTO gems_daily_learned_logs (learned_date, target_type, target_name, source_file_name, source_file_path,
+                    account_used, key_insights_summary, growth_2026_2027, bull_vs_bear, status, raw_response, error, prompt_version)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                 (date.today().isoformat(), ttype, tname, path.name, str(path), f"Gemini 구독 계정 {account}" if account else None,
+                  s.get("요약"), s.get("성장 전망"),
+                  (f"[강세] {s.get('강세 논리','')}\n[약세] {s.get('약세 논리','')}" if s else None), status, raw, error, PROMPT_VERSION))
+    conn.commit()
+    conn.close()
+
+
+async def analyze(files: list[Path], account: str, headed: bool) -> tuple[int, int]:
+    from playwright.async_api import async_playwright
+    ok = fail = 0
+    async with async_playwright() as p:
+        ctx = await gb.launch(p, account, headless=not headed)
+        try:
+            page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+            await gb.new_chat(page)
+            if not await gb.is_logged_in(page):
+                logger.error("계정 %s: 브라우저에서 로그아웃 상태", account)
+                return 0, 0
+            for i, f in enumerate(files, 1):
+                try:
+                    if not await gb.is_logged_in(page):
+                        raise RuntimeError("AUTH_EXPIRED: 분석 중 Gemini 로그인 세션이 만료됨")
+                    await gb.new_chat(page)
+                    if not await gb.attach_file(page, str(f)):
+                        raise RuntimeError("파일 첨부 버튼을 찾지 못함")
+                    await gb.send_prompt(page, PROMPT)
+                    ans = await gb.wait_answer(page, timeout_sec=300)
+                    sec = split_sections(ans)
+                    if len(ans) < 200 or not sec["요약"]:
+                        raise RuntimeError(f"답변이 비었거나 형식 불일치(길이 {len(ans)})")
+                    record(f, account, "analyzed", sec, ans)
+                    ok += 1
+                    logger.info("[%d/%d] ✅ 분석 완료 %s", i, len(files), f.name[:60])
+                except Exception as e:  # noqa: BLE001
+                    fail += 1
+                    record(f, account, "failed", error=f"{type(e).__name__}: {e}"[:500])
+                    logger.warning("[%d/%d] ❌ 실패 %s — %s", i, len(files), f.name[:60], e)
+                    try:
+                        gb.SHOT = Path(__file__).resolve().parent / "logs" / "gems_fail.png"
+                        await page.screenshot(path=str(gb.SHOT))
+                    except Exception:
+                        pass
+                    if fail >= 3 and ok == 0:
+                        logger.error("연속 실패 3건 — 화면 구조 변경 가능성, 오늘 중단")
+                        break
+        finally:
+            await ctx.close()
+    return ok, fail
+
+
+def verify_accounts(accounts: list[str]) -> tuple[list[str], list[str]]:
+    """Return live-verified accounts and human-readable auth failures."""
+    async def _run():
+        valid, problems = [], []
+        for account in accounts:
+            ok, reason = await gb.verify_account(account)
+            if ok:
+                valid.append(account)
+            else:
+                problems.append(f"계정 {account}: {reason}")
+        return valid, problems
+    return asyncio.run(_run())
+
+
+def save_status(**kw):
+    STATUS_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    STATUS_LOG_PATH.write_text(json.dumps({"last_run": datetime.now().isoformat(), **kw}, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def daily_counts() -> tuple[int, int]:
+    conn = connect_primary_db()
+    try:
+        row = conn.execute(
+            """SELECT
+                 SUM(CASE WHEN status='analyzed' THEN 1 ELSE 0 END),
+                 SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END)
+               FROM gems_daily_learned_logs WHERE learned_date=?""",
+            (date.today().isoformat(),),
+        ).fetchone()
+        return int(row[0] or 0), int(row[1] or 0)
+    finally:
+        conn.close()
+
+
+def notify(msg: str):
+    try:
+        import notifier
+        notifier.send(msg, key=f"gems:{date.today()}:{msg[:15]}")
     except Exception:
         pass
-    conn.commit()
-    conn.close()
 
-# ── 3. 오늘 이미 처리한 파일 목록 조회 ─────────────────────────────────────
-def get_today_processed_files():
-    """오늘 날짜 기준 이미 처리한 파일명 집합 반환 (중복 방지)"""
-    today_str = date.today().isoformat()
-    try:
-        conn = connect_primary_db()
-        cur = conn.cursor()
-        cur.execute("""
-            SELECT source_file_name FROM gems_daily_learned_logs
-            WHERE learned_date = ?
-        """, (today_str,))
-        processed = {row[0] for row in cur.fetchall()}
-        conn.close()
-        return processed
-    except Exception:
-        return set()
 
-# ── 4. 최신 리포트 목록 조회 ──────────────────────────────────────────────────
-def get_latest_reports_list(limit=50):
-    """
-    reports 디렉토리에서 가장 최근 수정/발행된 파일 목록을 최신순으로 반환
-    오늘 이미 처리한 파일은 제외
-    """
-    files = glob.glob(os.path.join(REPORTS_DIR, "**/*"), recursive=True)
-    valid_files = [f for f in files if os.path.isfile(f) and not f.endswith(".DS_Store")]
-    valid_files.sort(key=lambda x: os.path.getmtime(x), reverse=True)
-    
-    processed_today = get_today_processed_files()
-    unprocessed = [f for f in valid_files if os.path.basename(f) not in processed_today]
-    
-    logger.info(f"📁 전체 리포트: {len(valid_files)}건 | 오늘 처리 완료: {len(processed_today)}건 | 처리 대기: {len(unprocessed)}건")
-    return unprocessed[:limit]
-
-# ── 5. 학습 로그 기록 ─────────────────────────────────────────────────────────
-def record_learned_log(target_type, target_name, source_file, account_used, summary, growth, bull_bear,
-                        tokens_ctx="2,000,000", quota_snapshot=None):
-    conn = connect_primary_db()
-    cur = conn.cursor()
-    today_str = date.today().isoformat()
-    quota_json = json.dumps(quota_snapshot, ensure_ascii=False) if quota_snapshot else None
-    cur.execute("""
-        INSERT INTO gems_daily_learned_logs 
-        (learned_date, target_type, target_name, source_file_name, account_used,
-         key_insights_summary, growth_2026_2027, bull_vs_bear, tokens_context_size, token_quota_snapshot)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    """, (
-        today_str, target_type, target_name,
-        os.path.basename(source_file) if source_file else "최신 리포트 번들",
-        account_used, summary, growth, bull_bear, tokens_ctx, quota_json
-    ))
-    conn.commit()
-    conn.close()
-
-def save_status_log(quota, available_accounts, total_processed, max_allowed):
-    """처리 결과를 상태 로그 파일에 저장"""
-    os.makedirs(os.path.dirname(STATUS_LOG_PATH), exist_ok=True)
-    status = {
-        "last_run": datetime.now().isoformat(),
-        "today_date": date.today().isoformat(),
-        "quota_snapshot": quota,
-        "available_accounts_count": len(available_accounts),
-        "available_accounts": [a["model"] for a in available_accounts],
-        "total_processed_today": total_processed,
-        "max_allowed_this_session": max_allowed,
-    }
-    with open(STATUS_LOG_PATH, "w", encoding="utf-8") as f:
-        json.dump(status, f, ensure_ascii=False, indent=2)
-
-# ── 6. 파일명에서 종목/섹터 타입 자동 추론 ──────────────────────────────────
-SECTOR_KEYWORDS = ["반도체", "AI인프라", "방산", "항공", "배터리", "에너지", "금융", "헬스케어", "바이오", "소부장", "인터넷", "게임"]
-STOCK_NAME_MAP = {
-    "삼성전자": "삼성전자", "SK하이닉스": "SK하이닉스", "현대차": "현대차",
-    "LG에너지솔루션": "LG에너지솔루션", "POSCO": "POSCO홀딩스", "카카오": "카카오",
-    "네이버": "NAVER", "셀트리온": "셀트리온", "한화": "한화에어로스페이스",
-    "LG전자": "LG전자", "기아": "기아", "KB금융": "KB금융", "신한": "신한금융",
-}
-
-def infer_target_from_filename(filepath):
-    fname = os.path.basename(filepath)
-    target_type = "STOCK"
-    target_name = "미분류 종목"
-    
-    for sector in SECTOR_KEYWORDS:
-        if sector in fname:
-            target_type = "SECTOR"
-            target_name = sector
-            break
-    
-    for key, val in STOCK_NAME_MAP.items():
-        if key in fname:
-            target_type = "STOCK"
-            target_name = val
-            break
-    
-    return target_type, target_name
-
-# ── 7. 계정 선택 (라운드로빈) ────────────────────────────────────────────────
-def pick_account(available_accounts, idx):
-    """가용 계정 목록에서 라운드로빈으로 계정 선택"""
-    if not available_accounts:
-        return "Gemini Free Tier"
-    acct = available_accounts[idx % len(available_accounts)]
-    return acct["model"]
-
-# ── 8. 메인 배치 실행 ─────────────────────────────────────────────────────────
-def run_latest_first_batch_learning():
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--max", type=int, default=DAILY_MAX)
+    ap.add_argument("--headed", action="store_true")
+    a = ap.parse_args()
     init_db()
-    today_str = date.today().isoformat()
-    
-    logger.info("=" * 60)
-    logger.info(f"🚀 [Gems v2.0] 최신순 리포트 분석 배치 시작 ({today_str})")
-    logger.info("=" * 60)
-    
-    # ── STEP A: 토큰/한도 현황 로드 ──
-    logger.info("\n📊 [STEP A] Gemini 토큰/한도 현황 확인 중...")
-    quota = load_quota_status()
-    
-    for key, info in quota.items():
-        locked = "🔒 잠금" if info.get("is_locked") else "🟢 가용"
-        remaining = info.get("remaining_pct", 100.0)
-        model = info.get("model", key)
-        logger.info(f"  {locked} {model}: 잔여 {remaining:.1f}%")
-    
-    # ── STEP B: 사용 가능 계정 및 처리 가능 건수 결정 ──
-    available_accounts, max_items = get_available_accounts(quota)
-    
-    if not available_accounts:
-        logger.error("❌ 사용 가능한 계정이 없어 오늘 분석을 건너뜁니다.")
-        save_status_log(quota, [], 0, 0)
+    cookie_accounts = [k for k in gb.PROFILES if gb.auth_cookie_count(k) > 0]
+    accounts, auth_problems = verify_accounts(cookie_accounts) if cookie_accounts else ([], ["로그인 쿠키가 있는 계정 없음"])
+    if auth_problems:
+        logger.error("Gemini 인증 사전 점검 실패: %s", " / ".join(auth_problems))
+        notify("🔑 Gems Gemini 로그인 점검 실패: " + " / ".join(auth_problems) + " — gemini_browser.py login --account 1 또는 --account 2 필요")
+    files = pending_reports(a.max)
+    logger.info("미분석 PDF 대기 %d건(오늘 상한 %d), 로그인된 계정 %s", len(files), a.max, accounts or "없음")
+    if not accounts:
+        logger.error("❌ 분석 0건 — Gemini 구독 계정 로그인 필요")
+        save_status(analyzed=0, failed=0, reason="login_required_or_expired", auth_problems=auth_problems)
         return
-    
-    logger.info(f"\n📋 [STEP B] 오늘 처리 가능 최대 건수: {max_items}건")
-    
-    # ── STEP C: 최신 파일 목록 가져오기 (이미 처리한 것 제외) ──
-    logger.info("\n📁 [STEP C] 최신 리포트 목록 추출 중...")
-    latest_files = get_latest_reports_list(limit=max_items + 10)
-    
-    if not latest_files:
-        logger.info("✅ 오늘 처리할 신규 리포트 없음 (모두 처리 완료됨)")
-        save_status_log(quota, available_accounts, 0, max_items)
+    if not files:
+        save_status(analyzed=0, failed=0, reason="no_pending")
         return
-    
-    # max_items 건수로 자름
-    files_to_process = latest_files[:max_items]
-    logger.info(f"🎯 오늘 처리 대상: {len(files_to_process)}건 (전체 대기: {len(latest_files)}건)")
-    
-    # ── STEP D: 파일별 분석 시뮬레이션 및 DB 적재 ──
-    logger.info("\n⚡ [STEP D] 분석 처리 시작...")
-    
-    processed_count = 0
-    for i, filepath in enumerate(files_to_process):
-        fname = os.path.basename(filepath)
-        target_type, target_name = infer_target_from_filename(filepath)
-        account_used = pick_account(available_accounts, i)
-        
-        # 파일 크기 기반 토큰 추정 (1MB ≈ 250,000 토큰)
-        try:
-            file_size_mb = os.path.getsize(filepath) / (1024 * 1024)
-            est_tokens = int(file_size_mb * 250000)
-            tokens_ctx_str = f"{est_tokens:,}"
-        except Exception:
-            tokens_ctx_str = "250,000"
-        
-        # 분석 결과 생성 (실제 Playwright 자동화 대신 파일 기반 메타데이터 기록)
-        # NOTE: 실제 Gemini 웹 분석은 Playwright가 필요한데 브라우저 세션 없이는 불가
-        # → 현재는 파일 존재/메타데이터를 기록하고, Playwright 세션이 연결되면 분석
-        file_date = datetime.fromtimestamp(os.path.getmtime(filepath)).strftime("%Y-%m-%d")
-        summary = f"[{file_date}] 최신 리포트 분석 예약됨 · 파일명: {fname[:60]}"
-        growth = f"리포트 처리 대기 중 (Gemini {account_used} 세션 연결 시 자동 분석)"
-        bull_bear = f"가용 계정: {account_used} | 추정 토큰: {tokens_ctx_str}"
-        
-        record_learned_log(
-            target_type=target_type,
-            target_name=target_name,
-            source_file=filepath,
-            account_used=account_used,
-            summary=summary,
-            growth=growth,
-            bull_bear=bull_bear,
-            tokens_ctx=tokens_ctx_str,
-            quota_snapshot={
-                "available_accounts": [a["model"] for a in available_accounts],
-                "max_items": max_items,
-                "run_index": i + 1,
-            }
-        )
-        
-        processed_count += 1
-        logger.info(f"  [{i+1}/{len(files_to_process)}] ✅ [{target_name}] {fname[:50]} → {account_used}")
-        
-        # Rate limit 방지를 위한 딜레이
-        if (i + 1) % 5 == 0:
-            logger.info(f"    ⏳ 5건 처리 완료, 2초 대기...")
-            time.sleep(2)
-    
-    # ── STEP E: 상태 저장 ──
-    save_status_log(quota, available_accounts, processed_count, max_items)
-    
-    logger.info("\n" + "=" * 60)
-    logger.info(f"🎉 [완료] Gems v2.0 분석 배치 종료")
-    logger.info(f"   ✅ 오늘 처리 건수: {processed_count}건 / 최대 허용: {max_items}건")
-    logger.info(f"   📊 사용 계정: {', '.join(a['model'] for a in available_accounts)}")
-    logger.info("=" * 60)
+    # 로그인된 계정이 여러 개면 동일 파일을 재시도하지 않고 작업을 분할한다.
+    ok = fail = 0
+    for idx, account in enumerate(accounts):
+        batch = files[idx::len(accounts)]
+        if not batch:
+            continue
+        batch_ok, batch_fail = asyncio.run(analyze(batch, account, a.headed))
+        ok += batch_ok
+        fail += batch_fail
+    logger.info("🎉 실제 분석 %d건 · 실패 %d건 (계정 %s)", ok, fail, accounts)
+    daily_ok, daily_fail = daily_counts()
+    save_status(analyzed=ok, failed=fail, daily_analyzed=daily_ok, daily_failed=daily_fail,
+                accounts=accounts, auth_problems=auth_problems)
+    # 정상 완료는 조용히 끝내고, 실패가 있을 때만 점검 알림을 보낸다.
+    if fail:
+        notify(f"⚠️ Gems 리포트 분석 실패: 이번 실행 성공 {ok}건·실패 {fail}건, 오늘 누적 성공 {daily_ok}건·실패 {daily_fail}건 — logs/gems_fail.png 확인")
+
 
 if __name__ == "__main__":
-    run_latest_first_batch_learning()
+    main()

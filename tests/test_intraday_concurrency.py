@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import psycopg
 from psycopg import errors
 
-DB = "host=127.0.0.1 port=5432 dbname=stock_dashboard user=stock_dashboard password=stock_dashboard_local"
+DB = "host=127.0.0.1 port=5432 dbname=stock_dashboard user=stock_dashboard password=REDACTED_DB_PASSWORD"
 TBL = "_cc_test_price_history"
 N_CODES = 50
 N_WRITERS = 4

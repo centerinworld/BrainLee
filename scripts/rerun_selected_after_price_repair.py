@@ -20,6 +20,7 @@ from db_utils import connect_stock_db  # noqa: E402
 from run_registry import register_artifact, register_run_set, select_run  # noqa: E402
 from scripts.audit_selected_strategy_price_integrity import (  # noqa: E402
     audit as audit_selected_integrity,
+    register_suite_integrity,
     holding_windows,
 )
 
@@ -42,6 +43,8 @@ FUNCTIONS = {
     "moonshot_turnaround": "run_backtest_moonshot_turnaround",
     "contract_momentum": "run_backtest_contract_momentum",
     "earnings_supply_discovery": "run_backtest_earnings_supply_discovery",
+    # 2026-12-27: 빠져 있어 주간 재검증에서 KeyError로 실패, 9/21 결과가 순위에 남아 있었다.
+    "minervini": "run_backtest_minervini_trend_template",
 }
 
 
@@ -178,6 +181,7 @@ def run(only: set[str], workers: int) -> dict:
                 raise RuntimeError(f"expected 6 periods, got {len(item['runs'])}")
             members = {row["label"]: row["run_hash"] for row in item["runs"]}
             suite = register_run_set(strategy, "strategy_center", members)
+            register_suite_integrity(strategy, suite["suite_hash"])
             selected_suite = select_run(
                 strategy, "strategy_center", suite["suite_hash"],
                 selected_by="price_basis_repair",

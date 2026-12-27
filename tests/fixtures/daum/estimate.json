@@ -1,0 +1,17 @@
+{
+  "code": 200,
+  "message": "OK",
+  "data": {
+    "QUARTER": [
+      {
+        "date": "2027-03-01",
+        "sales": 210000000000000.0,
+        "operatingProfit": 12000000000000.0,
+        "netIncome": 9000000000000.0,
+        "parentNetIncome": 8900000000000.0,
+        "isConsensus": "Y"
+      }
+    ],
+    "YEAR": []
+  }
+}

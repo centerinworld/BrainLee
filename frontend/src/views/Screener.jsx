@@ -123,7 +123,7 @@ import { API, fmtKrw } from '../utils';
           const data = await res.json();
           if (Array.isArray(data) && data.length > 0) setComboFromServer(data);
         }
-      } catch(e) {}
+      } catch { /* 의도적으로 무시 */ }
       setComboLoading(false);
     };
 
@@ -213,7 +213,7 @@ import { API, fmtKrw } from '../utils';
             const data = await res.json();
             if (Array.isArray(data) && data.length > 0) setComboFromServer(data);
           }
-        } catch(e) {}
+        } catch { /* 의도적으로 무시 */ }
         setComboRetry(n => n + 1);
       }, 8000);
       return () => clearTimeout(timer);

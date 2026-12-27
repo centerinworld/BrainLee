@@ -36,6 +36,7 @@ DART_API_KEYS = [
 DART_API_KEYS = [k for k in DART_API_KEYS if k]
 ALOT_URL = "https://opendart.fss.or.kr/api/alotMatter.json"
 REPRT_CODE = "11011"  # 사업보고서(연간)
+PARSER_VERSION = "dividend_v2_stock_kind_normalized"
 RATE_LIMIT_DELAY = 0.3  # 초당 ~3요청
 
 
@@ -68,6 +69,9 @@ def _parse_num(v: str) -> float | None:
     except (ValueError, TypeError):
         return None
 
+def _norm_text(v: str) -> str:
+    return ''.join(str(v or '').replace('　',' ').split()).replace('（','(').replace('）',')')
+
 
 def fetch_dividends(corp_code: str, bsns_year: str, api_key: str) -> list[dict] | None:
     try:
@@ -95,34 +99,38 @@ def parse_items(items: list[dict], corp_code: str, bsns_year: str) -> dict | Non
     raw = []
 
     for item in items:
-        se = str(item.get("se") or "")
+        se = _norm_text(item.get("se"))
         val_str = str(item.get("thstrm") or "")
-        knd = str(item.get("stock_knd") or "")
+        knd = _norm_text(item.get("stock_knd")) or "미상"
         stlm = str(item.get("stlm_dt") or "")
         if stlm and not settlement_date:
             settlement_date = stlm
 
         raw.append({"se": se, "thstrm": val_str, "stock_knd": knd})
 
-        if "주당 현금배당금" in se and knd == "보통주":
+        if "주당현금배당금" in se and knd == "보통주":
             v = _parse_num(val_str)
             if v is not None and result.get("dps_krw") is None:
                 result["dps_krw"] = v
-        elif "현금배당금총액" in se:
+        elif "현금배당금총액" in se and knd in ("보통주", "미상"):
             v = _parse_num(val_str)
             if v is not None:
                 result["total_cash_div_bn"] = v
-        elif "(연결)현금배당성향" in se or "배당성향" in se:
+        elif "현금배당성향" in se or "배당성향" in se:
             v = _parse_num(val_str)
             if v is not None and result.get("div_payout_pct") is None:
                 result["div_payout_pct"] = v
-        elif "현금배당수익률" in se and knd in ("보통주", "", "-"):
+        elif "현금배당수익률" in se and knd in ("보통주", "미상"):
             v = _parse_num(val_str)
             if v is not None and result.get("div_yield_pct") is None:
                 result["div_yield_pct"] = v
 
     result["settlement_date"] = settlement_date
     result["raw_json"] = json.dumps(raw, ensure_ascii=False)
+    result["raw_schema_version"] = "dart_alotMatter_v1"
+    result["parser_version"] = PARSER_VERSION
+    result["parse_status"] = "ok" if any(x.get('stock_knd') == '보통주' for x in raw) else "partial"
+    result["parse_reason"] = None if result["parse_status"] == "ok" else "common_stock_row_missing_or_unlabelled"
     return result
 
 

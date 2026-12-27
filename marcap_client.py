@@ -94,7 +94,14 @@ def share_count_evidence(code: str, event_date: str, price_ratio: float,
     cap is continuous while price and share count moved in opposite directions (split, reverse
     split, capital reduction, large bonus/rights issue). Returns None when marcap has no series
     or the pattern is absent - never guesses."""
-    g = _share_series().get(code)
+    # Share-count data is auxiliary evidence only.  If the optional parquet
+    # engine/cache/network is unavailable, the caller must continue with no
+    # evidence and keep the jump non-usable; the audit itself must not fail
+    # open or abort halfway through a safety classification.
+    try:
+        g = _share_series().get(code)
+    except (ImportError, OSError, ValueError, requests.RequestException):
+        return None
     if g is None or not price_ratio or price_ratio <= 0:
         return None
     day = pd.Timestamp(event_date)

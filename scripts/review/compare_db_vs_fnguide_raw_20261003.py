@@ -25,10 +25,79 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from db_compat import connect_primary_db  # noqa: E402
+from fin_norm import fiscal_key_from_period_end  # noqa: E402
 
 RAW = Path("/Volumes/Realtek_NVME/stock_dashboard/data_raw/fnguide_wcomp")
 OUT = ROOT / "research_outputs" / "financial_rereview_20261002"
 QMAP = {"03": 1, "06": 2, "09": 3, "12": 4}
+
+
+def latest_period_day(file_names, consol, freq):
+    """Return the newest collection day having at least one file for a period.
+
+    A collection day is not a complete snapshot: the 11/06 run, for example,
+    may contain annual CFS files while the quarterly OFS files are still from
+    10/06.  Selecting one global day silently drops the latter and lets the
+    verifier fall back to an unrelated snapshot.  Period files are therefore
+    selected by their own newest available day.
+    """
+    days = []
+    for name in file_names:
+        m = re.match(r"^(20\d{6})_([CP])_([YQ])_", str(name))
+        if m and m.group(2) == consol and m.group(3) == freq:
+            days.append(m.group(1))
+    return max(days) if days else None
+
+
+def period_days(file_names, consol, freq):
+    """Newest-to-oldest candidate collection days for one report family."""
+    return sorted({
+        m.group(1) for name in file_names
+        if (m := re.match(r"^(20\d{6})_([CP])_([YQ])_", str(name)))
+        and m.group(2) == consol and m.group(3) == freq
+    }, reverse=True)
+
+
+def fiscal_period_key(raw_yymm, freq, fy_mm):
+    """Convert a FnGuide YYMM header to the verifier's fiscal key.
+
+    The raw header, rather than the collection filename, is authoritative for
+    the reporting period.
+    """
+    raw = str(raw_yymm or "").strip()
+    if not re.fullmatch(r"20\d{2}/\d{2}", raw):
+        return None
+    yy, mo = int(raw[:4]), int(raw[5:])
+    if not 1 <= mo <= 12:
+        return None
+    if freq == "Y":
+        return (yy, 0) if mo == fy_mm else (yy, f"FY{mo:02d}")
+    if freq != "Q":
+        return None
+    # Only quarter-end headers are valid quarterly report codes.  A monthly
+    # header must never be coerced into a different fiscal quarter.
+    if mo % 3 != fy_mm % 3:
+        return (yy, f"M{mo:02d}")
+    fq = ((mo - fy_mm - 1) % 12) // 3 + 1
+    fy = yy if mo <= fy_mm else yy + 1
+    return (fy, fq)
+
+
+def snapshot_fiscal_key(stock_code, calendar_year, calendar_quarter):
+    """Map a quarterly snapshot's calendar key to the ledger fiscal key.
+
+    ``financial_source_snapshot`` was historically populated by the FnGuide
+    collector with the API's calendar ``year/quarter`` labels.  The ledger and
+    raw wcomp parser use fiscal keys, so non-December issuers must be remapped
+    using the quarter-end month before verification compares the values.
+    """
+    year = int(calendar_year)
+    quarter = int(calendar_quarter)
+    if quarter not in (1, 2, 3, 4):
+        return None
+    return fiscal_key_from_period_end(
+        str(stock_code), f"{year:04d}{quarter * 3:02d}", annual=False
+    )
 
 
 def rows_by_name(data):
@@ -72,19 +141,25 @@ def parse_code(code):
         except Exception:
             pass
         break
+    file_names = [f.name for f in files]
     for consol, fs in (("C", "CFS"), ("P", "OFS")):
         for freq in ("Y", "Q"):
             parts = {}
-            hdr = None
-            for ep in ("getFinIncome", "getFinBalance", "getFinCashFlow"):
-                f = d / f"{day}_{consol}_{freq}_{ep}.json.gz"
-                if not f.exists():
-                    continue
-                try:
-                    ds = json.loads(gzip.decompress(f.read_bytes())).get("dataset") or {}
-                except Exception:
-                    continue
-                parts[ep] = (ds.get("header") or [], rows_by_name(ds.get("data") or []))
+            period_day = None
+            for candidate_day in period_days(file_names, consol, freq):
+                candidate = {}
+                for ep in ("getFinIncome", "getFinBalance", "getFinCashFlow"):
+                    f = d / f"{candidate_day}_{consol}_{freq}_{ep}.json.gz"
+                    if not f.exists():
+                        continue
+                    try:
+                        ds = json.loads(gzip.decompress(f.read_bytes())).get("dataset") or {}
+                    except Exception:
+                        continue
+                    candidate[ep] = (ds.get("header") or [], rows_by_name(ds.get("data") or []))
+                if candidate:
+                    period_day, parts = candidate_day, candidate
+                    break
             if not parts:
                 continue
             inc = parts.get("getFinIncome", ([], {}))[1]
@@ -100,16 +175,23 @@ def parse_code(code):
             for raw in periods:
                 yy, mm = int(raw[:4]), raw[5:]
                 mo = int(mm)
-                if freq == "Y":
-                    key = (yy, 0, fs) if mo == fy_mm else (yy, "FY" + mm, fs)
-                else:
-                    fq = ((mo - fy_mm - 1) % 12) // 3 + 1
-                    fy = yy if mo <= fy_mm else yy + 1
-                    key = (fy, fq, fs) if mo % 3 == fy_mm % 3 else (yy, "M" + mm, fs)
+                fy_q = fiscal_period_key(raw, freq, fy_mm)
+                if fy_q is None:
+                    continue
+                fy, fq = fy_q
+                key = (fy, fq, fs)
                 ci, cb, cc = (cols.get(("getFinIncome", raw)), cols.get(("getFinBalance", raw)), cols.get(("getFinCashFlow", raw)))
                 v = {}
                 if ci:
-                    v["revenue"] = num(inc.get("매출액(수익)"), ci)
+                    # Financial companies publish revenue as 영업수익 rather
+                    # than 매출액(수익); both are the FnGuide revenue line.
+                    # FnGuide uses parenthesized variants for financial-sector
+                    # revenue labels; they are the same revenue concept.
+                    revenue_raw = next((inc.get(label) for label in (
+                        "매출액(수익)", "매출액 (수익)", "영업수익", "영업수익(매출액)",
+                        "순영업수익", "순영업수익(매출액)", "이자수익"
+                    ) if inc.get(label) not in (None, "")), None)
+                    v["revenue"] = num(revenue_raw, ci)
                     v["operating_profit"] = num(inc.get("영업이익(발표기준)") or inc.get("영업이익"), ci)
                     v["net_income"] = num(inc.get("(지배주주지분)당기순이익"), ci) if fs == "CFS" else num(inc.get("당기순이익"), ci)
                     v["ni_total"] = num(inc.get("당기순이익"), ci)
@@ -130,6 +212,7 @@ def parse_code(code):
                     v["depreciation_amortization"] = (dep or 0) + sum(x or 0 for x in am) if dep is not None else None
                 v = {k: x for k, x in v.items() if x is not None}
                 if v:
+                    v["_source_day"] = period_day
                     res.setdefault(key, {}).update(v)
     return res, day
 

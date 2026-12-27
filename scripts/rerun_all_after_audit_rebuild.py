@@ -22,6 +22,7 @@ from scripts.rerun_selected_after_price_repair import (
     OUT,
     _run_one,
     audit_selected_integrity,
+    register_suite_integrity,
 )
 
 
@@ -74,6 +75,7 @@ def run(only: set[str], workers: int = 4, selected_by: str = "audit_rebuild_2026
                 raise RuntimeError(f"expected 6 periods, got {len(item['runs'])}")
             members = {row["label"]: row["run_hash"] for row in item["runs"]}
             suite = register_run_set(strategy, "strategy_center", members)
+            register_suite_integrity(strategy, suite["suite_hash"])
             selected_suite = select_run(
                 strategy, "strategy_center", suite["suite_hash"],
                 selected_by=selected_by, note=note,

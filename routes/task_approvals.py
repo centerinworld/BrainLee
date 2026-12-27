@@ -18,8 +18,15 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, StrictBool
 
 import task_approval_registry as registry
+from endpoint_swr_cache import endpoint_swr_cache
 
 router = APIRouter()
+_CACHE_VERSION = 0
+
+
+def _invalidate_cache() -> None:
+    global _CACHE_VERSION
+    _CACHE_VERSION += 1
 
 
 class DecisionRequest(BaseModel):
@@ -32,7 +39,7 @@ class DecisionRequest(BaseModel):
 
 @router.get("/pending")
 def get_pending():
-    return registry.pending_tasks()
+    return endpoint_swr_cache.get(("task-approvals", "pending", _CACHE_VERSION), registry.pending_tasks, 5)
 
 
 @router.get("/policy")
@@ -42,23 +49,29 @@ def get_policy():
 
 @router.get("/ledger")
 def get_ledger(task_key: str | None = None, limit: int = 100):
-    return {
-        "read_at": registry._now(),
-        "events": registry.list_events(task_key=task_key, limit=limit),
-        "approvals": registry.list_approvals(),
-        "live_order_linked": False,
-    }
+    bounded_limit = max(1, min(int(limit or 100), 500))
+    key = ("task-approvals", "ledger", _CACHE_VERSION, task_key, bounded_limit)
+    def compute():
+        return {
+            "read_at": registry._now(),
+            "events": registry.list_events(task_key=task_key, limit=bounded_limit),
+            "approvals": registry.list_approvals(),
+            "live_order_linked": False,
+        }
+    return endpoint_swr_cache.get(key, compute, 5)
 
 
 def _decide(action: str, body: DecisionRequest) -> dict:
     try:
-        return registry.record_decision(
+        result = registry.record_decision(
             task_key=body.task_key,
             action=action,
             approved_by=body.approved_by,
             audit_note=body.audit_note,
             confirm=body.confirm,
         )
+        _invalidate_cache()
+        return result
     except registry.ApprovalRejected as exc:
         raise HTTPException(status_code=exc.status, detail={"reason": exc.reason, "message": exc.detail})
 

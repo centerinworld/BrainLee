@@ -31,12 +31,13 @@ import xml.etree.ElementTree as ET
 
 import requests
 
-ROOT = Path("/Volumes/Realtek_NVME/stock_dashboard/runtime")
+ROOT = Path(__file__).resolve().parents[1]
 DB_PATH = ROOT / "stock.db"
 PROGRESS_PATH = ROOT / "run" / "dart_report_items_progress.json"
 sys.path.insert(0, str(ROOT))
 
 from dart_key_manager import get_dart_api_keys  # noqa: E402
+import fin_norm  # noqa: E402
 
 
 REPORT_CODES: dict[str, int] = {
@@ -247,6 +248,12 @@ ITEM_RULES: tuple[ItemRule, ...] = (
         abs_value=True,
     ),
 )
+
+def core_rules(fs_div: str) -> tuple[ItemRule, ...]:
+    return tuple(
+        ItemRule(metric, ("IS", "CIS"), fin_norm.preferred_financial_account_ids(metric, fs_div))
+        for metric in ("revenue", "operating_profit", "net_income")
+    )
 
 
 class DartClient:
@@ -611,11 +618,35 @@ def collect_for_stock(
                     done.add(pkey)
                     conn.commit()
                     continue
+                currencies = {str(row.get("currency") or "").strip().upper() for row in rows}
+                if currencies != {"KRW"}:
+                    reason = ",".join(sorted(currencies - {"KRW"})) or "MISSING"
+                    print(
+                        f"[SKIP] {stock_code} {year} {reprt_code} {fs_div}: "
+                        f"non-KRW currency={reason}; original amounts not saved",
+                        flush=True,
+                    )
+                    mark_collected(conn, stock_code, corp_code, year, quarter, reprt_code, fs_div,
+                                   "skipped_non_krw", 0)
+                    done.add(pkey)
+                    conn.commit()
+                    continue
                 hit_for_fs = 0
+                canonical = fin_norm.canonical_values_from_rows(rows, fs_div)
+                rules = core_rules(fs_div)
                 for row in rows:
                     amount = parse_amount(row.get("thstrm_amount"))
                     if amount is None or amount == 0:
                         continue
+                    for rule in rules:
+                        if not matches_rule(row, rule):
+                            continue
+                        value = canonical.get(rule.metric)
+                        if value is None:
+                            continue
+                        upsert_item(conn, stock_code, corp_code, year, quarter, reprt_code, fs_div, rule, row, value)
+                        saved += 1
+                        hit_for_fs += 1
                     for rule in ITEM_RULES:
                         if not matches_rule(row, rule):
                             continue

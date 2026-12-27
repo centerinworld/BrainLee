@@ -1,28 +1,10 @@
-import React, { useState } from 'react';
-import { ExternalLink } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { groupIndicators, sanitizeNewsHtml } from './keyIndicatorData';
 
-/**
- * 관리자 › Key Indicator 관리 (2026-09-27)
- * newsinfo.cloud 의 관리 콘솔(캘린더·RSS·AI 설정·API 키·텔레그램)과 AI 관제 센터(KAI)를 관리자 화면 안으로 옮겼다.
- * newsinfo.cloud 첫 화면은 이제 누구나 보는 공개 화면(주요 경제지표·뉴스정보)이다. 콘솔 로그인은 이 사이트와 같은 관리자 비밀번호를 쓴다.
- */
-const origin = () => (/(^|\.)leanguy\.cloud$/.test(window.location.hostname) ? 'https://newsinfo.cloud' : 'http://127.0.0.1:5500');
-
-export default function AdminKeyIndicator() {
-  const [view, setView] = useState('console');
-  const views = { console: ['관리 콘솔', '/console.html'], kai: ['AI 관제 센터 (KAI)', '/kai/'] };
-  const src = origin() + views[view][1];
-  return (
-    <div className="ki-embed">
-      <div className="sm-top">
-        <div className="sm-tabs" role="tablist" style={{ borderBottom: 'none' }}>
-          {Object.entries(views).map(([k, [label]]) => <button key={k} role="tab" aria-selected={view === k} className={view === k ? 'on' : ''} onClick={() => setView(k)}>{label}</button>)}
-        </div>
-        <span className="sm-muted">로그인 창이 뜨면 <b>관리자 비밀번호</b>를 입력하세요.</span>
-        <span className="sm-spacer" />
-        <a className="adm-btn" href={src} target="_blank" rel="noopener noreferrer"><ExternalLink size={14} /> 새 탭에서 열기</a>
-      </div>
-      <iframe key={view} title={views[view][0]} src={src} className="ki-frame" />
-    </div>
-  );
-}
+const json = (url) => fetch(url).then((r) => { if (!r.ok) throw new Error(`${r.status}`); return r.json(); });
+const stale = (date, frequency) => { if (!date) return true; const days = { DAILY: 3, WEEKLY: 14, MONTHLY: 45, QUARTERLY: 120, YEARLY: 500 }[String(frequency || '').toUpperCase()] || 120; return (Date.now() - new Date(date).getTime()) / 86400000 > days; };
+const Spark = ({ data = [] }) => <svg viewBox="0 0 120 28" aria-label="sparkline" style={{ width: 120, height: 28 }}><polyline fill="none" stroke="currentColor" strokeWidth="2" points={data.map((p, i) => `${(i / Math.max(1, data.length - 1)) * 120},${26 - ((Number(p.value) - Math.min(...data.map(x => Number(x.value)))) / Math.max(1e-9, Math.max(...data.map(x => Number(x.value))) - Math.min(...data.map(x => Number(x.value))))) * 22}`).join(' ')} /></svg>;
+const Card = ({ row }) => { const [series, setSeries] = useState([]); useEffect(() => { json(`/api/global-macro/timeseries/${encodeURIComponent(row.code)}?days=365`).then(x => setSeries(x.data || [])).catch(() => {}); }, [row.code]); return <article className="glass-panel" style={{ padding: '0.9rem', marginBottom: 8 }}><div>{row.name} {stale(row.date, row.frequency) && <small> · 오래됨</small>}</div><strong style={{ fontSize: '1.35rem' }}>{row.value ?? '—'} {row.unit || ''}</strong><div>{row.change_pct == null ? '—' : `${Number(row.change_pct).toFixed(2)}%`} <Spark data={series} /></div><small>{row.date || '데이터 없음'}</small></article>; };
+function Eco() { const [rows, setRows] = useState([]), [category, setCategory] = useState(''), [country, setCountry] = useState(''); useEffect(() => { json(`/api/global-macro/latest?importance=1&limit=200${category ? `&category=${encodeURIComponent(category)}` : ''}`).then(setRows).catch(() => {}); }, [category]); const countries = [...new Set(rows.map(r => r.country).filter(Boolean))]; const visible = country ? rows.filter(r => r.country === country) : rows; return <section><div className="sm-top"><h2>주요 경제지표</h2><select value={country} onChange={e => setCountry(e.target.value)}><option value="">국가·권역 전체</option>{countries.map(c => <option key={c}>{c}</option>)}</select><input placeholder="카테고리 코드" value={category} onChange={e => setCategory(e.target.value)} /></div><div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(230px,1fr))', gap: 12 }}>{Object.entries(groupIndicators(visible)).map(([group, items]) => <div key={group}><h3>{group}</h3>{items.map(r => <Card key={r.code} row={r} />)}</div>)}</div></section>; }
+function News({ blog = false }) { const [items, setItems] = useState([]), [sources, setSources] = useState([]), [source, setSource] = useState(blog ? 'blog' : ''), [search, setSearch] = useState(''), [offset, setOffset] = useState(0), [selected, setSelected] = useState(null); const load = () => json(`/api/news/items?limit=20&offset=${offset}${source ? `&source_type=${encodeURIComponent(source)}` : ''}${search ? `&search=${encodeURIComponent(search)}` : ''}`).then(setItems); useEffect(() => { json('/api/news/sources').then(setSources).catch(() => {}); }, []); useEffect(load, [offset, source, search]); const body = sanitizeNewsHtml(selected?.body_html || ''); return <section><div className="sm-top"><h2>{blog ? '블로그' : '뉴스정보'}</h2><input placeholder="검색" value={search} onChange={e => { setOffset(0); setSearch(e.target.value); }} /><select value={source} onChange={e => { setOffset(0); setSource(e.target.value); }}><option value="">전체 출처</option>{sources.filter(s => !blog || s.source_type === 'blog').map(s => <option key={s.id} value={s.source_type}>{s.name} · {s.source_type}</option>)}</select></div>{selected ? <article className="glass-panel" style={{ padding: '1rem' }}><button onClick={() => setSelected(null)}>← 목록</button><h2>{selected.title}</h2><small>{selected.source} · {selected.published_at}</small><div dangerouslySetInnerHTML={{ __html: body }} /><a href={selected.original_url} target="_blank" rel="noreferrer">원문 링크</a></article> : <><div style={{ display: 'grid', gap: 10 }}>{items.map(i => <button key={i.id} onClick={() => json(`/api/news/items/${i.id}`).then(setSelected)} className="glass-panel" style={{ padding: '0.9rem', textAlign: 'left', cursor: 'pointer' }}><strong>{i.title}</strong><div>{i.summary}</div><small>{i.source} · {i.published_at}</small></button>)}</div><div className="sm-top"><button disabled={!offset} onClick={() => setOffset(Math.max(0, offset - 20))}>이전</button><button disabled={items.length < 20} onClick={() => setOffset(offset + 20)}>다음</button></div></>}</section>; }
+export default function AdminKeyIndicator() { const [page, setPage] = useState('eco'); return <div className="ki-embed"><div className="sm-tabs" role="tablist">{[['eco','주요 경제지표'],['news','뉴스정보'],['general','블로그']].map(([k, label]) => <button key={k} className={page === k ? 'on' : ''} onClick={() => setPage(k)} role="tab" aria-selected={page === k}>{label}</button>)}</div>{page === 'eco' ? <Eco /> : <News blog={page === 'general'} />}</div>; }

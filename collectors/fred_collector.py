@@ -29,6 +29,23 @@ FRED_SERIES = [
     ("HOUST",           "US_HOUSING_START",  None),         # 주택착공
 ]
 
+# KIFIX6 country-core expansion.  These OECD MEI series are monthly and use
+# the country code in the FRED series identifier.  Keep this table data-only
+# so the read/write collector remains unchanged and easy to fixture-test.
+KIFIX6_COUNTRY_CODES = ("DE", "FR", "GB", "JP", "CN", "IN", "BR", "CA", "AU", "CH", "KR")
+KIFIX6_FRED_SERIES = tuple(
+    item
+    for cc in KIFIX6_COUNTRY_CODES
+    for item in (
+        (f"CPALTT01{cc}M659N", f"{cc}_CPI", "yoy"),
+        (f"IRSTCB01{cc}M156N", f"{cc}_POLICY_RATE", None),
+        (f"IRLTLT01{cc}M156N", f"{cc}_10Y_YIELD", None),
+        (f"LRHUTTTT{cc}M156S", f"{cc}_UNEMPLOYMENT_MONTHLY", None),
+    )
+) + (("CPHPTT01EZM659N", "EU_CPI_MONTHLY", "yoy"),)
+
+FRED_SERIES.extend(KIFIX6_FRED_SERIES)
+
 BASE_URL = "https://api.fredapi.com/fred/series/observations"  # 공식 URL
 
 

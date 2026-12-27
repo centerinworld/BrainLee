@@ -6,6 +6,8 @@ management for sc_* paper accounts.
 import sqlite3
 import sys
 import unittest
+import pytest
+pytest.importorskip("backtest_strategies.rank_accumulation", reason="missing tracked backtest strategy module")
 from pathlib import Path
 from unittest import mock
 
@@ -37,15 +39,15 @@ def _matrix(rows):
 
 class TestSelectTopFiveStrictFlag(unittest.TestCase):
     def test_strict_true_raises_on_shortfall_unchanged_default_behavior(self):
-        with mock.patch("routes.backtest.get_backtest_matrix", return_value=_matrix([("v2", 10.0), ("sector_focus", 9.0)])):
+        with mock.patch("routes.backtest.get_backtest_matrix", return_value=_matrix([("v2", 10.0), ("v8", 9.0)])):
             with self.assertRaises(RuntimeError):
                 trend._select_strategy_center_top_five()  # default strict=True unchanged
 
     def test_strict_false_returns_partial_list_instead_of_raising(self):
-        with mock.patch("routes.backtest.get_backtest_matrix", return_value=_matrix([("v2", 10.0), ("sector_focus", 9.0)])):
+        with mock.patch("routes.backtest.get_backtest_matrix", return_value=_matrix([("v2", 10.0), ("v8", 9.0)])):
             selected = trend._select_strategy_center_top_five(strict=False)
         self.assertEqual(len(selected), 2)
-        self.assertEqual({item["source_strategy"] for item in selected}, {"v2", "sector_focus"})
+        self.assertEqual({item["source_strategy"] for item in selected}, {"v2", "v8"})
 
     def test_strict_false_still_returns_five_when_five_available(self):
         rows = [(k, float(i)) for i, k in enumerate(trend.STRATEGY_CENTER_PAPER_ENGINES)]

@@ -13,6 +13,7 @@ order_backlog를 DART API 재호출 없이 업데이트한다.
 run_id: backfill_backlog_conf_20260930
 """
 from __future__ import annotations
+import json
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -91,6 +92,8 @@ def main(dry_run: bool = False):
     accepted_total = 0
     rejected_total = 0
     restored_total = 0
+    would_restore_total = 0
+    would_restore_candidates = []
 
     for stock_code, report_type in affected_stocks:
         rows = conn.execute(
@@ -105,6 +108,14 @@ def main(dry_run: bool = False):
         ).fetchall()
         if not rows:
             continue
+
+        existing_backlog = {
+            (int(r[0]), int(r[1])): r[2]
+            for r in conn.execute(
+                """SELECT year, quarter, backlog_amount FROM order_backlog
+                   WHERE stock_code = %s""", (stock_code,)
+            ).fetchall()
+        }
 
         values = {
             (int(r[0]), int(r[1])): (float(r[2]), float(r[3] or 0))
@@ -150,6 +161,14 @@ def main(dry_run: bool = False):
                     )
                 rejected_total += 1
             else:
+                if existing_backlog.get((year, quarter)) is None:
+                    would_restore_total += 1
+                    if dry_run:
+                        would_restore_candidates.append({
+                            "stock_code": stock_code, "year": year, "quarter": quarter,
+                            "report_type": report_type, "backlog_amount_krw": amount,
+                            "confidence": values[(year, quarter)][1],
+                        })
                 if not dry_run:
                     result = conn.execute(
                         """
@@ -174,7 +193,10 @@ def main(dry_run: bool = False):
     print(f"\norder_backlog 결과:")
     print(f"  수용(accepted): {accepted_total}건")
     print(f"  거부(rejected by ratio): {rejected_total}건")
+    print(f"  복원 예정(NULL → 값): {would_restore_total}건")
     print(f"  실제 복원(NULL → 값): {restored_total}건")
+    if dry_run:
+        print("  복원 예정 대상:", json.dumps(would_restore_candidates, ensure_ascii=False))
 
     # 4) data_fix_log 기록
     if not dry_run:

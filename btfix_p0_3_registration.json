@@ -1,0 +1,7 @@
+{
+  "registration_id": "BT-FIX-P0-3-20261115",
+  "declared_before_results": true,
+  "config_payload_sha256": "sha256:c1bc7c7371524806fd674c2bfd36de6f65d9dfb6e4fb44cff32d54c7cef3a668",
+  "scope": "rs_20261115_rebase*",
+  "note": "Immutable pre-result registration receipt: config payload includes thresholds and fixed walk-forward windows."
+}

@@ -15,6 +15,7 @@ import argparse
 import io
 import json
 import logging
+import collections
 import re
 import sqlite3
 import sys
@@ -281,6 +282,61 @@ def _to_number(text: str) -> float | None:
         return None
 
 
+_NON_PRODUCT_LABELS = {
+    "합계", "총계", "총합계",
+}
+
+
+def is_non_product_label(value: str) -> bool:
+    """제품 매출 표에서 품목으로 저장하면 안 되는 집계/분류 라벨."""
+    normalized = value.replace(" ", "")
+    return normalized in _NON_PRODUCT_LABELS
+
+
+_AGGREGATE_LABELS = {
+    "계", "소계", "합계", "총계", "총매출액",
+    # DART uses these as complete captions for a grand total.  They are
+    # label-level variants, not substring matching, so product names such as
+    # ``HELLOGENE TOTAL OMICS`` remain valid items.
+    "총합계", "단순합계", "매출총계", "매출합계", "매출액계",
+    "연결기준합계", "부문계", "총매출실적", "총매출합계", "매출총합계",
+    "매출실적", "순매출액", "전체합계", "전체", "매출계", "매출총액",
+    "부분합계", "전체매출", "합계금액",
+    "total", "subtotal", "sub-total", "grandtotal",
+}
+
+
+def _is_aggregate_label(value: str) -> bool:
+    """Return True only for a complete aggregate caption, not a product name."""
+    raw = str(value or "").strip()
+    # Parenthesized footnote text is an annotation on the caption, e.g.
+    # ``합 계 (주1)``; remove it before exact label comparison.  Do not use
+    # substring matching, which would incorrectly remove product names.
+    caption = re.sub(r"\([^)]*\)", "", raw)
+    caption = re.sub(r"\([^)]*$", "", caption)
+    normalized = re.sub(r"[\s\W_]+", "", caption)
+    if normalized in _AGGREGATE_LABELS or normalized.lower() in _AGGREGATE_LABELS:
+        return True
+    # ``소계(제품)`` / ``소계, 제품`` are captions; a product containing
+    # ``합계`` or TOTAL is not an aggregate merely because the substring occurs.
+    return bool(re.match(r"^소계(?:\(|$)", raw.replace(" ", "")))
+
+
+def _is_adjustment_label(value: str) -> bool:
+    """Rows for consolidation adjustments are not product mix items."""
+    normalized = re.sub(r"\s+", "", str(value or ""))
+    return "연결조정전" in normalized or "연결조정후" in normalized or "기타조정" in normalized
+
+
+def is_non_product_category(value: str) -> bool:
+    """매출유형(category)에서만 제외할 전체 합계 라벨.
+
+    ``제품``·``상품``은 category로 정상적인 매출유형이므로 이 함수에
+    포함하지 않는다.
+    """
+    return value.replace(" ", "") in _NON_PRODUCT_LABELS
+
+
 def extract_product_mix(doc_text: str) -> tuple[list[dict], str, float]:
     """
     반환: (품목별 레코드 리스트, rcept 내 매출실적 섹션 발견 여부 문자열, 감지된 단위 배수)
@@ -415,10 +471,36 @@ def extract_product_mix(doc_text: str) -> tuple[list[dict], str, float]:
             groups[label_cols][type_key] = val
 
         item_rows: list[dict] = []
+        # 제품명이 아닌 집계·지역·판매방식 라벨은 동종기업 비교의 품목으로
+        # 노출하면 안 된다. 표의 헤더/중간 합계가 품목 열로 반복되는 형식이
+        # 있어 품목(product) 열에서 fail-closed로 제외한다. ``제품``·``상품``
+        # 은 category(매출유형)로 정상적인 값이므로 category에는 별도 좁은
+        # 합계 필터만 적용한다.
         cat_agg: dict[str, float] = {}
         for label_cols in group_order:
             type_map = groups[label_cols]
             category = label_cols[0]
+            if _is_aggregate_label(category) or _is_adjustment_label(category):
+                if _is_aggregate_label(category):
+                    cat_agg[category] = sum(type_map.values())
+                continue
+            # DART frequently emits a multi-level label such as
+            # ``지주사업 / 합계`` or ``제품 / 소계``.  The old code treated
+            # the suffix as a product name, which made subtotal rows look like
+            # products and could make a C6-balanced subtotal replace detail
+            # rows.  Any aggregate token after the first label makes this a
+            # category subtotal; keep it only as a fallback when no detail rows
+            # exist for that category.
+            if _is_adjustment_label(" ".join(label_cols)):
+                continue
+            if len(label_cols) > 1 and any(_is_aggregate_label(part) for part in label_cols[1:]):
+                if len(type_map) == 1:
+                    cat_agg[category] = next(iter(type_map.values()))
+                elif "소계" in type_map or "합계" in type_map or "계" in type_map:
+                    cat_agg[category] = type_map.get("소계", type_map.get("합계", type_map.get("계")))
+                else:
+                    cat_agg[category] = sum(type_map.values())
+                continue
             if len(label_cols) >= 3:
                 # 3단 이상 계층(예: 사업부문>매출유형>품목)은 품목명만 쓰면 서로 다른 매출유형의
                 # 품목명이 같아 (category,product) 키가 충돌 → DB UNIQUE 제약에 의해 한쪽이
@@ -430,6 +512,10 @@ def extract_product_mix(doc_text: str) -> tuple[list[dict], str, float]:
             else:
                 product = label_cols[0]
             cat_n, prod_n = _norm(category), _norm(product)
+            # A bare aggregate label is itself a total row, not a category
+            # that can be emitted by the subtotal fallback.
+            if _is_aggregate_label(category):
+                continue
             if cat_n in ("합계", "총계") or prod_n in ("합계", "총계"):
                 continue  # 전체 합계 그룹 제외
 
@@ -448,27 +534,127 @@ def extract_product_mix(doc_text: str) -> tuple[list[dict], str, float]:
                 continue
             item_rows.append({"category": category, "product_name": product, "revenue": val})
 
-        # 세부 품목이 아예 없는 카테고리(예: 임가공)는 카테고리 소계를 품목처럼 사용
-        item_categories = {r["category"] for r in item_rows}
-        for cat, val in cat_agg.items():
-            if cat not in item_categories:
-                item_rows.append({"category": cat, "product_name": cat, "revenue": val})
+        # DART sometimes emits a regional/type subtotal beside its leaf rows,
+        # e.g. ``내수`` together with ``내수 제품`` and ``내수 상품``.  Keep
+        # the subtotal only when it cannot be reconstructed from those leaves;
+        # otherwise it double-counts the same category.
+        subtotal_prefixes = {"내수", "수출", "국내", "해외", "제품", "상품", "용역"}
+        drop_subtotal_indexes: set[int] = set()
+        for idx, candidate in enumerate(item_rows):
+            prefix = _norm(candidate["product_name"])
+            if prefix not in subtotal_prefixes:
+                continue
+            details = [
+                row["revenue"] or 0
+                for j, row in enumerate(item_rows)
+                if j != idx
+                and _norm(row["category"]) == _norm(candidate["category"])
+                and _norm(row["product_name"]).startswith(prefix)
+                and _norm(row["product_name"]) != prefix
+            ]
+            if details:
+                detail_total = sum(details)
+                subtotal = candidate["revenue"] or 0
+                if abs(subtotal - detail_total) <= max(1.0, abs(detail_total) * 0.005):
+                    drop_subtotal_indexes.add(idx)
+        if drop_subtotal_indexes:
+            item_rows = [
+                row for idx, row in enumerate(item_rows)
+                if idx not in drop_subtotal_indexes
+            ]
 
-        # 안전장치: 어느 한 행의 값이 "나머지 행 전체 합계"와 (오차 0.5% 이내로) 같으면 그건
-        # 세부품목이 아니라 어딘가에 노출된 총계행이다(라벨이 "합계/계"가 아니라 "매출액"/
-        # "영업수익"/"연결기준합계" 등 임의 문구일 수 있고, 위치도 맨 앞이 아닐 수 있음 —
-        # "구분"표 폴백이나 사업부문별 소계+총계 병기 표에서 흔함). 실제 총계=부분합은 반올림
-        # 오차 정도만 나므로 0.5%면 충분히 안전 — 2%는 너무 느슨해서 우연히 비슷한 값을 가진
-        # 서로 다른 두 사업부문(총계 아님)을 잘못 총계로 오판해 삭제한 사례가 있었음(002760).
-        # 가장 큰 값부터 검사해서 작은 항목들의 합이 다른 작은 항목과 우연히 같아지는 경우를 피한다.
-        if len(item_rows) >= 3:
-            total_sum = sum(r["revenue"] for r in item_rows)
-            for i in sorted(range(len(item_rows)), key=lambda i: -item_rows[i]["revenue"]):
-                v = item_rows[i]["revenue"]
-                rest_sum = total_sum - v
-                if rest_sum > 0 and abs(v - rest_sum) / rest_sum < 0.005:
-                    item_rows.pop(i)
-                    break
+        # Some tables encode the top-level subtotal as category == product
+        # (for example ``영업수익`` or ``계속손익``) while also listing the
+        # component categories.  Remove it only when its amount reconciles to
+        # the sum of those other categories.
+        drop_top_level_indexes: set[int] = set()
+        top_level_total_labels = {"영업수익", "계속손익", "연결합계", "부문별합계", "총매출액", "중단영업사업"}
+        for idx, candidate in enumerate(item_rows):
+            if _norm(candidate["category"]) != _norm(candidate["product_name"]):
+                continue
+            if _norm(candidate["category"]) not in top_level_total_labels:
+                continue
+            other_values = [
+                row["revenue"] or 0
+                for j, row in enumerate(item_rows)
+                if j != idx
+                and _norm(row["category"]) != _norm(candidate["category"])
+                and (row["revenue"] or 0) > 0
+            ]
+            if other_values:
+                other_total = sum(other_values)
+                if abs((candidate["revenue"] or 0) - other_total) <= max(1.0, abs(other_total) * 0.005):
+                    drop_top_level_indexes.add(idx)
+        if drop_top_level_indexes:
+            item_rows = [
+                row for idx, row in enumerate(item_rows)
+                if idx not in drop_top_level_indexes
+            ]
+
+        # Per-category subtotal fallback: a category with no leaf item keeps
+        # its subtotal even when other categories have details. A table-level
+        # aggregate is omitted once any category/detail value exists.
+        item_categories = {_norm(r["category"]) for r in item_rows}
+        non_total_categories = {
+            _norm(cat) for cat in cat_agg if not _is_aggregate_label(cat)
+        } | item_categories
+        for cat, val in cat_agg.items():
+            if _norm(cat) in item_categories:
+                continue
+            if non_total_categories and _is_aggregate_label(cat):
+                continue
+            item_rows.append({"category": cat, "product_name": cat, "revenue": val})
+
+        # If a category has only zero/empty leaf values, its useful amount can
+        # live in the subtotal row.  Preserve that subtotal as a fallback.
+        item_categories = {_norm(r["category"]) for r in item_rows}
+        for cat, val in cat_agg.items():
+            cat_rows = [r for r in item_rows if _norm(r["category"]) == _norm(cat)]
+            if cat_rows and all(not (r.get("revenue") or 0) for r in cat_rows):
+                if not any(_norm(r["product_name"]) == _norm(cat) for r in cat_rows):
+                    item_rows.append({"category": cat, "product_name": cat, "revenue": val})
+
+        # A type/region subtotal (내수·수출·국내·제품·상품 등) is valid in a
+        # one-label table, but must not be added alongside its detailed rows.
+        category_counts = collections.Counter(_norm(r["category"]) for r in item_rows)
+        item_rows = [
+            r for r in item_rows
+            if not (
+                category_counts[_norm(r["category"])] > 1
+                and _norm(r["category"]) == _norm(r["product_name"])
+                and (r.get("revenue") or 0) > 0
+                and any(
+                    _norm(other["category"]) == _norm(r["category"])
+                    and _norm(other["product_name"]) != _norm(r["product_name"])
+                    and (other.get("revenue") or 0) > 0
+                    for other in item_rows
+                )
+            )
+        ]
+
+        # The fallback above can reintroduce a top-level subtotal after the
+        # first reconciliation pass. Reconcile once more at the final row set.
+        final_drop = set()
+        for idx, candidate in enumerate(item_rows):
+            if _norm(candidate["category"]) != _norm(candidate["product_name"]):
+                continue
+            if _norm(candidate["category"]) not in top_level_total_labels:
+                continue
+            other_total = sum(
+                (row["revenue"] or 0) for j, row in enumerate(item_rows)
+                if j != idx and _norm(row["category"]) != _norm(candidate["category"])
+            )
+            if other_total > 0 and abs((candidate["revenue"] or 0) - other_total) <= max(1.0, abs(other_total) * 0.005):
+                final_drop.add(idx)
+        if final_drop:
+            item_rows = [row for idx, row in enumerate(item_rows) if idx not in final_drop]
+
+        # Do not delete a parsed row based only on a numeric coincidence. A
+        # row can be a legitimate category/type split (including financial
+        # tables where two different views happen to sum to the same amount).
+        # Stock-year C6 is the decision grain; the reparse audit reports a
+        # possible double-total and holds that stock-year without mutating the
+        # parsed rows.
 
         if item_rows:
             status = "ok_detailed" if has_type_col else "ok_simple"
@@ -537,11 +723,12 @@ def _load_universe_codes() -> list[str]:
     rows = conn.execute("""
         SELECT stock_code FROM stock_universe
         WHERE market IN ('유가증권','코스닥','KOSPI','KOSDAQ')
-          AND stock_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'
+          AND LENGTH(stock_code)=6
         ORDER BY market_cap DESC
     """).fetchall()
     conn.close()
-    return [r[0] for r in rows]
+    return [str(r[0]).upper() for r in rows
+            if r and re.fullmatch(r"[0-9A-Z]{6}", str(r[0] or "").upper())]
 
 
 def _load_progress() -> dict:
@@ -559,6 +746,7 @@ def _save_progress(prog: dict) -> None:
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--audit-input", help="읽기 전용 제품매출 구성 JSON fixture를 감사하고 JSONL로 출력")
     ap.add_argument("--codes", help="쉼표구분 종목코드 (지정 시 --all 무시)")
     ap.add_argument("--all", action="store_true", help="KOSPI/KOSDAQ 전종목 배치 수집")
     ap.add_argument("--resume", action="store_true", help="체크포인트(%s) 기준 이미 완료/이미 DB에 있는 종목 건너뜀" % PROG_PATH)
@@ -566,6 +754,13 @@ def main():
     ap.add_argument("--limit", type=int, default=0, help="샘플 검증용 상한 개수")
     ap.add_argument("--sleep", type=float, default=0.4, help="종목 간 딜레이(초), DART 부하 방지")
     args = ap.parse_args()
+
+    if args.audit_input:
+        from product_mix_audit import audit
+        payload = json.loads(Path(args.audit_input).read_text(encoding="utf-8"))
+        for result in audit(payload):
+            print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+        return
 
     if args.codes:
         codes = [c.strip() for c in args.codes.split(",") if c.strip()]

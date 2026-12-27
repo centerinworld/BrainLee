@@ -355,7 +355,26 @@ def build_rows(conn: sqlite3.Connection, since_year: int) -> list[dict]:
     return out
 
 
+MIN_REWRITE_RATIO = 0.8  # 새 행 수가 기존의 80% 미만이면 원본 불완전으로 보고 삭제·재작성하지 않는다.
+
+
+def rewrite_is_safe(existing_count: int, new_count: int) -> bool:
+    """DELETE 후 INSERT 재빌드가 신호를 비우지 않는지(원본 완전성) 판정한다."""
+    if new_count <= 0:
+        return existing_count <= 0
+    return new_count >= existing_count * MIN_REWRITE_RATIO
+
+
 def write_rows(conn: sqlite3.Connection, rows: list[dict], since_year: int) -> None:
+    _existing = conn.execute(
+        "SELECT COUNT(*) FROM inventory_sales_signals WHERE fiscal_year >= ?", (since_year,)
+    ).fetchone()
+    _existing_count = int(_existing[0]) if _existing else 0
+    if not rewrite_is_safe(_existing_count, len(rows)):
+        raise RuntimeError(
+            f"inventory_sales_signals 재빌드 중단: 새 행 {len(rows)} < 기존 {_existing_count}의 "
+            f"{int(MIN_REWRITE_RATIO * 100)}% (원본 데이터 불완전 가능, 기존 신호 보존)"
+        )
     execute_with_retry(conn, "DELETE FROM inventory_sales_signals WHERE fiscal_year >= ?", (since_year,))
     # 2026-09 수정: 기존 named(:key) dict-파라미터 방식은 db_compat.py의
     # PostgresCompatCursor.execute()가 dict params를 tuple(dict)(=키 이름들의

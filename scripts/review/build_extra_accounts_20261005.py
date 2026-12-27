@@ -49,6 +49,12 @@ def amt(s):
         return None
 
 
+def file_year(path):
+    """Return a sortable fiscal year, or None for non-year cache artifacts."""
+    m = re.match(r"(20\d{2})_0_(?:CFS|OFS)\.json\.gz$", Path(path).name)
+    return int(m.group(1)) if m else None
+
+
 def pick(rows, sj, ids, pat):
     sjs = {"BS": ("BS",), "IS": ("IS", "CIS"), "CF": ("CF",)}[sj]
     cand = [r for r in rows if r.get("sj_div") in sjs]
@@ -97,7 +103,8 @@ def main():
     rows, st = [], collections.Counter()
     fgc = {}
     recv_def = {}
-    files = sorted(glob.glob(str(DART / "*" / "*_0_*.json.gz")), key=lambda f: (Path(f).parent.name, -int(Path(f).name[:4])))
+    files = [f for f in glob.glob(str(DART / "*" / "*_0_*.json.gz")) if file_year(f) is not None]
+    files.sort(key=lambda f: (Path(f).parent.name, -file_year(f)))
     for f in files:  # 종목별 최신 연도부터 → FnGuide 있는 연도에서 정의를 배운 뒤 과거 연도에 적용
         p = Path(f)
         m = re.match(r"(\d{4})_0_(CFS|OFS)\.json\.gz$", p.name)

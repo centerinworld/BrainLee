@@ -17,6 +17,7 @@ import json
 import re
 import sys
 import zipfile
+import argparse
 from datetime import datetime
 from pathlib import Path
 
@@ -94,7 +95,14 @@ def classify(total, regions, lab):
     return d, None, "no_total", {name(m): v for m, v in regions.items()}
 
 
-def main():
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="parse and classify inputs without creating or modifying revenue_geography",
+    )
+    args = parser.parse_args(argv)
     files = sorted(glob.glob(str(RAW / "*.zip")))
     latest = {}
     for f in files:
@@ -103,9 +111,10 @@ def main():
             k = (m.group(1), int(m.group(2)))
             if k not in latest or m.group(3) > latest[k][1]:
                 latest[k] = (f, m.group(3))
-    conn = connect_primary_db(timeout=900)
-    fd = {(r[0], r[1], r[2]): r[3] for r in map(tuple, conn.execute(
+    lookup_conn = connect_primary_db(timeout=900, readonly=True)
+    fd = {(r[0], r[1], r[2]): r[3] for r in map(tuple, lookup_conn.execute(
         "SELECT stock_code, year, report_type, revenue FROM financial_data WHERE is_annual AND revenue IS NOT NULL").fetchall())}
+    lookup_conn.close()
     st, rows = collections.Counter(), []
     run_id = f"geo_rev_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
     now = datetime.now().isoformat(timespec="seconds")
@@ -131,13 +140,18 @@ def main():
                          json.dumps(reg, ensure_ascii=False), status, Path(f).name, rc, now, run_id))
         if not found:
             st["지역 매출 주석 없음"] += 1
-    conn.execute(DDL)
-    conn.execute("DELETE FROM revenue_geography")
-    conn.executemany("""INSERT INTO revenue_geography(stock_code,fiscal_year,report_type,total_krw,domestic_krw,overseas_krw,overseas_pct,
-                        regions_json,identity_status,source_file,rcept_no,built_at,run_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""", rows)
-    conn.commit()
     n_codes = len({r[0] for r in rows if r[8] in ("identity_ok", "domestic_only")})
-    print(run_id, f"연간 XBRL {len(latest):,}건", json.dumps(dict(st), ensure_ascii=False), f"표시 가능 종목 {n_codes}")
+    if not args.dry_run:
+        # Parsing can exceed PostgreSQL's idle-in-transaction timeout.
+        # Open the write connection only after the CPU/file work is complete.
+        conn = connect_primary_db(timeout=900)
+        conn.execute(DDL)
+        conn.execute("DELETE FROM revenue_geography")
+        conn.executemany("""INSERT INTO revenue_geography(stock_code,fiscal_year,report_type,total_krw,domestic_krw,overseas_krw,overseas_pct,
+                            regions_json,identity_status,source_file,rcept_no,built_at,run_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""", rows)
+        conn.commit()
+    mode = "dry-run" if args.dry_run else "write"
+    print(run_id, mode, f"연간 XBRL {len(latest):,}건", json.dumps(dict(st), ensure_ascii=False), f"표시 가능 종목 {n_codes}")
 
 
 if __name__ == "__main__":

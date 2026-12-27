@@ -233,6 +233,45 @@ def _load_target_tickers(cursor, stale_only: bool = False, stale_before: str | N
     return tickers
 
 
+
+PROVISIONAL_BAR_DAYS = 4          # 최신 수신 봉 기준 이 기간(달력일) 이내의 불일치만 잠정 봉 후보
+PROVISIONAL_BAR_MAX_COUNT = 3     # 잠정 봉으로 볼 수 있는 최대 불일치 건수
+PROVISIONAL_BAR_MAX_DEVIATION = 0.20  # 저장값 대비 수신값 편차 상한(±20%)
+PROVISIONAL_BAR_MIN_ANCHOR = 20   # 일치한 과거 겹침 봉이 이만큼 있어야 같은 조정 기준으로 인정
+
+
+def is_provisional_bar_refresh(mismatches, last_incoming_date, matched_count=0):
+    """불일치가 '마감 직후 저장된 잠정 최신 봉' 하나뿐인지 판정한다.
+
+    실제 조정주가 기준 변경(배당·분할 소급)은 과거 전체 구간이 함께 어긋난다.
+    불일치가 최신 몇 봉에만 한정되고 그 이전 겹침 구간이 모두 일치하면, 같은 기준에서
+    미국 마감 직후(06:30 KST) 저장된 미확정 봉이 확정값으로 바뀐 것이므로 덮어쓰기를 허용한다.
+    2026-11-20: 이 판정이 없어 11-19 이후 미국 수집이 매일 차단되고 가상매매가 멈춰 있었다.
+    """
+    if not mismatches or len(mismatches) > PROVISIONAL_BAR_MAX_COUNT:
+        return False
+    # 같은 기준임을 증명하는 앵커: 불일치 이외에 과거 겹침 봉이 충분히 일치해야 한다.
+    if matched_count < PROVISIONAL_BAR_MIN_ANCHOR:
+        return False
+    try:
+        last = datetime.strptime(str(last_incoming_date)[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return False
+    for m in mismatches:
+        try:
+            d = datetime.strptime(str(m["date"])[:10], "%Y-%m-%d").date()
+            stored = float(m["stored_close"])
+            incoming = float(m["incoming_close"])
+        except (KeyError, TypeError, ValueError):
+            return False
+        if not (math.isfinite(stored) and math.isfinite(incoming)) or stored <= 0 or incoming <= 0:
+            return False
+        if (last - d).days > PROVISIONAL_BAR_DAYS or (last - d).days < 0:
+            return False
+        if abs(incoming / stored - 1.0) > PROVISIONAL_BAR_MAX_DEVIATION:
+            return False
+    return True
+
 def sync_us_quotes_and_factors(batch_size: int = 100, stale_only: bool = False,
                                stale_before: str | None = None, limit: int | None = None,
                                tickers_override: list[str] | None = None,
@@ -347,6 +386,13 @@ def sync_us_quotes_and_factors(batch_size: int = 100, stale_only: bool = False,
                             [(row[0], row[1]) for row in existing],
                             [(row[1], row[5]) for row in rows_to_insert],
                         )
+                        # 덮어쓰기(INSERT OR REPLACE)는 us_price_history(8컬럼, 연관 메타 없음)의 동일 키만 교체한다.
+                        _overlap = {str(r[0])[:10] for r in existing} & {str(r[1])[:10] for r in rows_to_insert}
+                        _matched = len(_overlap) - len(mismatches)
+                        if mismatches and is_provisional_bar_refresh(mismatches, last_day, _matched):
+                            logger.info("%s 잠정 최신 봉 %s건을 확정값으로 갱신(과거 구간 기준 일치)",
+                                        tk, len(mismatches))
+                            mismatches = []
                         if mismatches:
                             integrity_failures.append({
                                 "ticker": tk,

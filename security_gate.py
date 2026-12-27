@@ -39,16 +39,21 @@ PUBLIC_PREFIXES = ("/api/portfolio-access/", "/api/admin-auth/")   # 열람·관
 # 계좌현황(소유자의 실제 보유·거래·실계좌) — 서버 검증 비밀번호 쿠키 필요. 그 밖의 화면(관심종목·수집 상태·가상매매(paper)·리스크게이트 등)은 모두 공개.
 VIEWER_GET_PREFIXES = ("/api/portfolio", "/api/buy-candidates", "/api/realtime/prices", "/api/kis-trading/account", "/api/kis-trading/cash-ledger", "/api/live-orders")
 # 반출·관리성 세그먼트가 있는 GET — 관리자만
-OWNER_GET_PREFIXES = ("/api/sysmap",)                     # 시스템 지도(내부 구조 노출) — 관리자 전용
+OWNER_GET_PREFIXES = ()  # 2026-11-21 사용자 지시: 시스템 지도·체리형부 노트 조회는 관리자 인증 없이 연다(쓰기·내보내기·토큰류는 그대로 보호)
 OWNER_GET_PATTERN = re.compile(r"/(download|export|backup|admin|settings?|secrets?|tokens?|credentials?)(/|$)", re.IGNORECASE)
 # 일반 사용자가 쓰는 안전한 쓰기(저장·삭제·외부 호출 비용이 거의 없는 요청) — 그 외 쓰기는 모두 관리자 전용
-DEFAULT_PUBLIC_WRITE_PATTERNS = (r"^/api/commands/analyze/[^/]+$", r"^/api/sector-define/parse$")
+DEFAULT_PUBLIC_WRITE_PATTERNS = (r"^/api/commands/analyze/[^/]+$", r"^/api/sector-define/parse$",
+                                 r"^/api/feedback$")   # 개선 요청 접수(외부 공개). 상태 변경 PATCH /api/feedback/{id} 는 해당 없음 → owner
+# 공개 화면에서 필요한, 개인 데이터가 아닌 GET/POST 조회. 경로는 반드시 전체 일치시켜
+# /api/buy-candidates 자체(내 투자 목록)나 다른 POST를 넓히지 않는다.
+PUBLIC_READ_GET_PATTERNS = (re.compile(r"^/api/buy-candidates/short-sell/[A-Za-z0-9_-]+$"),)
+PUBLIC_READ_POST_PATTERNS = (re.compile(r"^/api/cash-conversion-signals/screen$"),)
 VIEW_COOKIE = "pf_view"
 VIEW_TTL_SECONDS = 12 * 3600
 ADMIN_COOKIE = "sd_admin"
 ADMIN_TTL_SECONDS = 8 * 3600
-INVEST_COOKIE = "sd_invest"            # 「내 투자」 잠금 해제 — 관리자 로그인과 별개로 비밀번호를 다시 입력해야 발급(2026-09-27)
-INVEST_TTL_SECONDS = 30 * 60
+INVEST_COOKIE = "sd_invest"            # 「내 투자」 세션 — 관리자 세션과 같은 비밀번호/수명
+INVEST_TTL_SECONDS = ADMIN_TTL_SECONDS
 
 
 def public_write_patterns() -> list:
@@ -59,6 +64,16 @@ def public_write_patterns() -> list:
 
 def is_public_write(method: str, path: str) -> bool:
     return method.upper() in WRITE_METHODS and any(p.search(path) for p in public_write_patterns())
+
+
+def is_public_read(method: str, path: str) -> bool:
+    """Allow only documented, read-only public exceptions to the sensitive gate."""
+    method = method.upper()
+    if method == "GET":
+        return any(pattern.fullmatch(path) for pattern in PUBLIC_READ_GET_PATTERNS)
+    if method == "POST":
+        return any(pattern.fullmatch(path) for pattern in PUBLIC_READ_POST_PATTERNS)
+    return False
 
 
 def gate_mode() -> str:
@@ -77,7 +92,7 @@ def access_level(method: str, path: str) -> str:
         return "public"
     in_api = path.startswith(API_PREFIXES)
     if method in WRITE_METHODS:
-        if not in_api or is_public_write(method, path):
+        if not in_api or is_public_write(method, path) or is_public_read(method, path):
             return "public"
         return "owner"
     if path in DOC_PATHS:
@@ -86,6 +101,8 @@ def access_level(method: str, path: str) -> str:
         return "public"
     if gate_mode() == "strict" or OWNER_GET_PATTERN.search(path) or path.startswith(OWNER_GET_PREFIXES):
         return "owner"
+    if is_public_read(method, path):
+        return "public"
     if path.startswith(VIEWER_GET_PREFIXES):
         return "viewer"
     return "public"
@@ -329,9 +346,10 @@ async def api_token_gate(request: Request, call_next):
             return JSONResponse({"detail": "rate_limited"}, status_code=429, headers={"Retry-After": "30"})
         return await call_next(request)
     if level == "viewer":
-        # 2026-09-27: 「내 투자」(계좌현황·매수후보)는 관리자 로그인 상태여도 **비밀번호를 다시 입력해 발급한 잠금 해제 쿠키(sd_invest, 30분)** 가 있어야 한다.
-        # 스크립트용 API 토큰·Cloudflare Access 관리자는 기존처럼 통과.
-        if valid_invest_cookie(request.cookies.get(INVEST_COOKIE, "")) or await _owner_ok(request, allow_admin_cookie=False):
+        # 「내 투자」(계좌현황·매수후보)는 관리자와 통합된 sd_invest 세션으로 통과한다.
+        # 계좌 페이지는 브라우저의 서버 검증 투자 세션만 통과시킨다. API 토큰과
+        # Cloudflare Access 관리자 인증은 쓰기·내보내기용 owner 경계에만 해당한다.
+        if valid_invest_cookie(request.cookies.get(INVEST_COOKIE, "")):
             return await call_next(request)
         if not admin_configured():
             return JSONResponse({"detail": "admin_not_configured"}, status_code=503)

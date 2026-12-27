@@ -7,16 +7,13 @@ peak_monitor.py — 스탁이지 3전략 모니터 (즉시 알림 버전)
   · 이탈 종목 감지 즉시 텔레그램 발송
   · 가상매매 DB 기록
 
-폴링 주기 (장 상태별 자동 조정):
-  · 09:00~15:00 (장중)   : 3분 간격
-  · 15:00~16:30 (장마감)  : 1분 간격  ← 스탁이지 업데이트 직후 즉시 감지
-  · 16:30~22:00 (야간)    : 5분 간격
-  · 22:00~09:00 (심야)    : 10분 간격
-  · 주말                  : 30분 간격
+사이트 조회(2026-12-26): 거래일 15:30·16:30·17:30부터 각 1회만(stockeasy_browser.SLOTS). 이 루프는 1~10분마다 새 값이
+  있는지만 확인하고, 새 값이 왔을 때와 30분마다(실패한 미러 주문 재시도) 저장된 값으로 처리한다.
   3개 전략은 ThreadPoolExecutor로 병렬 실행
 """
 
 import time
+from collections import deque
 import threading
 import requests
 import logging
@@ -74,16 +71,94 @@ MAX_BUDGET         = 10_000_000   # 가상매매 한도 1,000만원
 API_TIMEOUT_DEFAULT = 6
 API_TIMEOUT_UPDATE = 2
 API_UPDATE_MAX_PENDING = 6
-_API_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="peak-api")
+API_UPDATE_MAX_PENDING_PER_STRATEGY = 2
+API_UPDATE_MAX_WORKERS = API_UPDATE_MAX_PENDING
+API_UPDATE_STALE_AFTER = API_TIMEOUT_UPDATE + 1.0
+API_UPDATE_REAPER_INTERVAL = 0.25
+_API_EXECUTOR = ThreadPoolExecutor(max_workers=API_UPDATE_MAX_WORKERS, thread_name_prefix="peak-api")
 _PENDING_UPDATE_POSTS: set = set()
-atexit.register(lambda: _API_EXECUTOR.shutdown(wait=False, cancel_futures=True))
+_PENDING_UPDATE_META: dict = {}
+_UPDATE_OUTCOMES = deque(maxlen=4096)
+_UPDATE_STATE_LOCK = threading.RLock()
+_UPDATE_REAPER_WAKE = threading.Event()
+_UPDATE_REAPER_STARTED = False
+_UPDATE_SEQUENCE = 0
+
+
+def _record_update_outcome(meta: dict, outcome: str, *, detail: str = "") -> None:
+    if meta.get("terminal"):
+        return
+    meta["terminal"] = True
+    _UPDATE_OUTCOMES.append({
+        "id": meta["id"],
+        "strategy": meta["strategy"],
+        "stock_name": meta["stock_name"],
+        "outcome": outcome,
+        "detail": detail,
+        "age_seconds": round(max(0.0, time.monotonic() - meta["submitted_at"]), 3),
+    })
+
+
+def _finish_update_future(future) -> None:
+    with _UPDATE_STATE_LOCK:
+        meta = _PENDING_UPDATE_META.pop(future, None)
+        _PENDING_UPDATE_POSTS.discard(future)
+        if meta is None:
+            return
+        try:
+            result = future.result()
+            _record_update_outcome(meta, "delivered" if result else "failed")
+        except Exception as exc:
+            _record_update_outcome(meta, "failed", detail=type(exc).__name__)
+
+
+def _reap_update_futures() -> None:
+    now = time.monotonic()
+    with _UPDATE_STATE_LOCK:
+        for future, meta in list(_PENDING_UPDATE_META.items()):
+            if future.done():
+                _finish_update_future(future)
+                continue
+            if meta["pending"] and now - meta["submitted_at"] >= API_UPDATE_STALE_AFTER:
+                cancelled = future.cancel()
+                meta["pending"] = False
+                _PENDING_UPDATE_POSTS.discard(future)
+                _record_update_outcome(meta, "timed_out", detail="cancelled" if cancelled else "running")
+                logger.warning(
+                    "[API POST] /api/trend/update timed out (%s): %s/%s",
+                    "cancelled" if cancelled else "running slot retained",
+                    meta["strategy"], meta["stock_name"],
+                )
+                if cancelled:
+                    _PENDING_UPDATE_META.pop(future, None)
+
+
+def _start_update_reaper() -> None:
+    global _UPDATE_REAPER_STARTED
+    with _UPDATE_STATE_LOCK:
+        if _UPDATE_REAPER_STARTED:
+            return
+        _UPDATE_REAPER_STARTED = True
+
+    def _loop() -> None:
+        while not _UPDATE_REAPER_WAKE.wait(API_UPDATE_REAPER_INTERVAL):
+            _reap_update_futures()
+
+    threading.Thread(target=_loop, name="peak-update-reaper", daemon=True).start()
+
+
+def _shutdown_api_executor() -> None:
+    _UPDATE_REAPER_WAKE.set()
+    _API_EXECUTOR.shutdown(wait=False, cancel_futures=True)
+
+
+atexit.register(_shutdown_api_executor)
 
 # ── 폴링 주기 (초) ──────────────────────────────────────────
-INTERVAL_MARKET_CLOSE = 60    # 15:00~16:30 — 장마감 집중 감시 (1분)
-INTERVAL_MARKET_OPEN  = 180   # 09:00~15:00 — 장중 (3분)
-INTERVAL_EVENING      = 300   # 16:30~22:00 — 야간 (5분)
-INTERVAL_NIGHT        = 600   # 22:00~09:00 — 심야 (10분)
-INTERVAL_WEEKEND      = 1800  # 주말 (30분)
+# 새 값 확인 간격이다. 사이트를 여는 횟수는 stockeasy_browser의 일정이 정한다.
+INTERVAL_MARKET_CLOSE = 60    # 15:00~16:30
+INTERVAL_IDLE         = 600   # 그 밖의 시간
+REPROCESS_SEC         = 1800  # 같은 값으로 다시 처리(서버 일시 오류로 실패한 미러 주문 재시도)
 
 # ── 전략별 설정 ─────────────────────────────────────────────
 STRATEGY_URLS = {
@@ -106,11 +181,21 @@ _EXIT_MISS_COUNTS: dict[tuple[str, str], int] = {}
 _BUY_REJECTED_TODAY: set[tuple[str, str, str]] = set()
 # 2026-10-07(REVIEW_PLAN §23-2 ③): 거부 사유별 재시도 — shadow(하루 내내 불변)는 당일 중지, 노출 한도 등은 60분 뒤 재시도
 _BUY_RETRY_AFTER: dict[tuple[str, str], datetime] = {}
+_RECOVERY_BUY_OUTCOMES: dict[tuple[str, str, str], str] = {}
 BUY_RETRY_MINUTES = 60
 _LAST_POST_STATUS: dict[str, int] = {}
 _LAST_POST_BODY: dict[str, str] = {}
 # 미러 가상계좌(스탁이지 그대로 복제, REVIEW_PLAN §23-3 · Stock_Strategy §11) — 운영 키와 별도로 기록
 MIRROR_SUFFIX = "_mirror"
+# 운영 계좌·알림 없이 미러만 두는 전략. momentum_v2 = 현재 사이트의 '모멘텀 Easy'(portfolio 5, 최대 20종목)
+MIRROR_ONLY = {"momentum_v2": "모멘텀 Easy(신)"}
+# 2026-12-26 사용자 결정: 구 모멘텀(portfolio 1) 미러 종료 — 신 모멘텀만 복제한다. 되살리려면 여기서 뺀다.
+RETIRED_MIRRORS = {"momentum"}
+# 최대 보유 수가 정해진 미러는 남은 현금을 빈 자리 수로 나눠 산다 — 고정 1,000만원이면 1억원으로 10종목밖에 못 채운다.
+MIRROR_SLOTS = {"momentum_v2": (20, 4_900_000)}  # (최대 종목 수, 종목당 상한)
+# 지금 처리 중인 사이트 값의 받은 시각. 같은 값을 다시 읽은 것은 '연속 누락'으로 세지 않는다.
+_SNAPSHOT_ID: float | None = None
+_EXIT_MISS_SNAPSHOT: dict[tuple[str, str], float] = {}
 EXIT_MISS_CONFIRM_COUNT = 2
 
 
@@ -121,24 +206,17 @@ def get_poll_interval() -> int:
     """현재 시각에 따라 최적 폴링 주기(초) 반환."""
     now = datetime.now()
     if now.weekday() >= 5:
-        return INTERVAL_WEEKEND
+        return INTERVAL_IDLE
 
     h, m = now.hour, now.minute
     t = h * 60 + m
 
     market_close_start = 15 * 60        # 15:00
     market_close_end   = 16 * 60 + 30   # 16:30
-    market_open_start  = 9  * 60        # 09:00
-    evening_end        = 22 * 60        # 22:00
 
     if market_close_start <= t < market_close_end:
-        return INTERVAL_MARKET_CLOSE   # 장마감 집중: 1분
-    elif market_open_start <= t < market_close_start:
-        return INTERVAL_MARKET_OPEN    # 장중: 3분
-    elif market_close_end <= t < evening_end:
-        return INTERVAL_EVENING        # 야간: 5분
-    else:
-        return INTERVAL_NIGHT          # 심야: 10분
+        return INTERVAL_MARKET_CLOSE
+    return INTERVAL_IDLE
 
 
 # ──────────────────────────────────────────────────────────────
@@ -448,16 +526,47 @@ def api_post_background(path: str, data: dict) -> None:
         _API_EXECUTOR.submit(api_post, path, data)
         return
 
-    pending = {f for f in _PENDING_UPDATE_POSTS if not f.done()}
-    _PENDING_UPDATE_POSTS.clear()
-    _PENDING_UPDATE_POSTS.update(pending)
-    if len(_PENDING_UPDATE_POSTS) >= API_UPDATE_MAX_PENDING:
-        logger.warning("[API POST] %s skipped: too many pending update requests (%d)", path, len(_PENDING_UPDATE_POSTS))
-        return
+    global _UPDATE_SEQUENCE
+    _start_update_reaper()
+    _reap_update_futures()
+    strategy = str(data.get("strategy") or "")
+    stock_name = str(data.get("stock_name") or "")
+    update_key = (strategy, stock_name)
+    now = time.monotonic()
+    with _UPDATE_STATE_LOCK:
+        active = [meta for meta in _PENDING_UPDATE_META.values() if not meta.get("finished")]
+        pending = [meta for meta in active if meta.get("pending")]
+        pending_for_strategy = [meta for meta in pending if meta["strategy"] == strategy]
+        active_for_strategy = [meta for meta in active if meta["strategy"] == strategy]
+        duplicate = any(meta.get("update_key") == update_key and meta.get("pending") for meta in pending)
+        if duplicate or len(pending) >= API_UPDATE_MAX_PENDING or len(active) >= API_UPDATE_MAX_WORKERS or len(active_for_strategy) >= API_UPDATE_MAX_PENDING_PER_STRATEGY:
+            _UPDATE_SEQUENCE += 1
+            outcome = (
+                "coalesced" if duplicate else
+                "skipped_global_cap" if len(pending) >= API_UPDATE_MAX_PENDING else
+                "skipped_strategy_cap" if len(active_for_strategy) >= API_UPDATE_MAX_PENDING_PER_STRATEGY else
+                "skipped_worker_cap"
+            )
+            _record_update_outcome({
+                "id": _UPDATE_SEQUENCE, "strategy": strategy, "stock_name": stock_name,
+                "submitted_at": now, "terminal": False,
+            }, outcome)
+            logger.warning(
+                "[API POST] %s terminal=%s strategy=%s pending=%d active=%d",
+                path, outcome, strategy, len(pending), len(active),
+            )
+            return
 
-    fut = _API_EXECUTOR.submit(api_post, path, data)
-    _PENDING_UPDATE_POSTS.add(fut)
-    fut.add_done_callback(lambda done: _PENDING_UPDATE_POSTS.discard(done))
+        _UPDATE_SEQUENCE += 1
+        meta = {
+            "id": _UPDATE_SEQUENCE, "strategy": strategy, "stock_name": stock_name,
+            "update_key": update_key, "submitted_at": now, "pending": True,
+            "terminal": False, "finished": False,
+        }
+        fut = _API_EXECUTOR.submit(api_post, path, data)
+        _PENDING_UPDATE_POSTS.add(fut)
+        _PENDING_UPDATE_META[fut] = meta
+        fut.add_done_callback(_finish_update_future)
 
 
 def calc_quantity(price: float, budget: int = MAX_BUDGET) -> int:
@@ -541,8 +650,23 @@ def mirror_buy_release(key: tuple[str, str, str]) -> None:
     _MIRROR_HOLD_LOGGED.discard(key)
 
 
+def _count_exit_miss(key: tuple[str, str]) -> int:
+    if _SNAPSHOT_ID is None or _EXIT_MISS_SNAPSHOT.get(key) != _SNAPSHOT_ID:
+        _EXIT_MISS_COUNTS[key] = int(_EXIT_MISS_COUNTS.get(key, 0)) + 1
+        if _SNAPSHOT_ID is not None:
+            _EXIT_MISS_SNAPSHOT[key] = _SNAPSHOT_ID
+    return _EXIT_MISS_COUNTS[key]
+
+
 def _mirror_cash(key: str) -> float | None:
-    """미러 계좌의 **가용 현금**을 서버에서 읽는다(모니터는 별도 프로세스라 DB 를 직접 보지 않는다)."""
+    """미러 계좌의 **가용 현금**을 서버에서 읽는다(모니터는 별도 프로세스라 DB 를 직접 보지 않는다).
+
+    원장 잔액을 먼저 본다. performance 는 응답 캐시라 방금 끝난 매도 대금이 빠져 있을 수 있다.
+    """
+    ledger = api_get(f"/api/trend/ledger/{key}?limit=1")
+    balance = ((ledger.get("summary") or {}).get("balance_krw") if isinstance(ledger, dict) else None)
+    if balance is not None:
+        return float(balance)
     perf = api_get("/api/trend/performance")
     if not isinstance(perf, dict):
         return None
@@ -570,7 +694,14 @@ def _mirror_rejection_reason(r: dict | None) -> tuple[str, dict]:
     return reason, detail
 
 
-def sync_mirror(strategy: str, site_holdings: list, site_exits: list, now_str: str) -> dict:
+def sync_mirror(
+    strategy: str,
+    site_holdings: list,
+    site_exits: list,
+    now_str: str,
+    *,
+    source_quality: str = "ok",
+) -> dict:
     """스탁이지 보유 목록과 <strategy>_mirror 가상계좌를 맞춘다.
 
     규칙: 사이트에 있고 미러에 없으면 매수(위험게이트·공통 손절 없음 — 서버가 mirror=True·미러 키만 허용),
@@ -582,7 +713,7 @@ def sync_mirror(strategy: str, site_holdings: list, site_exits: list, now_str: s
     알림 없음(운영 계좌가 이미 알린다).
     """
     key = strategy + MIRROR_SUFFIX
-    out = {"bought": 0, "sold": 0, "held": 0, "fail": 0}
+    out = {"bought": 0, "sold": 0, "held": 0, "fail": 0, "source_quality": source_quality}
     db_all = api_get(f"/api/trend/holdings?strategy={key}")
     if db_all is None:
         logger.warning(f"[미러] {key} 보유 조회 실패 — 이번 회차 건너뜀")
@@ -595,13 +726,45 @@ def sync_mirror(strategy: str, site_holdings: list, site_exits: list, now_str: s
     for hold_key in [k for k in _MIRROR_BUY_HOLDS if k[0] == key and k[1] not in site]:
         mirror_buy_release(hold_key)
 
+    # 매도를 먼저 처리해 판 돈으로 같은 회차의 편입을 산다(예전엔 매수가 먼저라 1~4주만 사고 끝났다).
+    # A successful empty payload is not evidence that every prior holding left
+    # the site.  Do not advance EXIT_MISS_CONFIRM_COUNT on that observation;
+    # only an explicit sell-history row may still confirm the exit immediately.
+    empty_snapshot = source_quality in {"empty_success", "api_error"} or (
+        source_quality == "ok" and not site_holdings and not site_exits and bool(active)
+    )
+    for name, db_h in active.items():
+        if name in site:
+            continue
+        mk = (key, name)
+        if empty_snapshot and name not in exits:
+            logger.warning(f"[편출보류] {key} / {name} — 빈 성공 응답은 누락 확인에 포함하지 않음")
+            continue
+        if _count_exit_miss(mk) < EXIT_MISS_CONFIRM_COUNT and name not in exits:
+            continue
+        e = exits.get(name) or {}
+        # 감지 시점 가격 = 오늘 사이트 이탈표 가격. DB 현재가는 전날 값이라 이탈표에 없을 때만 쓴다.
+        cur = e.get("sell_price") or db_h.get("current_price") or db_h.get("buy_price") or 0
+        r = api_post("/api/trend/sell", {"stock_name": name, "strategy": key, "sell_price": cur, "sold_at": now_str,
+                                         "source_price": e.get("sell_price") or None})
+        if r and r.get("status") == "ok":
+            _EXIT_MISS_COUNTS[mk] = 0
+            out["sold"] += 1
+            logger.info(f"[미러] {key} 매도 {name} 현재가={float(cur or 0):,.0f} 스탁이지 매도가={e.get('sell_price')}")
+        else:
+            out["fail"] += 1
+
     remaining_cash = _mirror_cash(key)  # 이번 회차에 아직 안 쓴 현금
+    held_count = sum(1 for name in active if name in site)
     for name, h in site.items():
         _EXIT_MISS_COUNTS[(key, name)] = 0
         price = h.get("current_price") or h.get("buy_price") or 0
         if name in active:
-            api_post_background("/api/trend/update", {"stock_name": name, "strategy": key, "current_price": price,
-                                                      "hold_days": max(h.get("hold_days", 0) or 0, 0), "profit_pct": h.get("profit_pct", 0)})
+            hold_days = max(h.get("hold_days", 0) or 0, 0)
+            # 배경 전송은 전략당 동시 2건까지라 나머지 종목 가격이 몇 주씩 멈춰 있었다 → 바뀐 종목만 차례로 보낸다.
+            if price and (price != active[name].get("current_price") or hold_days != active[name].get("hold_days")):
+                api_post("/api/trend/update", {"stock_name": name, "strategy": key, "current_price": price,
+                                               "hold_days": hold_days, "profit_pct": h.get("profit_pct", 0)})
             continue
         if not price:
             continue
@@ -612,7 +775,12 @@ def sync_mirror(strategy: str, site_holdings: list, site_exits: list, now_str: s
             out["held"] += 1
             continue
 
-        target_qty = calc_quantity(price)
+        budget = MAX_BUDGET
+        if strategy in MIRROR_SLOTS:
+            slots, budget = MIRROR_SLOTS[strategy]
+            if remaining_cash is not None:
+                budget = min(budget, remaining_cash * 0.99 / max(1, slots - held_count))
+        target_qty = calc_quantity(price, budget) or (1 if strategy in MIRROR_SLOTS else 0)
         plan = plan_buy_quantity(target_qty, price, remaining_cash)
         if plan["quantity"] <= 0:
             # 살 수 있는 수량이 0 — 0주 주문을 만들지 않고 보류한다(정책 ①).
@@ -633,6 +801,7 @@ def sync_mirror(strategy: str, site_holdings: list, site_exits: list, now_str: s
         })
         if r and r.get("status") == "ok":
             out["bought"] += 1
+            held_count += 1
             mirror_buy_release(hold_key)
             if remaining_cash is not None:
                 remaining_cash = max(0.0, remaining_cash - required_cash(plan["quantity"], price))
@@ -657,23 +826,6 @@ def sync_mirror(strategy: str, site_holdings: list, site_exits: list, now_str: s
                 out["held"] += 1
             else:
                 out["fail"] += 1
-    for name, db_h in active.items():
-        if name in site:
-            continue
-        mk = (key, name)
-        _EXIT_MISS_COUNTS[mk] = int(_EXIT_MISS_COUNTS.get(mk, 0)) + 1
-        if name not in exits and _EXIT_MISS_COUNTS[mk] < EXIT_MISS_CONFIRM_COUNT:
-            continue
-        e = exits.get(name) or {}
-        cur = db_h.get("current_price") or db_h.get("buy_price") or 0
-        r = api_post("/api/trend/sell", {"stock_name": name, "strategy": key, "sell_price": cur, "sold_at": now_str,
-                                         "source_price": e.get("sell_price") or None})
-        if r and r.get("status") == "ok":
-            _EXIT_MISS_COUNTS[mk] = 0
-            out["sold"] += 1
-            logger.info(f"[미러] {key} 매도 {name} 현재가={float(cur or 0):,.0f} 스탁이지 매도가={e.get('sell_price')}")
-        else:
-            out["fail"] += 1
     return out
 
 
@@ -682,7 +834,7 @@ def sync_mirror(strategy: str, site_holdings: list, site_exits: list, now_str: s
 # ──────────────────────────────────────────────────────────────
 def run_once(session: StockeasySession, strategy: str) -> None:
     """1개 전략 1회 스크래핑 + 감지 즉시 처리."""
-    strategy_name = STRATEGY_NAMES.get(strategy, strategy)
+    strategy_name = STRATEGY_NAMES.get(strategy) or MIRROR_ONLY.get(strategy, strategy)
     now_str       = datetime.now().strftime("%Y-%m-%d %H:%M")
     today_str     = date.today().isoformat()
     yesterday_str = (date.today() - timedelta(days=1)).isoformat()
@@ -702,11 +854,10 @@ def run_once(session: StockeasySession, strategy: str) -> None:
         logger.warning(f"[{strategy_name}] 스탁이지 API 오류 — HTML로 대체: {e}")
         data = None
     if data is None:
-        html = session.get_strategy_page(strategy)
-        if not html:
-            logger.warning(f"[{strategy_name}] 페이지 취득 실패")
-            return
-        data = parse_strategy_page(html)
+        # 2026-10-26: HTML 페이지 요청·없는 로그인 URL POST 재시도 경로 제거(스탁이지 부하 최소화).
+        # 데이터는 stockeasy_browser 로그인 세션의 전략 API 1회 조회만 사용한다.
+        logger.warning(f"[{strategy_name}] 스탁이지 전략 데이터 취득 실패 — 이번 주기 건너뜀")
+        return
     data.setdefault("holdings", [])
     data.setdefault("exits", [])
     site_holdings = data["holdings"]
@@ -714,11 +865,15 @@ def run_once(session: StockeasySession, strategy: str) -> None:
 
     # 미러 계좌 먼저(운영 계좌 처리 중 continue·return 과 무관하게) — REVIEW_PLAN §23-3
     try:
-        m = sync_mirror(strategy, site_holdings, site_exits, now_str)
-        if any(m.values()):
+        source_quality = "empty_success" if not site_holdings and not site_exits else "ok"
+        m = {} if strategy in RETIRED_MIRRORS else sync_mirror(
+            strategy, site_holdings, site_exits, now_str, source_quality=source_quality)
+        if any(m.get(k) for k in ("bought", "sold", "held", "fail")):
             logger.info(f"[미러] {strategy}{MIRROR_SUFFIX} {m}")
     except Exception as e:
         logger.warning(f"[미러] {strategy} 동기화 오류: {e}")
+    if strategy in MIRROR_ONLY:
+        return
 
     # ── DB 포지션 취득 ────────────────────────────────────────
     db_all         = api_get(f"/api/trend/holdings?strategy={strategy}") or []
@@ -757,6 +912,7 @@ def run_once(session: StockeasySession, strategy: str) -> None:
         # 원칙: entry_date가 오늘이거나 hold_days == -1("진입" 텍스트)
         is_new   = False
         new_why  = ""
+        recovery_key = (strategy, name, entry_date)
 
         if hold_days == -1:
             # "진입" 텍스트 — 가장 확실한 신규 신호
@@ -776,6 +932,12 @@ def run_once(session: StockeasySession, strategy: str) -> None:
             # 복구 편입: DB에 한 번도 없었던 종목은 hold_days 무관하게 동기화
             # (봇 다운·세션 만료 등으로 편입 감지 윈도우를 놓친 경우)
             if name not in db_all_names:
+                if recovery_key in _RECOVERY_BUY_OUTCOMES:
+                    logger.info(
+                        f"[복구편입] {strategy_name} / {name} — 이미 종료된 복구 시도 "
+                        f"({_RECOVERY_BUY_OUTCOMES[recovery_key]})"
+                    )
+                    continue
                 is_new  = True
                 new_why = f"복구편입(DB누락+{hold_days}일보유)"
                 logger.warning(
@@ -813,6 +975,11 @@ def run_once(session: StockeasySession, strategy: str) -> None:
             "detected_at":  now_str,
             "strategy":     strategy,
         })
+
+        if new_why.startswith("복구편입"):
+            _RECOVERY_BUY_OUTCOMES[recovery_key] = (
+                "delivered" if result and result.get("status") == "ok" else "failed"
+            )
 
         if result and result.get("status") == "ok":
             sector_str = f" [{h['sector']}({h['sector_score']})]" if h.get("sector") else ""
@@ -859,8 +1026,7 @@ def run_once(session: StockeasySession, strategy: str) -> None:
 
         # 사이트 이탈 테이블에 명시되었으면 즉시 확정, 아니면 연속 누락 N회 확인 후 확정
         miss_key = (strategy, name)
-        _EXIT_MISS_COUNTS[miss_key] = int(_EXIT_MISS_COUNTS.get(miss_key, 0)) + 1
-        miss_cnt = _EXIT_MISS_COUNTS[miss_key]
+        miss_cnt = _count_exit_miss(miss_key)
         if name not in site_exit_names and miss_cnt < EXIT_MISS_CONFIRM_COUNT:
             logger.warning(
                 f"[편출보류] {strategy_name} / {name} "
@@ -918,11 +1084,36 @@ def run_once(session: StockeasySession, strategy: str) -> None:
 
 
 # ──────────────────────────────────────────────────────────────
-# 3전략 병렬 실행
+# 전략 병렬 실행
 # ──────────────────────────────────────────────────────────────
+_LAST_SOURCE_ERROR = ""
+
+
+def refresh_snapshot() -> float | None:
+    """예정 시각이 지났으면 사이트를 1회 읽고, 값의 받은 시각을 돌려준다. 못 읽으면 None(이유가 바뀔 때만 기록)."""
+    global _LAST_SOURCE_ERROR
+    import stockeasy_browser as sb
+    try:
+        fetched_at = sb.current_snapshot()["fetched_at"]
+        if _LAST_SOURCE_ERROR:
+            logger.info("[스탁이지] 조회 복구")
+        _LAST_SOURCE_ERROR = ""
+    except Exception as e:
+        fetched_at = None
+        if str(e) != _LAST_SOURCE_ERROR:
+            logger.warning(f"[스탁이지] 새 값 없음 — {e}")
+        _LAST_SOURCE_ERROR = str(e)
+    reason = sb.read_state()["reason"]
+    if reason in ("login_required", "connection_refused") and 8 <= datetime.now().hour < 22:
+        todo = ("맥에서 stockeasy_browser.py login 실행 후 로그인해 주세요." if reason == "login_required"
+                else "사이트가 연결을 거부했습니다. 거래일 하루 3회(15:30·16:30·17:30)만 다시 확인합니다.")
+        send_telegram(f"⚠️ <b>스탁이지 동기화 멈춤</b>\n{todo}", key=f"stockeasy_{reason}_{date.today().isoformat()}")
+    return fetched_at
+
+
 def run_all_strategies(session: StockeasySession) -> None:
-    """3개 전략을 ThreadPoolExecutor로 병렬 실행."""
-    strategies = list(STRATEGY_NAMES.keys())
+    """전략별 처리를 ThreadPoolExecutor로 병렬 실행."""
+    strategies = [*STRATEGY_NAMES, *MIRROR_ONLY]
 
     with ThreadPoolExecutor(max_workers=3, thread_name_prefix="monitor") as ex:
         futures = {
@@ -934,22 +1125,19 @@ def run_all_strategies(session: StockeasySession) -> None:
             try:
                 fut.result()
             except Exception as e:
-                logger.error(f"[병렬실행] {STRATEGY_NAMES[strat]} 오류: {e}")
+                logger.error(f"[병렬실행] {strat} 오류: {e}")
 
 
 # ──────────────────────────────────────────────────────────────
 # 진입점
 # ──────────────────────────────────────────────────────────────
 def main() -> None:
+    global _SNAPSHOT_ID
     once = "--once" in sys.argv
 
     logger.info("=" * 60)
     logger.info("Peak Monitor 시작 (즉시 알림 버전)")
-    logger.info(f"  장마감(15:00~16:30): {INTERVAL_MARKET_CLOSE}초  "
-                f"장중: {INTERVAL_MARKET_OPEN}초  "
-                f"야간: {INTERVAL_EVENING}초  "
-                f"심야: {INTERVAL_NIGHT}초  "
-                f"주말: {INTERVAL_WEEKEND}초")
+    logger.info("  사이트 조회: 거래일 15:30·16:30·17:30부터 각 1회 (stockeasy_browser.SLOTS)")
     logger.info(f"  텔레그램: {'✅ 설정됨' if config.TELEGRAM_BOT_TOKEN else '❌ 미설정'}")
     logger.info("=" * 60)
 
@@ -958,12 +1146,14 @@ def main() -> None:
     logger.info(f"[Init] 전송 이력: {len(_notifier_sent)}건 로드")
 
     session = StockeasySession()
-    if not session.login():
-        logger.warning("[Init] 초기 로그인 실패 — 계속 진행")
+    # 2026-10-26: 이메일 로그인 POST 제거 — 스탁이지는 소셜 로그인만 지원해 매 시작마다 실패 요청만 보냈다.
+    # 데이터는 stockeasy_browser.py 로그인 세션(사용자 1회 로그인)으로 읽는다.
 
     if once:
         logger.info("[테스트] 1회 실행 모드")
-        run_all_strategies(session)
+        _SNAPSHOT_ID = refresh_snapshot()
+        if _SNAPSHOT_ID is not None:
+            run_all_strategies(session)
         return
 
     # 자정 이력 정리 스레드
@@ -978,10 +1168,16 @@ def main() -> None:
 
     # 메인 루프
     loop_count = 0
+    processed_at = float("-inf")
     while True:
         interval = get_poll_interval()
         t_start  = time.monotonic()
 
+        snapshot_id = refresh_snapshot()
+        if snapshot_id is None or (snapshot_id == _SNAPSHOT_ID and t_start - processed_at < REPROCESS_SEC):
+            time.sleep(interval)
+            continue
+        _SNAPSHOT_ID, processed_at = snapshot_id, t_start
         try:
             run_all_strategies(session)
         except Exception as e:

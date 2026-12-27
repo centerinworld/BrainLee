@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useMemo, useRef, useState } from 'react';
 import { ArrowRight, RefreshCw } from 'lucide-react';
 import { MODULES } from './modules';
+import usePageVisiblePolling from '../hooks/usePageVisiblePolling.js';
 
 /**
  * 관리자 › 시스템 현황 (2026-09-27)
@@ -58,11 +59,7 @@ export default function AdminSystemMap() {
       if (d.changed && hadFp) { setFlash('코드 변경을 감지해 지도를 갱신했습니다'); setTimeout(() => setFlash(''), 4000); }
     } catch (e) { setErr(e.message || '조회 실패'); }
   }, []);
-  useEffect(() => {
-    load();
-    const t = setInterval(load, POLL_MS);
-    return () => clearInterval(t);
-  }, [load]);
+  usePageVisiblePolling(load, POLL_MS);
 
   const { static: st, live } = data;
   const freshBy = useMemo(() => Object.fromEntries((live?.freshness || []).map((f) => [f.key, f])), [live]);

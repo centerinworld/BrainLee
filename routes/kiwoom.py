@@ -6,18 +6,45 @@ from __future__ import annotations
 
 import sqlite3
 import json
+import threading
 import time
 from typing import Any
 from fastapi import APIRouter, Body, Query
 
 from collectors.kiwoom_collector import KiwoomCollector
 from db_utils import STOCK_DB_PATH, connect_stock_db
+from endpoint_swr_cache import (
+    BoundedTTLMap,
+    SWR_CACHE_MAX_BYTES,
+    SWR_CACHE_MAX_ENTRIES,
+    SWR_CACHE_MAX_ENTRY_BYTES,
+    endpoint_swr_cache,
+)
 
 router = APIRouter()
 
 # 종목별 kiwoom summary 5분 TTL 캐시
-_KIWOOM_SUMMARY_CACHE: dict[str, tuple[float, dict]] = {}
+_KIWOOM_SUMMARY_CACHE = BoundedTTLMap(
+    max_entries=SWR_CACHE_MAX_ENTRIES,
+    max_bytes=SWR_CACHE_MAX_BYTES,
+    max_entry_bytes=SWR_CACHE_MAX_ENTRY_BYTES,
+)
 _KIWOOM_SUMMARY_TTL = 300
+_KIWOOM_INVESTOR_STATUS_CACHE_KEY = "kiwoom-investor-status"
+_KIWOOM_INVESTOR_STATUS_CACHE_TTL = 60
+_CONDITION_MEMBERSHIP_TABLE_READY = False
+_CONDITION_MEMBERSHIP_TABLE_LOCK = threading.Lock()
+
+
+def _ensure_condition_membership_table_once() -> None:
+    global _CONDITION_MEMBERSHIP_TABLE_READY
+    if _CONDITION_MEMBERSHIP_TABLE_READY:
+        return
+    with _CONDITION_MEMBERSHIP_TABLE_LOCK:
+        if _CONDITION_MEMBERSHIP_TABLE_READY:
+            return
+        KiwoomCollector()._ensure_condition_membership_table()
+        _CONDITION_MEMBERSHIP_TABLE_READY = True
 
 
 def _row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -124,6 +151,15 @@ def _query_rows(conn: sqlite3.Connection, sql: str, params: tuple[Any, ...] = ()
         return conn.execute(sql, params).fetchall()
     except Exception:
         return []
+
+
+def _usable_realtime_quote(row: dict[str, Any] | None, today: str | None = None) -> dict[str, Any] | None:
+    """Do not expose a prior-session quote as today's daily change."""
+    if not row:
+        return None
+    from datetime import date as _date
+    expected = today or _date.today().isoformat()
+    return row if str(row.get("updated_at") or "")[:10] == expected else None
 
 
 def _stock_flow_history(conn: sqlite3.Connection, code: str, days: int = 60) -> dict[str, Any]:
@@ -254,7 +290,7 @@ def kiwoom_condition_snapshot(
 @router.get("/conditions/status")
 def kiwoom_condition_status():
     """Expose condition-search freshness without treating a hit as an order signal."""
-    KiwoomCollector()._ensure_condition_membership_table()
+    _ensure_condition_membership_table_once()
     conn = connect_stock_db(timeout=10)
     try:
         definitions = conn.execute("SELECT COUNT(*) FROM kiwoom_condition_definition").fetchone()[0]
@@ -451,17 +487,18 @@ def kiwoom_large_trade_kis_confirmation(
         marks = ",".join("?" for _ in codes)
         flow_rows = conn.execute(
             f"""
-            SELECT stock_code, date, inst_net_buy_amt, frn_net_buy_amt
-            FROM (
-                SELECT stock_code, date, inst_net_buy_amt, frn_net_buy_amt,
-                       ROW_NUMBER() OVER (PARTITION BY stock_code ORDER BY date DESC, id DESC) AS rn
-                FROM price_history
-                WHERE stock_code IN ({marks})
-                  AND substr(date, 1, 10) <= ?
-            ) latest
-            WHERE rn=1
+            SELECT c.code AS stock_code, lp.date, lp.inst_net_buy_amt, lp.frn_net_buy_amt
+            FROM (VALUES {",".join("(?)" for _ in codes)}) AS c(code)
+            CROSS JOIN LATERAL (
+                SELECT p.date, p.inst_net_buy_amt, p.frn_net_buy_amt
+                FROM price_history p
+                WHERE p.stock_code = c.code
+                  AND p.date < ?
+                ORDER BY p.date DESC, p.id DESC
+                LIMIT 1
+            ) lp
             """,
-            codes + [str(snapshot_at)[:10]],
+            codes + [str(snapshot_at)[:10] + "~"],
         ).fetchall()
         flow_map = {str(row["stock_code"]): dict(row) for row in flow_rows}
         items = []
@@ -588,7 +625,7 @@ def kiwoom_stock_summary(code: str):
             """,
             (code,),
         ).fetchall()
-        realtime = _row_to_dict(conn.execute(
+        realtime = _usable_realtime_quote(_row_to_dict(conn.execute(
             """
             SELECT *
             FROM kiwoom_realtime_quote
@@ -597,7 +634,7 @@ def kiwoom_stock_summary(code: str):
             LIMIT 1
             """,
             (code,),
-        ).fetchone())
+        ).fetchone()))
         flow_analysis = _stock_flow_history(conn, code)
         condition_membership = _condition_membership(conn, code)
 
@@ -696,17 +733,27 @@ def kiwoom_bulk_universe_update(
 @router.get("/investor/status")
 def kiwoom_investor_status():
     """kiwoom_investor_daily 테이블 적재 현황."""
+    try:
+        return endpoint_swr_cache.get(
+            _KIWOOM_INVESTOR_STATUS_CACHE_KEY,
+            _kiwoom_investor_status,
+            _KIWOOM_INVESTOR_STATUS_CACHE_TTL,
+        )
+    except Exception as e:
+        return {"ok": False, "reason": str(e)}
+
+
+def _kiwoom_investor_status():
+    """kiwoom_investor_daily 테이블 적재 현황."""
     conn = connect_stock_db(timeout=10)
     try:
         row = conn.execute("""
             SELECT COUNT(*) AS rows,
                    COUNT(DISTINCT stock_code) AS symbols,
                    MIN(dt) AS earliest,
-                   MAX(dt) AS latest
+                   MAX(dt) AS latest,
+                   (SELECT COUNT(*) FROM investor_trading_daily) AS investor_trading_daily_rows
             FROM kiwoom_investor_daily
-        """).fetchone()
-        itd = conn.execute("""
-            SELECT COUNT(*) AS rows FROM investor_trading_daily
         """).fetchone()
         return {
             "ok": True,
@@ -714,16 +761,19 @@ def kiwoom_investor_status():
                 "rows": row[0], "symbols": row[1],
                 "earliest": row[2], "latest": row[3]
             } if row else {},
-            "investor_trading_daily_rows": itd[0] if itd else 0,
+            "investor_trading_daily_rows": row[4] if row else 0,
         }
-    except Exception as e:
-        return {"ok": False, "reason": str(e)}
     finally:
         conn.close()
 
 
 @router.get("/data-status")
 def kiwoom_data_status():
+    """키움 적재 상태 점검: 스냅샷/틱히스토리/1분집계/수급 테이블 커버리지."""
+    return endpoint_swr_cache.get("kiwoom-data-status", _kiwoom_data_status, 60)
+
+
+def _kiwoom_data_status():
     """키움 적재 상태 점검: 스냅샷/틱히스토리/1분집계/수급 테이블 커버리지."""
     kc = KiwoomCollector()
     kc._ensure_tables()

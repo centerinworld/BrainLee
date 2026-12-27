@@ -6,6 +6,7 @@
 /* light-theme-codemod-pass6-2026-09-27 */
 /* light-theme-codemod-pass7-2026-09-27 */
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import StockeasyMetricsPanel from './StockeasyMetricsPanel';
 
 const API = (path) => path;
 const PAGE_SIZE = 25;
@@ -230,10 +231,13 @@ export default function StockAnalysisRsView() {
   return (
     <div style={{ padding: '18px 18px 26px', color: '#374151', background: '#f4f6fb', minHeight: '100%' }}>
       <div style={{ display: 'flex', gap: 26, borderBottom: '1px solid #2a2f3a', paddingBottom: 10, marginBottom: 18, fontWeight: 700, fontSize: 27 }}>
-        <button onClick={() => setActiveTab('rs')} style={{ border: 'none', background: 'transparent', borderBottom: activeTab === 'rs' ? '3px solid #d1d5db' : 'none', paddingBottom: 8, color: activeTab === 'rs' ? '#f9fafb' : '#7f8793', fontWeight: 700, fontSize: 27, cursor: 'pointer' }}>종합 RS</button>
-        <button onClick={() => setActiveTab('high52')} style={{ border: 'none', background: 'transparent', borderBottom: activeTab === 'high52' ? '3px solid #d1d5db' : 'none', paddingBottom: 8, color: activeTab === 'high52' ? '#f9fafb' : '#7f8793', fontWeight: 700, fontSize: 27, cursor: 'pointer' }}>52주 신고가</button>
-        <button onClick={() => setActiveTab('composition')} style={{ border: 'none', background: 'transparent', borderBottom: activeTab === 'composition' ? '3px solid #d1d5db' : 'none', paddingBottom: 8, color: activeTab === 'composition' ? '#f9fafb' : '#7f8793', fontWeight: 700, fontSize: 27, cursor: 'pointer' }}>테마 구성 변화</button>
+        <button onClick={() => setActiveTab('rs')} style={{ border: 'none', background: 'transparent', borderBottom: activeTab === 'rs' ? '3px solid #1e293b' : 'none', paddingBottom: 8, color: activeTab === 'rs' ? '#111827' : '#7f8793', fontWeight: 700, fontSize: 27, cursor: 'pointer' }}>종합 RS</button>
+        <button onClick={() => setActiveTab('high52')} style={{ border: 'none', background: 'transparent', borderBottom: activeTab === 'high52' ? '3px solid #1e293b' : 'none', paddingBottom: 8, color: activeTab === 'high52' ? '#111827' : '#7f8793', fontWeight: 700, fontSize: 27, cursor: 'pointer' }}>52주 신고가</button>
+        <button onClick={() => setActiveTab('composition')} style={{ border: 'none', background: 'transparent', borderBottom: activeTab === 'composition' ? '3px solid #1e293b' : 'none', paddingBottom: 8, color: activeTab === 'composition' ? '#111827' : '#7f8793', fontWeight: 700, fontSize: 27, cursor: 'pointer' }}>테마 구성 변화</button>
+        <button onClick={() => setActiveTab('stockeasy')} title="스탁이지와 같은 정의(RS 분기 가중·시장신호·돌파워치·ETF 20일선 신호) — /api/se-metrics" style={{ border: 'none', background: 'transparent', borderBottom: activeTab === 'stockeasy' ? '3px solid #1e293b' : 'none', paddingBottom: 8, color: activeTab === 'stockeasy' ? '#111827' : '#7f8793', fontWeight: 700, fontSize: 27, cursor: 'pointer' }}>스탁이지 정의</button>
       </div>
+
+      {activeTab === 'stockeasy' && <StockeasyMetricsPanel />}
 
       {summaryLoading && <div style={{ color: '#2563eb', marginBottom: 10 }}>요약 데이터 로딩 중...</div>}
       {!!summaryError && <div style={{ color: '#dc2626', marginBottom: 10 }}>요약 오류: {summaryError}</div>}

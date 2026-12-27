@@ -154,7 +154,7 @@ def backfill(since: str, until: Optional[str], limit: Optional[int], source: str
             f"""
             SELECT de.id, de.rcept_no, de.stock_code, de.stock_name, de.event_type,
                    de.disclosed_at, de.report_nm, de.data_source
-            FROM dilution_events de
+            FROM dilution_events_current de
             WHERE de.disclosed_at >= ?
               {until_clause}
               AND (de.issue_amount IS NULL OR de.issue_amount <= 0)

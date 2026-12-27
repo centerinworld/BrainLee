@@ -12,10 +12,13 @@ from sqlalchemy import text
 import config
 from database import engine
 from kis_client import KISClient
+from trading_calendar import is_kr_trading_day
 
 logger = logging.getLogger(__name__)
 _schema_ready = False
 _schema_lock = threading.Lock()
+_refresh_lock = threading.Lock()
+_refresh_inflight: set[str] = set()
 
 _TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS short_sale_daily (
@@ -130,6 +133,30 @@ def _upsert_rows(rows: list[dict]) -> None:
         conn.execute(sql, rows)
 
 
+def _refresh_in_background(stock_code: str) -> None:
+    """Refresh one ticker without blocking the stock-detail response."""
+    try:
+        _upsert_rows(_fetch_kis_rows(stock_code))
+    except Exception as exc:
+        logger.warning("KIS actual short-sale background refresh failed [%s]: %s", stock_code, exc)
+    finally:
+        with _refresh_lock:
+            _refresh_inflight.discard(stock_code)
+
+
+def _schedule_refresh(stock_code: str) -> None:
+    with _refresh_lock:
+        if stock_code in _refresh_inflight:
+            return
+        _refresh_inflight.add(stock_code)
+    threading.Thread(
+        target=_refresh_in_background,
+        args=(stock_code,),
+        name=f"short-sale-refresh-{stock_code}",
+        daemon=True,
+    ).start()
+
+
 def get_actual_short_sale_rows(stock_code: str, limit: int = 60) -> list[dict]:
     """Return verified short-sale rows; refresh from KIS at most every 6 hours."""
     ensure_short_sale_table()
@@ -153,22 +180,9 @@ def get_actual_short_sale_rows(stock_code: str, limit: int = 60) -> list[dict]:
             collected_at = datetime.fromisoformat(collected_at.replace("Z", "+00:00")).replace(tzinfo=None)
         refresh = datetime.now() - collected_at > timedelta(hours=6)
 
-    if refresh:
-        try:
-            _upsert_rows(_fetch_kis_rows(stock_code))
-            with engine.connect() as conn:
-                cached = conn.execute(
-                    text("""
-                        SELECT trade_date, short_qty, short_amt, short_volume_ratio,
-                               short_amount_ratio, trade_volume, trade_amount, collected_at
-                        FROM short_sale_daily
-                        WHERE stock_code = :stock_code
-                        ORDER BY trade_date DESC
-                        LIMIT :limit
-                    """),
-                    {"stock_code": stock_code, "limit": limit},
-                ).mappings().all()
-        except Exception as exc:
-            logger.warning("KIS actual short-sale refresh failed [%s]: %s", stock_code, exc)
+    if refresh and is_kr_trading_day(datetime.now().date()):
+        # The stock page must not wait for a network-bound KIS request. Return
+        # the verified cache now and let the next visit/poll observe the refresh.
+        _schedule_refresh(stock_code)
 
     return [dict(row) for row in cached]

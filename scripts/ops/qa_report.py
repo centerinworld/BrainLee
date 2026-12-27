@@ -11,6 +11,7 @@ qa_report.py — 배치 완료 시 자동 QA 로그 생성
 """
 import argparse, json, os, sys, sqlite3
 from db_compat import connect_primary_db
+from signal_data_gate import preferred_period_source
 from datetime import datetime
 
 ROOT = "/Volumes/Realtek_NVME/stock_dashboard/runtime"
@@ -89,7 +90,7 @@ def check_completeness(conn) -> dict:
     results = {}
 
     # 재무제표
-    fin_rows = conn.execute("""
+    fin_rows = conn.execute(f"""
         SELECT year,
           ROUND(100.0*SUM(revenue IS NOT NULL AND revenue>0)/COUNT(*),1) rev,
           ROUND(100.0*SUM(operating_profit IS NOT NULL)/COUNT(*),1) op,
@@ -97,8 +98,8 @@ def check_completeness(conn) -> dict:
           ROUND(100.0*SUM(total_assets IS NOT NULL)/COUNT(*),1) assets,
           ROUND(100.0*SUM(total_equity IS NOT NULL)/COUNT(*),1) equity,
           COUNT(*) total
-        FROM financial_data
-        WHERE is_annual=1 AND report_type='CFS' AND year BETWEEN 2022 AND 2025
+        FROM {preferred_period_source('financial_data', 'f')} f
+        WHERE f.is_annual=1 AND f.year BETWEEN 2022 AND 2025
         GROUP BY year ORDER BY year DESC
     """).fetchall()
 
@@ -126,15 +127,15 @@ def check_completeness(conn) -> dict:
     }
 
     # 현금흐름
-    cf_rows = conn.execute("""
+    cf_rows = conn.execute(f"""
         SELECT year,
           ROUND(100.0*SUM(operating_cf IS NOT NULL)/COUNT(*),1) ocf,
           ROUND(100.0*SUM(capex IS NOT NULL)/COUNT(*),1) capex,
           ROUND(100.0*SUM(depreciation IS NOT NULL)/COUNT(*),1) dep,
           ROUND(100.0*SUM(cash_end IS NOT NULL)/COUNT(*),1) cash,
           COUNT(*) total
-        FROM cash_flow_data
-        WHERE is_annual=1 AND report_type='CFS' AND year BETWEEN 2022 AND 2025
+        FROM {preferred_period_source('cash_flow_data', 'c')} c
+        WHERE c.is_annual=1 AND c.year BETWEEN 2022 AND 2025
         GROUP BY year ORDER BY year DESC
     """).fetchall()
 
@@ -182,10 +183,10 @@ def check_completeness(conn) -> dict:
     }
 
     # 음수 revenue (비금융, 10억 이상)
-    neg_rev_cnt = conn.execute("""
-        SELECT COUNT(*) FROM financial_data f
+    neg_rev_cnt = conn.execute(f"""
+        SELECT COUNT(*) FROM {preferred_period_source('financial_data', 'f')} f
         JOIN stock_universe su ON su.stock_code=f.stock_code
-        WHERE f.revenue < -1e9 AND f.is_annual=0 AND f.report_type='CFS'
+        WHERE f.revenue < -1e9 AND f.is_annual=0
           AND f.year >= 2022 AND su.sector_large NOT IN ('금융','보험','은행','금융서비스')
           AND f.stock_code NOT LIKE '9%'
     """).fetchone()[0]

@@ -1,0 +1,22 @@
+{
+  "code": 200,
+  "message": "OK",
+  "data": {
+    "QUARTER": [
+      {
+        "date": "2025-12-01",
+        "sales": 1000000000.0,
+        "operatingProfit": 100000000.0,
+        "netIncome": 50000000.0
+      }
+    ],
+    "YEAR": [
+      {
+        "date": "2025-09-01",
+        "sales": 4000000000.0,
+        "operatingProfit": 400000000.0,
+        "netIncome": 200000000.0
+      }
+    ]
+  }
+}

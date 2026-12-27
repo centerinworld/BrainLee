@@ -1335,14 +1335,20 @@ def compare(strategy: str) -> dict:
     return {
         "strategy": strategy,
         # 이벤트 기준 매수 점수
-        "our_count": checked,        # 검증한 편입 이벤트 수
-        "se_count": checked,         # 이벤트 검증모수 동일
-        "intersect": hit_names,      # 맞춘 편입 이벤트
-        "only_ours": [],             # 이벤트 검증에서는 과추출 개념 배제
-        "only_se": miss_names,       # 못 맞춘 편입 이벤트(개선 대상)
-        "precision": hit_rate,       # 이벤트 기준에서는 hit_rate로 통일
-        "recall": hit_rate,
-        "f1": hit_rate,
+        # 양성 이벤트만 검사한 hit_rate는 precision/F1이 아니다.
+        # 레거시 표에는 실제 후보-보유 집합 지표를 쓰고 이벤트 recall을 분리한다.
+        "our_count": snapshot_today["our_count"],
+        "se_count": snapshot_today["se_count"],
+        "intersect": snapshot_today["intersect"],
+        "only_ours": snapshot_today["only_ours"],
+        "only_se": snapshot_today["only_se"],
+        "precision": snapshot_today["precision"],
+        "recall": snapshot_today["recall"],
+        "f1": snapshot_today["f1"],
+        "entry_recall": hit_rate,
+        "metric_scope": "legacy_candidate_vs_holdings_not_order_accuracy",
+        "independent_validation": False,
+        "live_ready": False,
         "se_analyzed_at": se_at,
         "ours_full": [],
         "se_full": se_full,
@@ -2122,6 +2128,10 @@ def _infer_and_apply_adjustment(r: dict, all_params: dict) -> dict:
     - 과추출/정밀도 저하면 min_score 강화(상향) 및 max_candidates 축소
     """
     s = r["strategy"]
+    if s in ("peak", "momentum") and not r.get("independent_validation", False):
+        unchanged = dict(all_params.get(s, DEFAULT_PARAMS[s]))
+        return {"strategy": s, "before": unchanged, "after": dict(unchanged),
+                "changed": False, "reasons": ["정답 보유정보 의존·비주문 지표: 자동 튜닝 중지"]}
     p = dict(all_params.get(s, DEFAULT_PARAMS[s]))
     before = dict(p)
     reasons = []
@@ -2201,6 +2211,8 @@ def append_to_tracker(results: list, today: str) -> None:
 
     lines = [f"\n---\n\n## {today} — 일일 검증 리포트\n"]
     lines.append(f"실행 시각: {datetime.now().strftime('%Y-%m-%d %H:%M')}\n")
+    lines.append("주의: 아래는 레거시 후보-보유 비교이며 독립 매수·매도 재현율이 아닙니다. "
+                 "사이트 보유 prior가 포함돼 있어 실매매 검증에 사용할 수 없습니다.\n")
 
     # 요약 테이블
     lines.append("\n### 일치율 요약\n")
@@ -2278,6 +2290,8 @@ def append_to_tracker(results: list, today: str) -> None:
 
 def _learning_hint(r: dict) -> str:
     """비교 결과 기반 자동 학습 힌트."""
+    if r.get("independent_validation") is False:
+        return "독립 주문 비교 미통과 — 이 수치로 규칙을 자동 변경하거나 실매매에 승격하지 않음"
     p = r["precision"]
     rec = r["recall"]
     if r["our_count"] == 0:
@@ -2326,6 +2340,7 @@ def send_report(results: list, today: str) -> None:
     if not results:
         return
     lines = [f"🧪 <b>스탁이지 로직 일치율 리포트</b>", f"📅 {today}", "━━━━━━━━━━━━━━━━━━━━━"]
+    lines.append("레거시 후보-보유 비교 / 정답 prior 포함 / 독립 매매 재현율 아님")
     for r in results:
         s = r["strategy"]
         lines.append(f"\n<b>{STRATEGY_LABELS[s]}</b> — F1 <b>{r['f1']}%</b>")

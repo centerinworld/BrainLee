@@ -10,6 +10,12 @@ class FinancialIngest(BaseModel):
     quarter: int
     revenue: Optional[float] = 0.0
     operating_profit: Optional[float] = 0.0
+    gross_profit: Optional[float] = None
+    cost_of_sales: Optional[float] = None
+    pretax_income: Optional[float] = None
+    tax_expense: Optional[float] = None
+    discontinued_ops_income: Optional[float] = None
+    interest_expense: Optional[float] = None
     net_income: Optional[float] = 0.0
     total_assets: Optional[float] = 0.0
     total_liabilities: Optional[float] = 0.0
@@ -19,11 +25,15 @@ class FinancialIngest(BaseModel):
     bps: Optional[float] = 0.0
     dps: Optional[float] = 0.0
     cash: Optional[float] = 0.0
-    total_shares: Optional[float] = 0.0
+    total_shares: Optional[float] = None
     depreciation_amortization: Optional[float] = 0.0
     is_annual: bool = False
     report_type: str = "CFS"   # CFS(연결) | OFS(별도)
     data_source: Optional[str] = None
+    # Catch-up writers use this guard to make the endpoint insert-only.  It is
+    # deliberately part of the request contract rather than an out-of-band
+    # precheck: a row can appear between the caller's precheck and this query.
+    insert_only: bool = False
 
 class CashFlowIngest(BaseModel):
     stock_code: str

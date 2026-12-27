@@ -35,8 +35,18 @@ def major_holders(code: str, limit: int = Query(50, ge=1, le=300)):
         rows = conn.execute("""
             SELECT rcept_no, rcept_dt, repror, stkqy, stkrt,
                    ctr_stkqy, ctr_stkrt, stk_diff, rt_diff, report_tp
-            FROM dart_major_holders
-            WHERE stock_code = ?
+            FROM (
+                SELECT h.*,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY stock_code, rcept_no, repror,
+                                        stkqy, stkrt, ctr_stkqy, ctr_stkrt,
+                                        report_tp, stk_diff, rt_diff
+                           ORDER BY id
+                       ) AS duplicate_rank
+                FROM dart_major_holders AS h
+                WHERE stock_code = ?
+            ) AS distinct_disclosures
+            WHERE duplicate_rank = 1
             ORDER BY rcept_dt DESC, id DESC
             LIMIT ?
         """, (code, limit)).fetchall()
@@ -53,10 +63,35 @@ def major_holders(code: str, limit: int = Query(50, ge=1, le=300)):
             LIMIT 20
         """, (code,)).fetchall()
 
+        fallback = []
+        if not latest:
+            fallback_rows = conn.execute("""
+                SELECT repror, sp_stock_lmp_cnt AS stkqy,
+                       NULL AS stkrt, rcept_dt, rcept_no,
+                       isu_main_shrholdr, is_significant
+                  FROM dart_insider_holdings
+                 WHERE stock_code=?
+                   AND (isu_main_shrholdr IN ('10%이상주주', '사실상지배주주')
+                        OR COALESCE(is_significant, 0) <> 0)
+                   AND COALESCE(sp_stock_lmp_cnt, 0) > 0
+                 ORDER BY rcept_dt DESC, id DESC
+                 LIMIT ?
+            """, (code, limit)).fetchall()
+            fallback = [
+                {**dict(r), "source": "DART insider holdings", "ratio_status": "미산출(5% 표 원천 없음)"}
+                for r in fallback_rows
+            ]
+            latest = fallback
+
         return {
             "stock_code": code,
-            "current_holders": [dict(r) for r in latest],
+            "current_holders": [
+                ({**dict(r), "source": "DART major holders"} if not isinstance(r, dict) else r)
+                for r in latest
+            ],
             "history": [dict(r) for r in rows],
+            "source": "dart_major_holders" if rows or not fallback else "dart_insider_holdings_fallback",
+            "missing_reason": None if latest else "DART 5%/임원지분 원천에 보유자 행이 없습니다.",
         }
     finally:
         conn.close()

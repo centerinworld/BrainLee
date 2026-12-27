@@ -331,7 +331,7 @@ def run_full_scan(days_back: int = 30, min_mktcap_억: int = 100) -> dict:
             JOIN stock_universe su ON f.stock_code = su.stock_code
             WHERE f.is_annual = 0 AND f.quarter > 0
               AND f.revenue IS NOT NULL AND f.revenue > 0
-              AND f.stock_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'
+              AND LENGTH(f.stock_code)=6
               AND su.market IN ('KOSPI','KOSDAQ')
               AND (su.market_cap IS NULL
                    OR su.market_cap >= {min_mktcap_억}

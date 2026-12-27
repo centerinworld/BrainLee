@@ -13,6 +13,8 @@ from typing import Optional
 from fastapi import APIRouter, Query, BackgroundTasks
 from fastapi.responses import StreamingResponse, JSONResponse
 from dart_key_manager import get_dart_api_keys
+from signal_data_gate import (pick_preferred_period_rows, preferred_report_type_for,
+                              preferred_report_type_period_predicate)
 
 router = APIRouter()
 log = logging.getLogger(__name__)
@@ -184,21 +186,16 @@ def _collect_from_db(stock_code: str, years: list[int]) -> dict:
         conn = connect_primary_db(timeout=30)
         for year in years:
             # 연간 P&L
-            row = conn.execute("""
+            row = conn.execute(f"""
                 SELECT revenue, operating_profit, net_income
-                FROM financial_data
-                WHERE stock_code=? AND year=? AND is_annual=1 AND quarter=4
-                ORDER BY CASE WHEN data_source LIKE '%dart%' THEN 0 ELSE 1 END,
-                         CASE WHEN revenue IS NOT NULL THEN 0 ELSE 1 END
+                FROM financial_data f
+                WHERE f.stock_code=? AND f.year=? AND f.is_annual=1
+                  AND {preferred_report_type_period_predicate('f', 'financial_data')}
+                ORDER BY CASE WHEN f.data_source LIKE '%dart%' THEN 0 ELSE 1 END,
+                         CASE WHEN f.revenue IS NOT NULL THEN 0 ELSE 1 END,
+                         f.id DESC
                 LIMIT 1
             """, (stock_code, year)).fetchone()
-            if not row:
-                row = conn.execute("""
-                    SELECT revenue, operating_profit, net_income
-                    FROM financial_data
-                    WHERE stock_code=? AND year=? AND is_annual=1
-                    ORDER BY CASE WHEN data_source LIKE '%dart%' THEN 0 ELSE 1 END LIMIT 1
-                """, (stock_code, year)).fetchone()
             if row and row[0]:
                 rev, op, ni = row
                 annual[year] = {
@@ -207,20 +204,28 @@ def _collect_from_db(stock_code: str, years: list[int]) -> dict:
                     "당기순이익": int(ni) if ni else None,
                 }
                 # BS
-                bs_row = conn.execute("""
-                    SELECT total_assets, total_equity FROM financial_data
-                    WHERE stock_code=? AND year=? AND is_annual=1 AND total_assets IS NOT NULL
-                    ORDER BY CASE WHEN data_source LIKE '%dart%' THEN 0 ELSE 1 END LIMIT 1
+                bs_row = conn.execute(f"""
+                    SELECT total_assets, total_equity
+                    FROM financial_data f
+                    WHERE f.stock_code=? AND f.year=? AND f.is_annual=1
+                      AND f.total_assets IS NOT NULL
+                      AND {preferred_report_type_period_predicate('f', 'financial_data')}
+                    ORDER BY CASE WHEN f.data_source LIKE '%dart%' THEN 0 ELSE 1 END,
+                             f.id DESC
+                    LIMIT 1
                 """, (stock_code, year)).fetchone()
                 if bs_row:
                     ta, te = bs_row
                     bs_data[(year, "11011")] = {"자산총계": int(ta) if ta else None,
                                                  "자본총계": int(te) if te else None}
                 # CF
-                cf_row = conn.execute("""
-                    SELECT operating_cf, investing_cf, financing_cf, capex FROM cash_flow_data
-                    WHERE stock_code=? AND year=? AND is_annual=1 AND report_type='CFS'
-                    ORDER BY CASE WHEN data_source LIKE '%dart%' THEN 0 ELSE 1 END LIMIT 1
+                cf_row = conn.execute(f"""
+                    SELECT operating_cf, investing_cf, financing_cf, capex
+                    FROM cash_flow_data c
+                    WHERE c.stock_code=? AND c.year=? AND c.is_annual=1
+                      AND {preferred_report_type_period_predicate('c', 'cash_flow_data')}
+                    ORDER BY CASE WHEN c.data_source LIKE '%dart%' THEN 0 ELSE 1 END,
+                             c.id DESC LIMIT 1
                 """, (stock_code, year)).fetchone()
                 if cf_row:
                     ocf, icf, fcf, cap = cf_row
@@ -232,11 +237,15 @@ def _collect_from_db(stock_code: str, years: list[int]) -> dict:
                     }
             # 분기 P&L
             for q in [1, 2, 3, 4]:
-                qrow = conn.execute("""
-                    SELECT revenue, operating_profit, net_income FROM financial_data
-                    WHERE stock_code=? AND year=? AND quarter=? AND is_annual=0
-                      AND NOT (report_type='OFS' AND quarter=4 AND data_source LIKE 'dart_ofs_backfill%')
-                    ORDER BY CASE WHEN data_source LIKE '%dart%' THEN 0 ELSE 1 END LIMIT 1
+                qrow = conn.execute(f"""
+                    SELECT revenue, operating_profit, net_income
+                    FROM financial_data f
+                    WHERE f.stock_code=? AND f.year=? AND f.quarter=? AND f.is_annual=0
+                      AND NOT (f.report_type='OFS' AND f.quarter=4 AND f.data_source LIKE 'dart_ofs_backfill%')
+                      AND {preferred_report_type_period_predicate('f', 'financial_data')}
+                    ORDER BY CASE WHEN f.data_source LIKE '%dart%' THEN 0 ELSE 1 END,
+                             f.id DESC
+                    LIMIT 1
                 """, (stock_code, year, q)).fetchone()
                 if qrow and qrow[0]:
                     rv, op, ni = qrow
@@ -914,11 +923,15 @@ def verify_data(stock_code: str, year: int = Query(2023)):
     db_rows = []
     try:
         conn = connect_primary_db(timeout=10)
+        # A6: compare sources within ONE basis.  Without this, a CFS row and an
+        # OFS row for the same year are shown as two "sources" and their value
+        # difference is reported as a source inconsistency.
         rs = conn.execute(
-            """SELECT revenue, operating_profit, net_income, total_assets, total_equity, data_source
-               FROM financial_data WHERE stock_code=? AND year=? AND is_annual=1
-               ORDER BY CASE WHEN data_source LIKE '%dart%' THEN 0
-                             WHEN data_source = 'fnguide' THEN 1 ELSE 2 END""",
+            f"""SELECT revenue, operating_profit, net_income, total_assets, total_equity, data_source
+               FROM financial_data f WHERE f.stock_code=? AND f.year=? AND f.is_annual=1
+                 AND {preferred_report_type_period_predicate('f', 'financial_data')}
+               ORDER BY CASE WHEN f.data_source LIKE '%dart%' THEN 0
+                             WHEN f.data_source = 'fnguide' THEN 1 ELSE 2 END""",
             (stock_code, year)
         ).fetchall()
         for r in rs:
@@ -939,7 +952,12 @@ def verify_data(stock_code: str, year: int = Query(2023)):
 
         # CF
         cf_rows = conn.execute(
-            "SELECT operating_cf, investing_cf, capex, data_source FROM cash_flow_data WHERE stock_code=? AND year=? AND is_annual=1 ORDER BY CASE WHEN data_source LIKE '%dart%' THEN 0 ELSE 1 END LIMIT 2",
+            f"""SELECT operating_cf, investing_cf, capex, data_source
+                FROM cash_flow_data cf
+                WHERE cf.stock_code=? AND cf.year=? AND cf.is_annual=1
+                  AND {preferred_report_type_period_predicate('cf', 'cash_flow_data')}
+                ORDER BY CASE WHEN cf.data_source LIKE '%dart%' THEN 0 ELSE 1 END
+                LIMIT 2""",
             (stock_code, year)
         ).fetchall()
         conn.close()
@@ -1156,19 +1174,18 @@ def get_ch_data(code: str):
         # ── 2b. 판관비 추이 ──────────────────────────────────────────
         sga_rows = []
         try:
-            sga_rows = [dict(r) for r in conn.execute("""
+            _sga_all = conn.execute("""
                 SELECT year, ROUND(sga_total/1e8,1) as sga_억, report_type
                 FROM dart_sga_annual WHERE stock_code=?
-                  AND report_type='CFS'
-                ORDER BY year DESC LIMIT 7
-            """, (code,)).fetchall()]
-            # CFS 없으면 OFS
-            if not sga_rows:
-                sga_rows = [dict(r) for r in conn.execute("""
-                    SELECT year, ROUND(sga_total/1e8,1) as sga_억, report_type
-                    FROM dart_sga_annual WHERE stock_code=?
-                    ORDER BY year DESC LIMIT 7
-                """, (code,)).fetchall()]
+                  AND report_type IN ('CFS','OFS')
+                ORDER BY year DESC,
+                  CASE WHEN report_type='CFS' THEN 0 ELSE 1 END
+                LIMIT 40
+            """, (code,)).fetchall()
+            sga_rows = [dict(r) for r in pick_preferred_period_rows(
+                _sga_all, period_key="year",
+                preferred=preferred_report_type_for(conn, code),
+            )][:7]
         except Exception:
             pass
         result["sga"] = sga_rows
@@ -1212,18 +1229,19 @@ def get_ch_data(code: str):
 
         # ── 6. P&L + BS 추이 — 연도별 소스우선순위 1행 (연결/별도 모두 수집) ──
         # fnguide CFS 우선(검증완료) → dart CFS → 기타
+        _pref = preferred_report_type_for(conn, code)
         fin_all = conn.execute("""
             SELECT year, quarter, revenue, operating_profit, net_income,
                    total_assets, total_equity, report_type, data_source
             FROM financial_data
-            WHERE stock_code=? AND is_annual=1 AND revenue IS NOT NULL
+            WHERE stock_code=? AND is_annual=1
               AND quarter IN (0, 4)
             ORDER BY year DESC,
               CASE WHEN data_source='fnguide' AND report_type='CFS' THEN 0
                    WHEN data_source LIKE '%dart%' AND report_type='CFS' AND quarter=4 THEN 1
                    WHEN report_type='CFS' THEN 2
                    ELSE 3 END
-            LIMIT 28
+            LIMIT 200
         """, (code,)).fetchall()
         seen_y_cfs = set(); seen_y_ofs = set()
         fin_deduped = []; fin_ofs = []
@@ -1247,6 +1265,18 @@ def get_ch_data(code: str):
         result["financials"] = fin_deduped          # 연결(CFS) 연간 손익
         result["financials_ofs"] = fin_ofs          # 별도(OFS) 연간 손익
         result["has_ofs_annual"] = len(fin_ofs) > 0
+        # A6: a year with no CFS row must show its OFS row, not disappear.
+        _fin_cfs = {r["year"]: r for r in fin_deduped}
+        _fin_ofs = {r["year"]: r for r in fin_ofs}
+        if _pref == "OFS":
+            # fin_ofs is already newest-first (same as the CFS list); only the
+            # quarterly panel is reversed back to ascending order below.
+            result["financials"] = fin_ofs[:7]
+        else:
+            result["financials"] = [
+                _fin_cfs.get(y) or _fin_ofs[y]
+                for y in sorted(set(_fin_cfs) | set(_fin_ofs), reverse=True)
+            ][:7]
 
         # ── 7. 분기 P&L (최근 12분기 — fnguide CFS 우선, 연결/별도 각각) ──
         q_rows = conn.execute("""
@@ -1257,7 +1287,6 @@ def get_ch_data(code: str):
                    report_type, data_source
             FROM financial_data
             WHERE stock_code=? AND is_annual=0 AND quarter > 0
-              AND revenue IS NOT NULL AND revenue > 0
               AND data_source NOT LIKE '%bs_null%'
               AND data_source NOT LIKE '%recalc_bs%'
               AND NOT (report_type='OFS' AND quarter=4 AND data_source LIKE 'dart_ofs_backfill%')
@@ -1266,7 +1295,7 @@ def get_ch_data(code: str):
                    WHEN data_source LIKE '%dart%' AND report_type='CFS' THEN 1
                    WHEN report_type='CFS' THEN 2
                    ELSE 3 END
-            LIMIT 48
+            LIMIT 200
         """, (code,)).fetchall()
         seen_q_cfs = set(); seen_q_ofs = set()
         q_deduped = []; q_ofs = []
@@ -1281,22 +1310,32 @@ def get_ch_data(code: str):
                 seen_q_ofs.add(key); q_ofs.append(row)
             if len(q_deduped) >= 12 and len(q_ofs) >= 12:
                 break
-        result["quarterly_pl"] = list(reversed(q_deduped))   # 연결 분기
+        result["quarterly_pl"] = (list(reversed(q_ofs)) if _pref == "OFS"
+                                  else list(reversed(q_deduped)))   # 연결/대표 분기
         result["quarterly_pl_ofs"] = list(reversed(q_ofs))   # 별도 분기
         result["has_ofs_quarter"] = len(q_ofs) > 0
+        if _pref != "OFS":
+            _q_cfs = {(r["year"], r["quarter"]): r for r in q_deduped}
+            _q_ofs = {(r["year"], r["quarter"]): r for r in q_ofs}
+            _newest = sorted(set(_q_cfs) | set(_q_ofs), reverse=True)[:12]
+            result["quarterly_pl"] = [
+                _q_cfs.get(k) or _q_ofs[k] for k in reversed(_newest)
+            ]
 
         # ── 8. 현금흐름 (연간 최근 5년) ──────────────────────────────
         # 연도당 data_source가 여러 개(dart/dart_ofs_backfill/fnguide/...) 존재할 수
         # 있어 단순 GROUP BY cf.year는 PostgreSQL에서 UngroupedColumn 오류이자,
         # SQLite에서도 어느 소스값이 섞일지 비결정적이었음(get_cashflow_table의
         # 기존 우선순위 규칙 — dart > fnguide > 그 외 id DESC — 을 그대로 재사용).
-        cf_raw_rows = conn.execute("""
+        cf_raw_rows = conn.execute(f"""
             SELECT cf.year,
                    ROUND(cf.operating_cf/1e8,1) as ocf_억,
                    ROUND(cf.investing_cf/1e8,1) as icf_억,
                    ROUND(ABS(cf.capex)/1e8,1) as capex_억,
                    ROUND(cf.depreciation/1e8,1) as dep_억
-            FROM cash_flow_data cf WHERE cf.stock_code=? AND cf.is_annual=1
+            FROM cash_flow_data cf
+            WHERE cf.stock_code=? AND cf.is_annual=1
+              AND {preferred_report_type_period_predicate('cf', 'cash_flow_data')}
             ORDER BY cf.year DESC,
                 CASE WHEN cf.data_source='dart' THEN 0 WHEN cf.data_source='fnguide' THEN 1 ELSE 2 END,
                 cf.id DESC
@@ -1321,15 +1360,12 @@ def get_ch_data(code: str):
                 WHERE stock_code=? AND item_key='trade_receivable'
                 ORDER BY year DESC,
                   CASE WHEN report_type='CFS' THEN 0 ELSE 1 END
-                LIMIT 10
+                LIMIT 40
             """, (code,)).fetchall()
-            seen_y = set()
-            for r in ar_rows_raw:
-                if r["year"] not in seen_y:
-                    seen_y.add(r["year"])
-                    ar_rows.append(dict(r))
-                if len(ar_rows) >= 5:
-                    break
+            ar_rows = [dict(r) for r in pick_preferred_period_rows(
+                ar_rows_raw, period_key="year",
+                preferred=preferred_report_type_for(conn, code),
+            )][:5]
         except Exception:
             pass
         result["trade_receivable"] = ar_rows

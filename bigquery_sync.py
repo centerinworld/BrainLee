@@ -73,6 +73,8 @@ CHUNK_SIZE  = 200_000  # BigQuery 업로드 단위
 
 # ── 제외 테이블 (백업, 내부, 캐시, 운영 분석과 무관한 대용량 임시 테이블) ─────
 EXCLUDE_TABLES = {
+    # Canonical is frozen; BigQuery receives the authoritative ledger tables.
+    "canonical_financial_data", "canonical_cashflow_data",
     "sqlite_sequence", "sqlite_stat1", "sqlite_stat4",
     "dart_disclosure_cache",          # 캐시
     "nps_workplace_monthly",          # API 차단, 빈 테이블

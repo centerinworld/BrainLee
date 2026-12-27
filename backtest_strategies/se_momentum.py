@@ -27,6 +27,9 @@ from backtest_common import (
     _final_liquidation_quote_for_code,
     _load_corp_action_factors,
     _net_profit,
+    common_execute_order,
+    common_net_profit,
+    universe_allows_day,
     _record_run_spec,
     _register_execution_artifacts,
     init_backtest_db,
@@ -61,6 +64,9 @@ def run_backtest_se_momentum(
                                       # 대조한 결과 우리 ret20 섹터랭킹 TOP10 겹침 1/10뿐 — 252일이 6/10으로 최유사
     run_name: str = None,
     run_id: str = None,
+    realism_off: bool = False,
+    price_limit: bool = True, halt: bool = True, participation: bool = True,
+    costs: bool = True,
 ) -> str:
     """
     V-SE 주도섹터 바스켓 (스탁이지 모멘텀 전략의 백테스트 구현, 2026-07-18 신규).
@@ -267,6 +273,20 @@ def run_backtest_se_momentum(
             d for s in sd.values() for d in s['d'] if start_date <= d <= end_date
         ))
         didx = {c: {d: i for i, d in enumerate(s['d'])} for c, s in sd.items()}
+        master_intervals = {}
+        if sd:
+            ph = ",".join("?" for _ in sd)
+            for code, eff_from, eff_to in conn.execute(
+                f"SELECT stock_code,effective_from,effective_to FROM security_master_history WHERE stock_code IN ({ph}) ORDER BY stock_code,effective_from",
+                list(sd),
+            ).fetchall():
+                master_intervals.setdefault(code, []).append((eff_from, eff_to))
+
+        def _univ(code, day):
+            intervals = master_intervals.get(code)
+            return bool(intervals) and any(
+                universe_allows_day(code, day, security_interval=item) for item in intervals
+            )
 
         # 실적가속(이익모멘텀) 게이트 — 2026-07-22: STRATEGY_ANALYSIS_GUIDES의 실제 모멘텀Easy
         # 정의("매출/영업이익 YoY·QoQ 가속, 흑자전환, 이익폭발, 수급전환")를 반영한 실험.
@@ -368,6 +388,8 @@ def run_backtest_se_momentum(
         cash = per_stock * max_positions
         pos: Dict[str, dict] = {}
         trades = []
+        execution_stats = {"blocked": {}, "deferred": 0, "costs": 0.0,
+                           "fees": 0.0, "tax": 0.0, "slippage": 0.0}
         pending_sells: Dict[str, str] = {}
         pending_buys: List[str] = []
         top_secs_cache: Dict[str, set] = {}
@@ -380,11 +402,15 @@ def run_backtest_se_momentum(
             _ca_prev_day = day
             for code, reason in list(pending_sells.items()):
                 i = didx[code].get(day)
-                if i is None or code not in pos:
+                if i is None or code not in pos or not _univ(code, day):
                     continue
-                fill = sd[code]['o'][i]
+                order = common_execute_order(sd[code], i, "sell", sd[code]['c'][i - 1] if i > 0 else None, realism_off,
+                                             price_limit=price_limit, halt=halt, participation=participation, costs=costs, execution_stats=execution_stats)
+                if not order["filled"]:
+                    continue
+                fill = order["price"]
                 p = pos.pop(code)
-                pnl, net_pct = _net_profit(p['entry'], fill, p['shares'], p.get('mkt_cap_억', min_mktcap_억))
+                pnl, net_pct = common_net_profit(p['entry'], fill, p['shares'], p.get('mkt_cap_억', min_mktcap_억), day, costs and not realism_off, execution_stats)
                 cash += p['shares'] * p['entry'] + pnl
                 trades.append({'code': code, 'buy_date': p['buy_date'], 'sell_date': day,
                                'entry': p['entry'], 'exit': fill, 'pnl_pct': net_pct,
@@ -400,9 +426,15 @@ def run_backtest_se_momentum(
                 i = didx[code].get(day)
                 if i is None:
                     continue
+                if not _univ(code, day):
+                    continue
                 if code not in pos and len(pos) < position_limit:
-                    fill = sd[code]['o'][i]
-                    budget = min(per_stock, cash * 0.99)
+                    order = common_execute_order(sd[code], i, "buy", sd[code]['c'][i - 1] if i > 0 else None, realism_off,
+                                                 price_limit=price_limit, halt=halt, participation=participation, costs=costs, execution_stats=execution_stats)
+                    if not order["filled"]:
+                        continue
+                    fill = order["price"]
+                    budget = min(per_stock, cash * 0.99, order.get("max_notional") or per_stock)
                     shares = int(budget // fill)
                     if shares > 0:
                         cash -= shares * fill
@@ -472,6 +504,7 @@ def run_backtest_se_momentum(
                 if '지주' in nm or '홀딩스' in nm: continue
                 i = didx[code].get(day)
                 if i is None or i < 25: continue
+                if not _univ(code, day): continue
                 c = s['c']
                 curr = c[i]
                 if curr < 500: continue
@@ -512,7 +545,7 @@ def run_backtest_se_momentum(
         last_day = sim_dates[-1] if sim_dates else end_date
         for code, p in pos.items():
             last_c, final_reason = _final_liquidation_quote_for_code(conn, code, last_day, didx[code], sd[code]['c'])
-            pnl, net_pct = _net_profit(p['entry'], last_c, p['shares'], p.get('mkt_cap_억', min_mktcap_억))
+            pnl, net_pct = common_net_profit(p['entry'], last_c, p['shares'], p.get('mkt_cap_억', min_mktcap_억), last_day, costs and not realism_off, execution_stats)
             final_val += p['shares'] * p['entry'] + pnl
             trades.append({'code': code, 'buy_date': p['buy_date'], 'sell_date': last_day,
                            'entry': p['entry'], 'exit': last_c,
@@ -534,8 +567,13 @@ def run_backtest_se_momentum(
             WHERE run_id=?
         """, (round(total_ret, 2), round(ann_ret, 2), round(win_rate, 2), n_trades,
               json.dumps(trades, ensure_ascii=False),
-              f"엄격 다음날시가·정수주식 | 총수익 {total_ret:.1f}% | 연환산 {ann_ret:.1f}% | 승률 {win_rate:.0f}% | {n_trades}거래",
+              f"엄격 다음날시가·정수주식 | 총수익 {total_ret:.1f}% | 연환산 {ann_ret:.1f}% | 승률 {win_rate:.0f}% | {n_trades}거래 | execution_stats={json.dumps(execution_stats, ensure_ascii=False)}",
               run_id))
+        conn.commit()
+        import backtest_equity
+        backtest_equity.save_run_curve(
+            conn, run_id, {"trades": trades}, start_date, end_date, per_stock, max_positions
+        )
         conn.commit()
         _register_execution_artifacts(run_id, init_cap, final_val)
         evidence.persist(run_id, trades)

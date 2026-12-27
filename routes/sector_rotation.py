@@ -10,6 +10,8 @@ from datetime import datetime, timedelta
 from collections import defaultdict
 from trading_calendar import is_kr_trading_day
 from pathlib import Path
+from endpoint_swr_cache import endpoint_swr_cache
+from signal_data_gate import preferred_period_source
 
 router = APIRouter()
 DB = str(Path(__file__).resolve().parent.parent / "stock.db")
@@ -508,7 +510,7 @@ def _get_sector_earnings_yoy(conn, codes, as_of):
                        PARTITION BY stock_code
                        ORDER BY CASE report_type WHEN 'CFS' THEN 0 ELSE 1 END
                    ) AS rt_rn
-            FROM financial_data
+            FROM {preferred_period_source('financial_data', 'f')} f
             WHERE stock_code IN ({','.join('?'*len(codes))})
             AND year=? AND quarter=? AND is_annual=0
             AND operating_profit IS NOT NULL AND operating_profit > 0
@@ -961,24 +963,23 @@ def _leader_picks_for_sector(conn, sector_key, as_of, top_n=3):
         pos_52w = (cur_price - low_52w) / rng * 100 if cur_price else 50
 
         latest_year = conn.execute(
-            "SELECT MAX(year) FROM financial_data WHERE stock_code=? AND is_annual=1 AND operating_profit IS NOT NULL",
+            f"SELECT MAX(year) FROM {preferred_period_source('financial_data', 'f')} f "
+            "WHERE stock_code=? AND is_annual=1 AND operating_profit IS NOT NULL",
             (code,)
         ).fetchone()[0]
         op_yoy = None
         if latest_year:
             op_cur = conn.execute(
-                """SELECT operating_profit FROM financial_data WHERE stock_code=? AND year=? AND is_annual=1 AND operating_profit IS NOT NULL
-                   ORDER BY (CASE WHEN report_type='CFS' THEN 0 ELSE 1 END),
-                            (CASE WHEN quarter=4 THEN 0 WHEN quarter=0 THEN 1 ELSE 2 END),
+                f"""SELECT operating_profit FROM {preferred_period_source('financial_data', 'f')} f WHERE stock_code=? AND year=? AND is_annual=1 AND operating_profit IS NOT NULL
+                   ORDER BY (CASE WHEN quarter=4 THEN 0 WHEN quarter=0 THEN 1 ELSE 2 END),
                             (CASE WHEN data_source='dart' THEN 0 ELSE 1 END),
                             id DESC
                    LIMIT 1""",
                 (code, latest_year)
             ).fetchone()
             op_prv = conn.execute(
-                """SELECT operating_profit FROM financial_data WHERE stock_code=? AND year=? AND is_annual=1 AND operating_profit IS NOT NULL
-                   ORDER BY (CASE WHEN report_type='CFS' THEN 0 ELSE 1 END),
-                            (CASE WHEN quarter=4 THEN 0 WHEN quarter=0 THEN 1 ELSE 2 END),
+                f"""SELECT operating_profit FROM {preferred_period_source('financial_data', 'f')} f WHERE stock_code=? AND year=? AND is_annual=1 AND operating_profit IS NOT NULL
+                   ORDER BY (CASE WHEN quarter=4 THEN 0 WHEN quarter=0 THEN 1 ELSE 2 END),
                             (CASE WHEN data_source='dart' THEN 0 ELSE 1 END),
                             id DESC
                    LIMIT 1""",
@@ -1427,36 +1428,27 @@ def get_sector_top_picks(sector_key: str, top_n: int = 8):
 
             # ── 영업이익 YoY ──
             latest_year = conn.execute(
-                "SELECT MAX(year) FROM financial_data WHERE stock_code=? AND is_annual=1 AND operating_profit IS NOT NULL", (code,)
+                f"SELECT MAX(year) FROM {preferred_period_source('financial_data', 'f')} f "
+                "WHERE stock_code=? AND is_annual=1 AND operating_profit IS NOT NULL", (code,)
             ).fetchone()[0]
             op_yoy = None
             if latest_year:
-                _op_order = """ORDER BY (CASE WHEN report_type='CFS' THEN 0 ELSE 1 END),
-                                        (CASE WHEN quarter=4 THEN 0 WHEN quarter=0 THEN 1 ELSE 2 END),
+                _op_order = """ORDER BY (CASE WHEN quarter=4 THEN 0 WHEN quarter=0 THEN 1 ELSE 2 END),
                                         (CASE WHEN data_source='dart' THEN 0 ELSE 1 END),
                                         id DESC LIMIT 1"""
-                op_cur = conn.execute(f"SELECT operating_profit FROM financial_data WHERE stock_code=? AND year=? AND is_annual=1 {_op_order}", (code, latest_year)).fetchone()
-                op_prv = conn.execute(f"SELECT operating_profit FROM financial_data WHERE stock_code=? AND year=? AND is_annual=1 {_op_order}", (code, latest_year-1)).fetchone()
+                _op_src = preferred_period_source('financial_data', 'f')
+                op_cur = conn.execute(f"SELECT operating_profit FROM {_op_src} f WHERE stock_code=? AND year=? AND is_annual=1 {_op_order}", (code, latest_year)).fetchone()
+                op_prv = conn.execute(f"SELECT operating_profit FROM {_op_src} f WHERE stock_code=? AND year=? AND is_annual=1 {_op_order}", (code, latest_year-1)).fetchone()
                 if op_cur and op_prv and op_prv[0] and op_prv[0] != 0:
                     op_yoy = (float(op_cur[0]) - float(op_prv[0])) / abs(float(op_prv[0])) * 100
 
             # ── 최근 분기 QoQ 영업이익 추세 (실시간 모멘텀) ──
-            # 2026-09-08 수정: report_type 타이브레이크 없이 LIMIT 4만 걸면 최신분기에
-            # CFS/OFS 두 행이 있을 때 q_rows[0]/[1]이 서로 다른 분기가 아니라 같은
-            # 분기의 CFS/OFS 쌍이 될 수 있어 op_qoq·흑자전환 판정이 왜곡된다 —
-            # se_momentum.py에서 발견된 것과 동일 부류의 버그. 분기당 CFS우선 1행만
-            # 남긴 뒤 최근 4분기를 취한다.
+            # preferred_period_source가 분기마다 CFS→OFS 순서로 정확히 한 행을
+            # 고르므로 같은 분기의 CFS/OFS 쌍이 섞이지 않는다.
             q_rows = conn.execute(
-                """SELECT year, quarter, operating_profit FROM (
-                    SELECT year, quarter, operating_profit,
-                           ROW_NUMBER() OVER (
-                               PARTITION BY year, quarter
-                               ORDER BY CASE report_type WHEN 'CFS' THEN 0 ELSE 1 END
-                           ) AS rt_rn
-                    FROM financial_data
-                    WHERE stock_code=? AND is_annual=0 AND operating_profit IS NOT NULL
-                ) dedup
-                WHERE rt_rn = 1
+                f"""SELECT year, quarter, operating_profit
+                FROM {preferred_period_source('financial_data', 'f')} f
+                WHERE stock_code=? AND is_annual=0 AND operating_profit IS NOT NULL
                 ORDER BY year DESC, quarter DESC LIMIT 4""", (code,)
             ).fetchall()
             op_qoq = None
@@ -1597,7 +1589,7 @@ US_TO_KR_LEADLAG = {
 _TIER_LABEL = {"strong": "선행 신호 뚜렷", "moderate": "선행 신호 약함", "weak": "선행 신호 거의 없음"}
 
 
-def get_us_leadlag_signals(universe: str = "sp500"):
+def _compute_us_leadlag_signals(universe: str = "sp500"):
     """18개 KR 섹터 중 미국 대응이 있는 16개에 대해, 미국 섹터의 '지금' 국면 + 과거 방향일치율을 결합."""
     from routes.us_sector_rotation import _score_sector_us, SECTOR_ETF, _conn as _us_conn
 
@@ -1641,4 +1633,8 @@ def get_us_leadlag_signals(universe: str = "sp500"):
 
 @router.get("/us-leadlag")
 def get_sector_us_leadlag(universe: str = "sp500"):
-    return get_us_leadlag_signals(universe)
+    return endpoint_swr_cache.get(
+        ("sector_us_leadlag", universe),
+        lambda: _compute_us_leadlag_signals(universe),
+        ttl=1800,
+    )

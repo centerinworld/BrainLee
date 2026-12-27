@@ -1,10 +1,10 @@
 """
 check_financial_integrity.py — 재무제표/현금흐름표 무결점 자동 점검·보완
 
-실행 방법:
-  python3 check_financial_integrity.py              # 전체 점검 + 보완
-  python3 check_financial_integrity.py --report-only # 점검만 (수정 안 함)
-  python3 check_financial_integrity.py --quarters 2  # 최근 N개 분기만 점검
+실행 방법(기본은 읽기 전용):
+  python3 check_financial_integrity.py                       # 점검만
+  python3 check_financial_integrity.py --quarters 2          # 최근 N개 분기만 점검
+  python3 check_financial_integrity.py --apply --approval-ref REF  # 승인된 보완
 
 분기 공시 마감 후 자동 실행 일정 (scheduler.py에서 호출):
   - 사업보고서(Q4/Annual): 4월 7일 05:00
@@ -30,21 +30,50 @@ from typing import Optional
 
 import requests
 from bs4 import BeautifulSoup
+import fin_norm
+import data_write_gate
+from write_protection import safe_collector_update
 
 DB_PATH  = "/Volumes/Realtek_NVME/stock_dashboard/runtime/stock.db"
 LOG_PATH = "/Volumes/Realtek_NVME/stock_dashboard/runtime/logs/financial_integrity.log"
 SLEEP_FNGUIDE = 2.5
 
 os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
+_log_handlers = [logging.StreamHandler(sys.stdout)]
+try:
+    _log_handlers.append(logging.FileHandler(LOG_PATH, encoding="utf-8"))
+except OSError:
+    # Import must remain side-effect-safe in read-only/test checkouts.
+    pass
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s",
-    handlers=[
-        logging.StreamHandler(sys.stdout),
-        logging.FileHandler(LOG_PATH, encoding="utf-8"),
-    ],
+    handlers=_log_handlers,
 )
 logger = logging.getLogger(__name__)
+
+WRITE_COUNTS = {"updated_fields": 0, "protected_fields": 0, "skipped_fields": 0}
+
+
+def _safe_update_matching(conn, table: str, where: str, params: tuple, updates: dict) -> int:
+    """Apply a field update to matching rows through the collector guard."""
+    rows = conn.execute(f"SELECT id FROM {table} WHERE {where}", params).fetchall()
+    updated = 0
+    for row in rows:
+        result = safe_collector_update(conn, table, int(row[0]), updates)
+        updated += int(bool(result.get("updated")))
+        WRITE_COUNTS["updated_fields"] += int(result.get("updated_fields_count", 0))
+        WRITE_COUNTS["protected_fields"] += int(result.get("protected_fields_count", 0))
+        WRITE_COUNTS["skipped_fields"] += int(result.get("skipped_fields_count", 0))
+    return updated
+
+
+def _safe_update_id(conn, table: str, row_id: int, updates: dict) -> dict:
+    result = safe_collector_update(conn, table, row_id, updates)
+    WRITE_COUNTS["updated_fields"] += int(result.get("updated_fields_count", 0))
+    WRITE_COUNTS["protected_fields"] += int(result.get("protected_fields_count", 0))
+    WRITE_COUNTS["skipped_fields"] += int(result.get("skipped_fields_count", 0))
+    return result
 
 try:
     from api_rate_limiter import api_limiter as _rl
@@ -64,15 +93,67 @@ FNGUIDE_CF_Q  = "https://comp.fnguide.com/SVO2/ASP/SVD_Finance.asp?pGB=1&gicode=
 FNGUIDE_BS_Q  = "https://comp.fnguide.com/SVO2/ASP/SVD_Finance.asp?pGB=1&gicode=A{code}&cID=&MenuYn=Y&ReportGB=B&NewMenuID=102&stkGb=701"
 FNGUIDE_IS_Q  = "https://comp.fnguide.com/SVO2/ASP/SVD_Finance.asp?pGB=1&gicode=A{code}&cID=&MenuYn=Y&ReportGB=B&NewMenuID=101&stkGb=701"
 FNGUIDE_CF_A  = "https://comp.fnguide.com/SVO2/ASP/SVD_Finance.asp?pGB=1&gicode=A{code}&cID=&MenuYn=Y&ReportGB=&NewMenuID=103&stkGb=701"
+_FX_CODES: set[str] = set()
+
+def _keep_fnguide_value(code, year, quarter, field, value):
+    """Skip only a confirmed raw-currency duplicate; infrastructure errors keep value."""
+    if str(code) not in _FX_CODES or field not in {"revenue","operating_profit","net_income","total_assets","total_liabilities","total_equity"}:
+        return value
+    try:
+        raw = fin_norm.raw(str(code), int(year), int(quarter), "CFS", field)
+        if raw is not None and abs(float(value) - float(raw)) <= max(1.0, abs(float(raw)) * 0.01):
+            logger.warning("FnGuide FX raw duplicate skipped: %s/%sQ%s/%s", code, year, quarter, field)
+            return None
+    except Exception as exc:
+        logger.warning("FnGuide FX guard error, value kept as collected: %s", exc)
+    return value
 
 
 # ─── DB 유틸 ──────────────────────────────────────────────────────────────────
-def get_conn() -> sqlite3.Connection:
-    conn = connect_primary_db(timeout=120)
+def get_conn(readonly: bool = False) -> sqlite3.Connection:
+    conn = connect_primary_db(timeout=120, readonly=readonly)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
+    if not readonly:
+        conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=60000")
     return conn
+
+
+def preflight_cashflow_gate(conn, years: int = 5) -> tuple[bool, str, int]:
+    """Validate likely delegated-DART CF targets without writing audit rows.
+
+    The delegated batch still gates every row immediately before its own write.
+    This preflight makes a rejection stop the whole entrypoint before any local
+    SQL repair, DART request, or writable connection is opened.
+    """
+    min_year = date.today().year - max(1, int(years))
+    rows = conn.execute("""
+        SELECT id, stock_code, year, quarter, is_annual,
+               COALESCE(report_type, 'CFS') AS report_type, data_source,
+               operating_cf, investing_cf, financing_cf, capex, cash_end, depreciation
+        FROM cash_flow_data
+        WHERE year >= ?
+          AND (operating_cf IS NULL OR investing_cf IS NULL OR financing_cf IS NULL
+               OR capex IS NULL OR depreciation IS NULL)
+        ORDER BY id
+    """, (min_year,)).fetchall()
+    checked = 0
+    for row in rows:
+        payload = {
+            "stock_code": row["stock_code"], "year": row["year"], "quarter": row["quarter"],
+            "is_annual": row["is_annual"], "report_type": row["report_type"],
+            "data_source": row["data_source"] or "dart_integrity_preflight",
+            "operating_cf": row["operating_cf"], "investing_cf": row["investing_cf"],
+            "financing_cf": row["financing_cf"], "capex": row["capex"],
+            "cash_end": row["cash_end"], "depreciation": row["depreciation"],
+        }
+        ok, _fixed, reason = data_write_gate.gate_cashflow_row(
+            conn, payload, write_audit=False,
+        )
+        checked += 1
+        if not ok:
+            return False, reason, checked
+    return True, "OK", checked
 
 
 def _retry_exec(conn, sql, params=()):
@@ -128,10 +209,16 @@ class IntegrityReport:
         self.fixed_dart: int = 0
         self.fixed_fnguide: int = 0
         self.fixed_sql: int = 0
+        self.mode: str = "report-only"
+        self.reason: str | None = None
+        self.gate_checked: int = 0
+        self.db_writes: int = 0
+        self.dart_requests: int = 0
 
     def summary(self) -> str:
+        mode = self.mode if not self.reason else f"{self.mode}:{self.reason}"
         return (
-            f"재무공백={len(self.gaps)}종목, CF공백={len(self.cf_gaps)}종목 | "
+            f"모드={mode}, 재무공백={len(self.gaps)}종목, CF공백={len(self.cf_gaps)}종목 | "
             f"자동수정: DART={self.fixed_dart} FnGuide={self.fixed_fnguide} SQL={self.fixed_sql}"
         )
 
@@ -245,36 +332,22 @@ def refill_financial_from_backup(conn, codes: list[str], quarters: list[tuple[in
     total = 0
     for code in codes:
         for (y, q) in target_qs:
-            cur = _retry_exec(conn, f"""
-                UPDATE financial_data AS f
-                SET
-                    revenue = COALESCE(
-                        CASE WHEN f.revenue IS NULL OR f.revenue = 0 THEN (SELECT b.revenue FROM {bkup} b
-                         WHERE b.stock_code=f.stock_code AND b.year=f.year AND b.quarter=f.quarter AND b.is_annual=f.is_annual) END,
-                        f.revenue
-                    ),
-                    operating_profit = COALESCE(
-                        CASE WHEN f.operating_profit IS NULL OR f.operating_profit = 0 THEN (SELECT b.operating_profit FROM {bkup} b
-                         WHERE b.stock_code=f.stock_code AND b.year=f.year AND b.quarter=f.quarter AND b.is_annual=f.is_annual) END,
-                        f.operating_profit
-                    ),
-                    net_income = COALESCE(
-                        CASE WHEN f.net_income IS NULL OR f.net_income = 0 THEN (SELECT b.net_income FROM {bkup} b
-                         WHERE b.stock_code=f.stock_code AND b.year=f.year AND b.quarter=f.quarter AND b.is_annual=f.is_annual) END,
-                        f.net_income
-                    ),
-                    eps = COALESCE(
-                        CASE WHEN f.eps IS NULL OR f.eps = 0 THEN (SELECT b.eps FROM {bkup} b
-                         WHERE b.stock_code=f.stock_code AND b.year=f.year AND b.quarter=f.quarter AND b.is_annual=f.is_annual) END,
-                        f.eps
-                    )
+            rows = conn.execute(f"""
+                SELECT f.id, f.revenue, f.operating_profit, f.net_income, f.eps,
+                       b.revenue, b.operating_profit, b.net_income, b.eps
+                FROM financial_data f JOIN {bkup} b
+                  ON b.stock_code=f.stock_code AND b.year=f.year
+                 AND b.quarter=f.quarter AND b.is_annual=f.is_annual
+                 AND COALESCE(b.report_type,'CFS')=COALESCE(f.report_type,'CFS')
                 WHERE f.stock_code=? AND f.year=? AND f.quarter=? AND f.is_annual=0
-                  AND EXISTS (
-                    SELECT 1 FROM {bkup} b
-                    WHERE b.stock_code=f.stock_code AND b.year=f.year AND b.quarter=f.quarter AND b.is_annual=0
-                  )
-            """, (code, y, q))
-            total += cur.rowcount
+            """, (code, y, q)).fetchall()
+            for row in rows:
+                updates = {}
+                for idx, field in enumerate(("revenue", "operating_profit", "net_income", "eps"), start=1):
+                    if row[idx] in (None, 0) and row[idx + 4] is not None:
+                        updates[field] = row[idx + 4]
+                if updates:
+                    total += int(bool(_safe_update_id(conn, "financial_data", row[0], updates).get("updated")))
 
     conn.commit()
     logger.info(f"[백업복원] 테이블={bkup}, 업데이트={total}건")
@@ -284,7 +357,7 @@ def refill_financial_from_backup(conn, codes: list[str], quarters: list[tuple[in
 def derive_quarterly_from_cumulative(conn, codes: list[str], quarters: list[tuple[int, int]]) -> int:
     """
     분기값 보정:
-    - Q4(분기) = 같은연도 연간(quarter=0,is_annual=1)
+    - Q4(분기) = 같은연도 연간(quarter=4,is_annual=1)
     - Q2(분기) = 반기(quarter=2,is_annual=1) - Q1(분기)
     - Q3(분기) = 3Q누적(quarter=3,is_annual=1) - 반기(quarter=2,is_annual=1)
     """
@@ -298,50 +371,58 @@ def derive_quarterly_from_cumulative(conn, codes: list[str], quarters: list[tupl
         for y in years:
             # Q4 분기값을 연간값으로 보정
             if (y, 4) in target_qs:
-                cur = _retry_exec(conn, """
-                    UPDATE financial_data AS q4
-                    SET revenue = COALESCE(q4.revenue, (SELECT a.revenue FROM financial_data a WHERE a.stock_code=q4.stock_code AND a.year=q4.year AND a.quarter=0 AND a.is_annual=1)),
-                        operating_profit = COALESCE(q4.operating_profit, (SELECT a.operating_profit FROM financial_data a WHERE a.stock_code=q4.stock_code AND a.year=q4.year AND a.quarter=0 AND a.is_annual=1)),
-                        net_income = COALESCE(q4.net_income, (SELECT a.net_income FROM financial_data a WHERE a.stock_code=q4.stock_code AND a.year=q4.year AND a.quarter=0 AND a.is_annual=1)),
-                        eps = COALESCE(q4.eps, (SELECT a.eps FROM financial_data a WHERE a.stock_code=q4.stock_code AND a.year=q4.year AND a.quarter=0 AND a.is_annual=1))
-                    WHERE q4.stock_code=? AND q4.year=? AND q4.quarter=4 AND q4.is_annual=0
-                      AND EXISTS (SELECT 1 FROM financial_data a WHERE a.stock_code=q4.stock_code AND a.year=q4.year AND a.quarter=0 AND a.is_annual=1)
-                """, (code, y))
-                total += cur.rowcount
+                rows = conn.execute("""
+                    SELECT q.id,q.revenue,q.operating_profit,q.net_income,q.eps,
+                           a.revenue,a.operating_profit,a.net_income,a.eps
+                    FROM financial_data q JOIN financial_data a
+                      ON a.id = (SELECT aa.id FROM financial_data aa
+                                 WHERE aa.stock_code=q.stock_code AND aa.year=q.year
+                                   AND aa.quarter IN (4,0) AND aa.is_annual=1
+                                   AND COALESCE(aa.report_type,'CFS')=COALESCE(q.report_type,'CFS')
+                                 ORDER BY CASE WHEN aa.quarter=4 THEN 0 ELSE 1 END LIMIT 1)
+                    WHERE q.stock_code=? AND q.year=? AND q.quarter=4 AND q.is_annual=0
+                """, (code, y)).fetchall()
+                for row in rows:
+                    updates = {f: row[i + 4] for i, f in enumerate(("revenue", "operating_profit", "net_income", "eps"), 1)
+                               if row[i] is None and row[i + 4] is not None}
+                    if updates:
+                        total += int(bool(_safe_update_id(conn, "financial_data", row[0], updates).get("updated")))
 
             # Q2 = 반기 - Q1 (net_income / revenue / operating_profit)
             if (y, 2) in target_qs:
-                cur = _retry_exec(conn, """
-                    UPDATE financial_data AS q2
-                    SET revenue = COALESCE(q2.revenue, (SELECT h.revenue - q1.revenue FROM financial_data h JOIN financial_data q1
-                       ON q1.stock_code=h.stock_code AND q1.year=h.year AND q1.quarter=1 AND q1.is_annual=0
-                       WHERE h.stock_code=q2.stock_code AND h.year=q2.year AND h.quarter=2 AND h.is_annual=1)),
-                        operating_profit = COALESCE(q2.operating_profit, (SELECT h.operating_profit - q1.operating_profit FROM financial_data h JOIN financial_data q1
-                       ON q1.stock_code=h.stock_code AND q1.year=h.year AND q1.quarter=1 AND q1.is_annual=0
-                       WHERE h.stock_code=q2.stock_code AND h.year=q2.year AND h.quarter=2 AND h.is_annual=1)),
-                        net_income = COALESCE(q2.net_income, (SELECT h.net_income - q1.net_income FROM financial_data h JOIN financial_data q1
-                       ON q1.stock_code=h.stock_code AND q1.year=h.year AND q1.quarter=1 AND q1.is_annual=0
-                       WHERE h.stock_code=q2.stock_code AND h.year=q2.year AND h.quarter=2 AND h.is_annual=1))
-                    WHERE q2.stock_code=? AND q2.year=? AND q2.quarter=2 AND q2.is_annual=0
-                """, (code, y))
-                total += cur.rowcount
+                rows = conn.execute("""
+                    SELECT q.id,q.revenue,q.operating_profit,q.net_income,
+                           h.revenue-q1.revenue,h.operating_profit-q1.operating_profit,h.net_income-q1.net_income
+                    FROM financial_data q
+                    JOIN financial_data h ON h.stock_code=q.stock_code AND h.year=q.year AND h.quarter=2 AND h.is_annual=1
+                      AND COALESCE(h.report_type,'CFS')=COALESCE(q.report_type,'CFS')
+                    JOIN financial_data q1 ON q1.stock_code=h.stock_code AND q1.year=h.year AND q1.quarter=1 AND q1.is_annual=0
+                      AND COALESCE(q1.report_type,'CFS')=COALESCE(q.report_type,'CFS')
+                    WHERE q.stock_code=? AND q.year=? AND q.quarter=2 AND q.is_annual=0
+                """, (code, y)).fetchall()
+                for row in rows:
+                    updates = {f: row[i + 3] for i, f in enumerate(("revenue", "operating_profit", "net_income"), 1)
+                               if row[i] is None and row[i + 3] is not None}
+                    if updates:
+                        total += int(bool(_safe_update_id(conn, "financial_data", row[0], updates).get("updated")))
 
             # Q3 = 3Q누적 - 반기
             if (y, 3) in target_qs:
-                cur = _retry_exec(conn, """
-                    UPDATE financial_data AS q3
-                    SET revenue = COALESCE(q3.revenue, (SELECT c3.revenue - h.revenue FROM financial_data c3 JOIN financial_data h
-                       ON h.stock_code=c3.stock_code AND h.year=c3.year AND h.quarter=2 AND h.is_annual=1
-                       WHERE c3.stock_code=q3.stock_code AND c3.year=q3.year AND c3.quarter=3 AND c3.is_annual=1)),
-                        operating_profit = COALESCE(q3.operating_profit, (SELECT c3.operating_profit - h.operating_profit FROM financial_data c3 JOIN financial_data h
-                       ON h.stock_code=c3.stock_code AND h.year=c3.year AND h.quarter=2 AND h.is_annual=1
-                       WHERE c3.stock_code=q3.stock_code AND c3.year=q3.year AND c3.quarter=3 AND c3.is_annual=1)),
-                        net_income = COALESCE(q3.net_income, (SELECT c3.net_income - h.net_income FROM financial_data c3 JOIN financial_data h
-                       ON h.stock_code=c3.stock_code AND h.year=c3.year AND h.quarter=2 AND h.is_annual=1
-                       WHERE c3.stock_code=q3.stock_code AND c3.year=q3.year AND c3.quarter=3 AND c3.is_annual=1))
-                    WHERE q3.stock_code=? AND q3.year=? AND q3.quarter=3 AND q3.is_annual=0
-                """, (code, y))
-                total += cur.rowcount
+                rows = conn.execute("""
+                    SELECT q.id,q.revenue,q.operating_profit,q.net_income,
+                           c3.revenue-h.revenue,c3.operating_profit-h.operating_profit,c3.net_income-h.net_income
+                    FROM financial_data q
+                    JOIN financial_data c3 ON c3.stock_code=q.stock_code AND c3.year=q.year AND c3.quarter=3 AND c3.is_annual=1
+                      AND COALESCE(c3.report_type,'CFS')=COALESCE(q.report_type,'CFS')
+                    JOIN financial_data h ON h.stock_code=c3.stock_code AND h.year=c3.year AND h.quarter=2 AND h.is_annual=1
+                      AND COALESCE(h.report_type,'CFS')=COALESCE(q.report_type,'CFS')
+                    WHERE q.stock_code=? AND q.year=? AND q.quarter=3 AND q.is_annual=0
+                """, (code, y)).fetchall()
+                for row in rows:
+                    updates = {f: row[i + 3] for i, f in enumerate(("revenue", "operating_profit", "net_income"), 1)
+                               if row[i] is None and row[i + 3] is not None}
+                    if updates:
+                        total += int(bool(_safe_update_id(conn, "financial_data", row[0], updates).get("updated")))
 
     conn.commit()
     logger.info(f"[누적파생복원] 업데이트={total}건")
@@ -354,56 +435,49 @@ def sql_fix_derived(conn) -> int:
     total = 0
 
     # equity 파생 (NULL or 명백 오류)
-    cur = _retry_exec(conn, """
-        UPDATE financial_data
-        SET total_equity = total_assets - total_liabilities
+    rows = conn.execute("""
+        SELECT id,total_assets,total_liabilities,total_equity FROM financial_data
         WHERE total_assets IS NOT NULL AND total_liabilities IS NOT NULL
-          AND (total_assets - total_liabilities) > 0
-          AND (total_equity IS NULL OR
-               total_equity < (total_assets - total_liabilities) * 0.1)
-    """)
-    total += cur.rowcount
+          AND (total_assets-total_liabilities)>0
+          AND (total_equity IS NULL OR total_equity < (total_assets-total_liabilities)*0.1)
+    """).fetchall()
+    for row in rows:
+        total += int(bool(_safe_update_id(conn, "financial_data", row[0], {"total_equity": row[1] - row[2]}).get("updated")))
 
     # Q4 balance sheet → 연간에서 복사
-    cur = _retry_exec(conn, """
-        UPDATE financial_data AS q
-        SET total_assets = (SELECT a.total_assets FROM financial_data a
-                            WHERE a.stock_code=q.stock_code AND a.year=q.year AND a.is_annual=1 LIMIT 1),
-            total_liabilities = (SELECT a.total_liabilities FROM financial_data a
-                            WHERE a.stock_code=q.stock_code AND a.year=q.year AND a.is_annual=1 LIMIT 1),
-            total_equity = (SELECT a.total_equity FROM financial_data a
-                            WHERE a.stock_code=q.stock_code AND a.year=q.year AND a.is_annual=1 LIMIT 1),
-            capital_stock = (SELECT a.capital_stock FROM financial_data a
-                            WHERE a.stock_code=q.stock_code AND a.year=q.year AND a.is_annual=1 LIMIT 1)
-        WHERE q.is_annual = 0 AND q.quarter = 4 AND q.total_assets IS NULL
-          AND EXISTS (SELECT 1 FROM financial_data a
-                      WHERE a.stock_code=q.stock_code AND a.year=q.year
-                        AND a.is_annual=1 AND a.total_assets IS NOT NULL)
-    """)
-    total += cur.rowcount
+    rows = conn.execute("""
+        SELECT q.id,a.total_assets,a.total_liabilities,a.total_equity,a.capital_stock
+        FROM financial_data q JOIN financial_data a
+          ON a.stock_code=q.stock_code AND a.year=q.year AND a.is_annual=1
+         AND COALESCE(a.report_type,'CFS')=COALESCE(q.report_type,'CFS')
+        WHERE q.is_annual=0 AND q.quarter=4 AND q.total_assets IS NULL
+          AND a.total_assets IS NOT NULL
+    """).fetchall()
+    for row in rows:
+        updates = {f: row[i + 1] for i, f in enumerate(("total_assets", "total_liabilities", "total_equity", "capital_stock"))
+                   if row[i + 1] is not None}
+        if updates:
+            total += int(bool(_safe_update_id(conn, "financial_data", row[0], updates).get("updated")))
 
     # ROE 재계산
-    cur = _retry_exec(conn, """
-        UPDATE financial_data
-        SET roe = ROUND(net_income * 100.0 / total_equity, 2)
+    rows = conn.execute("""
+        SELECT id,net_income,total_equity FROM financial_data
         WHERE net_income IS NOT NULL AND total_equity IS NOT NULL AND total_equity != 0
-          AND (roe IS NULL OR ABS(roe - net_income * 100.0 / total_equity) > 1)
-    """)
-    total += cur.rowcount
+          AND (roe IS NULL OR ABS(roe-net_income*100.0/total_equity)>1)
+    """).fetchall()
+    for row in rows:
+        total += int(bool(_safe_update_id(conn, "financial_data", row[0], {"roe": round(row[1] * 100.0 / row[2], 2)}).get("updated")))
 
     # BPS 재계산
-    cur = _retry_exec(conn, """
-        UPDATE financial_data
-        SET bps = ROUND(financial_data.total_equity / su.shares_issued, 0)
-        FROM (SELECT stock_code, shares_issued FROM stock_universe
-              WHERE shares_issued IS NOT NULL AND shares_issued > 0) su
-        WHERE financial_data.stock_code = su.stock_code
-          AND financial_data.total_equity IS NOT NULL AND financial_data.total_equity > 0
-          AND (financial_data.bps IS NULL OR
-               ABS(financial_data.bps - financial_data.total_equity / su.shares_issued)
-               > financial_data.total_equity / su.shares_issued * 0.5)
-    """)
-    total += cur.rowcount
+    rows = conn.execute("""
+        SELECT f.id,f.total_equity,su.shares_issued FROM financial_data f
+        JOIN stock_universe su ON su.stock_code=f.stock_code
+        WHERE su.shares_issued IS NOT NULL AND su.shares_issued>0
+          AND f.total_equity IS NOT NULL AND f.total_equity>0
+          AND (f.bps IS NULL OR ABS(f.bps-f.total_equity/su.shares_issued)>f.total_equity/su.shares_issued*0.5)
+    """).fetchall()
+    for row in rows:
+        total += int(bool(_safe_update_id(conn, "financial_data", row[0], {"bps": round(row[1] / row[2])}).get("updated")))
 
     conn.commit()
     return total
@@ -588,12 +662,22 @@ def _extract_annual(soup, mult: float, keywords: dict) -> dict:
 
 
 # ─── FnGuide 보완 ────────────────────────────────────────────────────────────
-def fnguide_fill_financial(codes: list[str], quarters: list[tuple[int, int]]) -> int:
-    """FnGuide 분기 IS+BS로 financial_data 공백 채우기."""
+def fnguide_fill_financial(codes: list[str], quarters: list[tuple[int, int]], *,
+                           apply: bool = False, approval_ref: str | None = None) -> int:
+    """FnGuide 분기 IS+BS로 financial_data 공백 채우기 (apply+approval_ref 없으면 쓰기 안 함)."""
     if not codes:
+        return 0
+    if not apply or not str(approval_ref or "").strip():
+        logger.warning("FnGuide fill skipped: apply=True and approval_ref required")
         return 0
 
     conn = get_conn()
+    global _FX_CODES
+    try:
+        _FX_CODES = {str(r[0]) for r in conn.execute("SELECT stock_code FROM stock_collection_config WHERE config_key='fs_quirk:reporting_currency'").fetchall()}
+    except Exception as exc:
+        _FX_CODES = set()
+        logger.warning("FnGuide FX code cache unavailable; continuing: %s", exc)
     total_updated = 0
     target_qs = set(quarters)
 
@@ -614,16 +698,27 @@ def fnguide_fill_financial(codes: list[str], quarters: list[tuple[int, int]]) ->
                 if (y, q) not in target_qs:
                     continue
                 for col, val in vals.items():
+                    val = _keep_fnguide_value(code, y, q, col, val)
+                    if val is None:
+                        continue
+                    if data_write_gate.fnguide_gate_enabled():
+                        meta = conn.execute("SELECT report_type, is_annual FROM financial_data WHERE stock_code=? AND year=? AND quarter=? AND is_annual=0 LIMIT 1", (code, y, q)).fetchone()
+                        ok, _, reason = data_write_gate.gate_financial_row(conn, {
+                            "stock_code": code, "year": y, "quarter": q, "is_annual": meta[1] if meta else 0,
+                            "report_type": meta[0] if meta else "CFS", "data_source": "fnguide", col: val}, enforce_fnguide=True)
+                        if not ok:
+                            data_write_gate.record_fnguide_reject("check_financial_integrity.py", {"stock_code": code, "year": y, "quarter": q, "report_type": meta[0] if meta else "CFS", col: val}, col, None, reason)
+                            logger.warning("FnGuide gate rejected %s/%sQ%s/%s: %s", code, y, q, col, reason)
+                            continue
                     needs_fix_cond = f"{col} IS NULL"
                     if col in ("net_income", "eps"):
                         # 과거 수집에서 0 오염된 값도 FnGuide 값으로 복구
                         needs_fix_cond = f"({col} IS NULL OR {col} = 0)"
-                    cur = _retry_exec(conn, f"""
-                        UPDATE financial_data SET {col} = ?
-                        WHERE stock_code=? AND year=? AND quarter=? AND is_annual=0
-                          AND {needs_fix_cond}
-                    """, (val, code, y, q))
-                    updated += cur.rowcount
+                    updated += _safe_update_matching(
+                        conn, "financial_data",
+                        f"stock_code=? AND year=? AND quarter=? AND is_annual=0 AND {needs_fix_cond}",
+                        (code, y, q), {col: val},
+                    )
 
         # 분기 BS  (rate limit은 _fetch_soup 내 api_rate_limiter가 처리)
         soup_bs = _fetch_soup(FNGUIDE_BS_Q.format(code=code))
@@ -634,12 +729,14 @@ def fnguide_fill_financial(codes: list[str], quarters: list[tuple[int, int]]) ->
                 if (y, q) not in target_qs:
                     continue
                 for col, val in vals.items():
-                    cur = _retry_exec(conn, f"""
-                        UPDATE financial_data SET {col} = ?
-                        WHERE stock_code=? AND year=? AND quarter=? AND is_annual=0
-                          AND {col} IS NULL
-                    """, (val, code, y, q))
-                    updated += cur.rowcount
+                    val = _keep_fnguide_value(code, y, q, col, val)
+                    if val is None:
+                        continue
+                    updated += _safe_update_matching(
+                        conn, "financial_data",
+                        f"stock_code=? AND year=? AND quarter=? AND is_annual=0 AND {col} IS NULL",
+                        (code, y, q), {col: val},
+                    )
 
         if updated:
             conn.commit()
@@ -653,74 +750,16 @@ def fnguide_fill_financial(codes: list[str], quarters: list[tuple[int, int]]) ->
 
 
 def fnguide_fill_cashflow(codes: list[str]) -> int:
-    """FnGuide 분기 CF로 cash_flow_data.depreciation 채우기."""
-    if not codes:
-        return 0
+    """FnGuide 분기 CF로 cash_flow_data.depreciation 채우기.
 
-    conn = get_conn()
-    total_updated = 0
-
-    CF_KW = {
-        "영업활동현금흐름": "operating_cf",
-        "투자활동현금흐름": "investing_cf",
-        "재무활동현금흐름": "financing_cf",
-        "감가상각비":        "depreciation",
-        "유형자산상각비":    "depreciation",
-        "설비투자(CapEx)":   "capex",
-        "CAPEX":             "capex",
-        "기말현금":          "cash_end",
-    }
-
-    for idx, code in enumerate(codes):
-        soup = _fetch_soup(FNGUIDE_CF_Q.format(code=code))
-        if not soup:
-            continue
-
-        mult = _parse_unit(soup)
-        data = _extract_quarterly(soup, mult, CF_KW)
-
-        updated = 0
-        for (y, q), vals in data.items():
-            for col, val in vals.items():
-                if col == "depreciation" and val <= 0:
-                    continue
-                existing = conn.execute(
-                    "SELECT id FROM cash_flow_data WHERE stock_code=? AND year=? AND quarter=? AND is_annual=0",
-                    (code, y, q)
-                ).fetchone()
-                if existing:
-                    cur = _retry_exec(conn, f"""
-                        UPDATE cash_flow_data SET {col} = ?
-                        WHERE stock_code=? AND year=? AND quarter=? AND is_annual=0
-                          AND {col} IS NULL
-                    """, (val, code, y, q))
-                    updated += cur.rowcount
-                else:
-                    # 행이 없으면 insert
-                    try:
-                        _retry_exec(conn, """
-                            INSERT OR IGNORE INTO cash_flow_data
-                            (stock_code, year, quarter, is_annual, created_at)
-                            VALUES (?, ?, ?, 0, datetime('now'))
-                        """, (code, y, q))
-                        _retry_exec(conn, f"""
-                            UPDATE cash_flow_data SET {col} = ?
-                            WHERE stock_code=? AND year=? AND quarter=? AND is_annual=0
-                        """, (val, code, y, q))
-                        updated += 1
-                    except Exception:
-                        pass
-
-        if updated:
-            conn.commit()
-            total_updated += updated
-            logger.info(f"[FnGuide CF] {idx+1}/{len(codes)} {code}: {updated}행 업데이트")
-        elif idx % 30 == 0:
-            logger.info(f"[FnGuide CF] {idx+1}/{len(codes)} {code}: 추가 없음")
-        # rate limit은 _fetch_soup 내 api_rate_limiter가 처리
-
-    conn.close()
-    return total_updated
+    2026-11-14 비활성화: 호출처가 없고, 이 함수는 data_write_gate·write_protection 없이
+    cash_flow_data를 직접 INSERT/UPDATE하며(행이 없을 때는 NULL 조건도 없이 덮어씀) 외화 종목도 거르지 않는다.
+    FnGuide 현금흐름 반영은 게이트가 적용된 collectors/fnguide_financial_collector.py 경로만 사용한다.
+    """
+    raise RuntimeError(
+        "fnguide_fill_cashflow는 게이트·보호표식 검사가 없어 비활성화됨: "
+        "collectors/fnguide_financial_collector.py(FNGUIDE_WRITE_GATE=1)를 사용하세요"
+    )
 
 
 def fnguide_fill_depreciation_annual(max_stocks: int = 9999) -> int:
@@ -784,12 +823,23 @@ def send_telegram_report(report: IntegrityReport, trigger: str = "자동"):
 
 # ─── 메인 실행 ────────────────────────────────────────────────────────────────
 def run_integrity_check(
-    report_only: bool = False,
+    report_only: bool = True,
     n_quarters: int = 8,
     trigger: str = "수동",
+    *,
+    apply: bool = False,
+    approval_ref: str | None = None,
 ) -> IntegrityReport:
     report = IntegrityReport()
-    conn = get_conn()
+    write_mode = bool(apply)
+    report.mode = "apply" if write_mode else "report-only"
+    if write_mode and report_only:
+        report.reason = "APPLY_AND_REPORT_ONLY_CONFLICT"
+        return report
+    if write_mode and not str(approval_ref or "").strip():
+        report.reason = "APPROVAL_REQUIRED"
+        return report
+    conn = get_conn(readonly=True)
 
     qs = recent_quarters(n_quarters)
     logger.info(f"[무결점] 점검 시작 | 최근 {n_quarters}분기: {qs[0]}~{qs[-1]} | report_only={report_only}")
@@ -819,9 +869,27 @@ def run_integrity_check(
 
     conn.close()
 
-    if report_only:
-        logger.info("[무결점] report_only 모드 — 수정 생략")
+    if not write_mode:
+        logger.info("[무결점] report-only 모드 — 수정 생략")
         return report
+
+    # Authorization and CF preflight happen before any writable connection,
+    # local repair SQL, delegated DART request, or backup operation.
+    auth_conn = get_conn(readonly=True)
+    try:
+        ok, reason = data_write_gate.authorize_cashflow_apply(
+            auth_conn, path=__file__, apply=True, approval_ref=approval_ref,
+        )
+        if not ok:
+            report.reason = reason
+            return report
+        ok, reason, checked = preflight_cashflow_gate(auth_conn, years=5)
+        report.gate_checked = checked
+        if not ok:
+            report.reason = reason
+            return report
+    finally:
+        auth_conn.close()
 
     # ── 2. SQL 즉시 수정 (파생값) ─────────────────────────────────────────────
     logger.info("[무결점] Step 2: SQL 즉시 수정 (equity 파생, ROE, BPS)")
@@ -829,6 +897,7 @@ def run_integrity_check(
     sql_fixed = sql_fix_derived(conn2)
     conn2.close()
     report.fixed_sql = sql_fixed
+    report.db_writes += int(sql_fixed)
     logger.info(f"[무결점] SQL 수정: {sql_fixed}건")
 
     # ── 3. DART 재수집 (data_source='fnguide' 아닌 종목만) ───────────────────
@@ -846,15 +915,18 @@ def run_integrity_check(
         logger.info(f"[무결점] DART 대상: {len(dart_targets)}종목 (fnguide 보유 {len(gap_stocks)-len(dart_targets)}종목 제외)")
         dart_fixed = dart_refill_stocks(dart_targets[:100])
         report.fixed_dart = dart_fixed
+        report.dart_requests += len(dart_targets[:100])
         logger.info(f"[무결점] DART 재수집: {dart_fixed}종목 완료")
 
     # DART 현금흐름표 fill-missing
     logger.info("[무결점] Step 3b: DART 현금흐름표 fill-missing")
     dart_refill_cashflow(years=5)
+    report.dart_requests += 1
 
     # DART 현금흐름표 depreciation refill
     logger.info("[무결점] Step 3c: DART 감가상각비 refill-depr")
     dart_refill_cashflow_depr()
+    report.dart_requests += 1
 
     # ── 4. SQL 재점검 후 백업/누적 파생 보완 ───────────────────────────────────
     logger.info("[무결점] Step 4: 재점검 후 백업/누적 파생 보완 (FnGuide 보호됨 — NULL만 채움)")
@@ -878,6 +950,7 @@ def run_integrity_check(
         derived_fixed = derive_quarterly_from_cumulative(conn4a, remaining_stocks[:200], qs)
         conn4a.close()
         report.fixed_sql += (bkup_fixed + derived_fixed)
+        report.db_writes += (bkup_fixed + derived_fixed)
         logger.info(f"[백업/누적파생] 보완: backup={bkup_fixed}, derived={derived_fixed}")
 
     # CF는 DART 재수집 재실행 (외부 스크래핑 우회)
@@ -885,12 +958,15 @@ def run_integrity_check(
         logger.info("[무결점] Step 4b: DART 현금흐름 재보완")
         dart_refill_cashflow(years=5)
         dart_refill_cashflow_depr()
+        report.dart_requests += 2
 
     # ── 5. 최종 SQL 재정비 ────────────────────────────────────────────────────
     logger.info("[무결점] Step 5: 최종 SQL 재정비")
     conn4 = get_conn()
-    sql_fix_derived(conn4)
+    final_sql_fixed = sql_fix_derived(conn4)
     conn4.close()
+    report.fixed_sql += final_sql_fixed
+    report.db_writes += int(final_sql_fixed)
 
     # ── 6. 최종 리포트 ────────────────────────────────────────────────────────
     conn5 = get_conn()
@@ -909,16 +985,33 @@ def run_integrity_check(
     return report
 
 
-if __name__ == "__main__":
-    ap = argparse.ArgumentParser(description="재무 무결점 점검·보완")
-    ap.add_argument("--report-only", action="store_true", help="점검만 (수정 안 함)")
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="재무 무결점 점검·보완 (읽기 전용 기본)")
+    ap.add_argument("--report-only", action="store_true", help="점검만 (기본값)")
+    ap.add_argument("--apply", action="store_true", help="승인된 보완 실행")
+    ap.add_argument("--approval-ref", default="", help="별도 승인 참조")
     ap.add_argument("--quarters", type=int, default=8, help="점검할 최근 분기 수")
     ap.add_argument("--trigger", default="수동", help="실행 트리거 이름 (Telegram 표시용)")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
+    if args.apply and args.report_only:
+        print("REFUSED: --apply and --report-only are mutually exclusive")
+        return 2
+    if args.apply and not args.approval_ref.strip():
+        print("REFUSED: --apply requires --approval-ref")
+        return 2
 
     report = run_integrity_check(
-        report_only=args.report_only,
+        report_only=not args.apply,
         n_quarters=args.quarters,
         trigger=args.trigger,
+        apply=args.apply,
+        approval_ref=args.approval_ref,
     )
     print(f"\n결과: {report.summary()}")
+    if report.reason:
+        return 3
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

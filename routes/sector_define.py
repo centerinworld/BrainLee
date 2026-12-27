@@ -5,11 +5,17 @@ import pandas as pd
 from typing import List, Optional, Dict
 from pydantic import BaseModel
 import logging
+import threading
 from datetime import datetime, timedelta
 from fastapi import APIRouter, BackgroundTasks, HTTPException
 from fastapi.responses import JSONResponse
 
 router = APIRouter()
+
+_SECTOR_POSTS_TABLE_READY = False
+_SECTOR_POSTS_TABLE_LOCK = threading.Lock()
+_SECTOR_STOCKS_TABLE_READY = False
+_SECTOR_STOCKS_TABLE_LOCK = threading.Lock()
 
 logger = logging.getLogger(__name__)
 BASE_DIR = "/Volumes/Realtek_NVME/stock_dashboard/runtime"
@@ -61,12 +67,32 @@ def get_db_conn():
     conn.row_factory = sqlite3.Row
     return conn
 
+
+def _ensure_sector_posts_table(conn):
+    global _SECTOR_POSTS_TABLE_READY
+    if not _SECTOR_POSTS_TABLE_READY:
+        with _SECTOR_POSTS_TABLE_LOCK:
+            if not _SECTOR_POSTS_TABLE_READY:
+                conn.execute("CREATE TABLE IF NOT EXISTS sector_posts (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, blog_url TEXT NOT NULL, post_date TEXT NOT NULL, ai_summary TEXT, telegram_sent INTEGER DEFAULT 0, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
+                conn.commit()
+                _SECTOR_POSTS_TABLE_READY = True
+
+
+def _ensure_sector_stocks_table(conn):
+    global _SECTOR_STOCKS_TABLE_READY
+    if not _SECTOR_STOCKS_TABLE_READY:
+        with _SECTOR_STOCKS_TABLE_LOCK:
+            if not _SECTOR_STOCKS_TABLE_READY:
+                conn.execute("CREATE TABLE IF NOT EXISTS sector_stocks (id INTEGER PRIMARY KEY AUTOINCREMENT, post_id INTEGER, category TEXT, stock_name TEXT, stock_code TEXT, ref_price REAL, memo TEXT, FOREIGN KEY(post_id) REFERENCES sector_posts(id))")
+                conn.commit()
+                _SECTOR_STOCKS_TABLE_READY = True
+
 @router.get("/posts")
 def get_posts():
     conn = get_db_conn()
     try:
         # 테이블 존재 여부 확인 및 자동 생성
-        conn.execute("CREATE TABLE IF NOT EXISTS sector_posts (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, blog_url TEXT NOT NULL, post_date TEXT NOT NULL, ai_summary TEXT, telegram_sent INTEGER DEFAULT 0, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
+        _ensure_sector_posts_table(conn)
         rows = conn.execute("SELECT * FROM sector_posts ORDER BY post_date DESC, id DESC").fetchall()
         return [dict(r) for r in rows]
     except Exception as e:
@@ -80,7 +106,7 @@ def get_post_detail(post_id: int):
     conn = get_db_conn()
     try:
         # 테이블 존재 여부 확인 및 자동 생성
-        conn.execute("CREATE TABLE IF NOT EXISTS sector_stocks (id INTEGER PRIMARY KEY AUTOINCREMENT, post_id INTEGER, category TEXT, stock_name TEXT, stock_code TEXT, ref_price REAL, memo TEXT, FOREIGN KEY(post_id) REFERENCES sector_posts(id))")
+        _ensure_sector_stocks_table(conn)
         
         post = conn.execute("SELECT * FROM sector_posts WHERE id=?", (post_id,)).fetchone()
         if not post:
@@ -268,14 +294,14 @@ def get_special_filtered_stocks(
             FROM financial_data
             WHERE stock_code IN ({','.join(['?']*len(codes))}) AND is_annual = 0 AND quarter > 0
               AND NOT (report_type='OFS' AND quarter=4 AND data_source LIKE 'dart_ofs_backfill%')
-            ORDER BY year DESC, quarter DESC
+            ORDER BY year DESC, quarter DESC, CASE report_type WHEN 'CFS' THEN 0 ELSE 1 END
         """, conn_stock, params=codes)
 
         cash_flows = pd.read_sql_query(f"""
             SELECT stock_code, year, quarter, depreciation
             FROM cash_flow_data
             WHERE stock_code IN ({','.join(['?']*len(codes))}) AND is_annual = 0 AND quarter > 0
-            ORDER BY year DESC, quarter DESC
+            ORDER BY year DESC, quarter DESC, CASE report_type WHEN 'CFS' THEN 0 ELSE 1 END
         """, conn_stock, params=codes)
 
         # 고용 데이터

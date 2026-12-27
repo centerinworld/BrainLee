@@ -3,10 +3,10 @@ import models, schemas
 from config import IS_POSTGRES
 from db_utils import connect_stock_db
 from data_write_gate import (
-    ensure_canonical_schema,
     gate_financial_row,
     upsert_canonical_financial,
 )
+from write_protection import safe_update
 
 if IS_POSTGRES:
     from sqlalchemy.dialects.postgresql import insert
@@ -51,13 +51,23 @@ def bulk_insert_price_history(db: Session, price_ingest: schemas.PriceIngest):
     """
     from datetime import date as date_type
     from sqlalchemy import text
+    from weekend_write_guard import keep_price_row
     today     = date_type.today()
     today_str = today.isoformat()   # "2026-03-24"
+
+    # SQLAlchemy Core bypasses db_compat.PostgresCompatCursor, so the shared
+    # calendar-weekend rule must also be applied here.  This is the writer used
+    # by /api/ingest/market-price, _realtime_fetch_macro and every scheduler
+    # collector that posts macro prices.
+    prices = [p for p in price_ingest.prices
+              if keep_price_row(price_ingest.stock_code, p.date)]
+    if not prices:
+        return
 
     today_rows = []
     past_rows  = []
 
-    for p in price_ingest.prices:
+    for p in prices:
         # datetime → 'YYYY-MM-DD' 문자열 변환 (DB 날짜 형식 통일)
         _d = p.date
         _date_str = _d.strftime('%Y-%m-%d') if hasattr(_d, 'strftime') else str(_d)[:10]
@@ -152,6 +162,10 @@ def bulk_insert_price_history(db: Session, price_ingest: schemas.PriceIngest):
     db.commit()
 
 
+class InsertOnlyConflict(RuntimeError):
+    """The requested financial business key already exists."""
+
+
 def upsert_financial_data(db: Session, financial: schemas.FinancialIngest):
     """
     재무 데이터를 삽입하거나 이미 존재하면 업데이트합니다.
@@ -173,10 +187,22 @@ def upsert_financial_data(db: Session, financial: schemas.FinancialIngest):
     }
 
     if db_financial:
+        if getattr(financial, "insert_only", False):
+            # Do this check inside the production write path.  The caller's
+            # preflight is advisory only and is not safe against a concurrent
+            # writer.  Most importantly, do not enter the update loop below.
+            raise InsertOnlyConflict(
+                "financial_data business key already exists: "
+                f"{financial.stock_code}/{financial.year}Q{financial.quarter}/"
+                f"{financial.is_annual}/{report_type}"
+            )
         # FnGuide 레코드 보호: data_source='fnguide'인 레코드는 NULL/0 컬럼만 채움
         # (DART 재수집이 FnGuide 데이터를 덮어쓰는 것을 방지)
         is_fnguide = getattr(db_financial, 'data_source', None) == 'fnguide'
 
+        protected_row = db_financial.data_source and __import__('write_protection').protected({"data_source": db_financial.data_source})
+        if protected_row:
+            safe_fields = {k: v for k, v in safe_fields.items() if k == 'data_source'}
         for key, value in safe_fields.items():
             if key == 'data_source':
                 continue  # data_source는 fnguide_financial_collector가 직접 관리
@@ -190,6 +216,15 @@ def upsert_financial_data(db: Session, financial: schemas.FinancialIngest):
             # 기존 값이 유효한데 새 값이 0이면 덮어쓰지 않음
             if value == 0 and existing not in (None, 0, 0.0):
                 continue
+            # Keep the ORM transaction while routing field-level updates through
+            # the common guard; canonical sync below remains unchanged.
+            if getattr(db_financial, "id", None):
+                guard_result = safe_update(db.connection(), "financial_data", db_financial.id, {key: value}, collector=True)
+                # SQLAlchemy's identity map must reflect the guarded write.
+                # The previous unconditional setattr reintroduced the exact
+                # approved-cell overwrite that safe_update had rejected.
+                if key in guard_result.get("protected_fields", []):
+                    continue
             setattr(db_financial, key, value)
     else:
         insert_data = {k: v for k, v in schema_dict.items() if k in _FINANCIAL_MODEL_COLUMNS}
@@ -206,6 +241,12 @@ def upsert_financial_data(db: Session, financial: schemas.FinancialIngest):
             "report_type": getattr(db_financial, "report_type", report_type),
             "revenue": getattr(db_financial, "revenue", None),
             "operating_profit": getattr(db_financial, "operating_profit", None),
+            "gross_profit": getattr(db_financial, "gross_profit", None),
+            "cost_of_sales": getattr(db_financial, "cost_of_sales", None),
+            "pretax_income": getattr(db_financial, "pretax_income", None),
+            "tax_expense": getattr(db_financial, "tax_expense", None),
+            "discontinued_ops_income": getattr(db_financial, "discontinued_ops_income", None),
+            "interest_expense": getattr(db_financial, "interest_expense", None),
             "net_income": getattr(db_financial, "net_income", None),
             "total_assets": getattr(db_financial, "total_assets", None),
             "total_liabilities": getattr(db_financial, "total_liabilities", None),
@@ -218,7 +259,6 @@ def upsert_financial_data(db: Session, financial: schemas.FinancialIngest):
             "data_source": getattr(db_financial, "data_source", None),
         }
         cconn = connect_stock_db(timeout=30)
-        ensure_canonical_schema(cconn)
         ok, fixed, _ = gate_financial_row(cconn, payload)
         cconn.commit()
         cconn.close()
@@ -243,7 +283,6 @@ def upsert_financial_data(db: Session, financial: schemas.FinancialIngest):
     # canonical 동기화
     try:
         cconn = connect_stock_db(timeout=30)
-        ensure_canonical_schema(cconn)
         upsert_canonical_financial(cconn, {
             "stock_code": db_financial.stock_code,
             "year": db_financial.year,
@@ -252,6 +291,12 @@ def upsert_financial_data(db: Session, financial: schemas.FinancialIngest):
             "report_type": db_financial.report_type or "CFS",
             "revenue": db_financial.revenue,
             "operating_profit": db_financial.operating_profit,
+            "gross_profit": db_financial.gross_profit,
+            "cost_of_sales": db_financial.cost_of_sales,
+            "pretax_income": db_financial.pretax_income,
+            "tax_expense": db_financial.tax_expense,
+            "discontinued_ops_income": db_financial.discontinued_ops_income,
+            "interest_expense": db_financial.interest_expense,
             "net_income": db_financial.net_income,
             "total_assets": db_financial.total_assets,
             "total_liabilities": db_financial.total_liabilities,

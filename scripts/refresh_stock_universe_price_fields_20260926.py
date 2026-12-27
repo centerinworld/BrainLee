@@ -40,9 +40,8 @@ def main(apply: bool) -> int:
             FROM r a LEFT JOIN r b ON b.stock_code=a.stock_code AND b.rn=2
             WHERE a.rn=1 AND u.stock_code=a.stock_code AND a.d > u.base_date""")
         updated = cur.rowcount
-        nid = conn.execute("SELECT COALESCE(MAX(id),0)+1 FROM data_fix_log").fetchone()[0]
-        conn.execute("INSERT INTO data_fix_log(id, table_name, scope, row_count, fix_rule, old_value_summary, new_value_summary, source, run_id) VALUES(?,?,?,?,?,?,?,?,?)",
-                     (nid, "stock_universe", "V4 stale price fields (close/open/high/low/volume/change_rate/base_date frozen at 2026-09-04)", updated,
+        conn.execute("INSERT INTO data_fix_log(table_name, scope, row_count, fix_rule, old_value_summary, new_value_summary, source, run_id) VALUES(?,?,?,?,?,?,?,?)",
+                     ("stock_universe", "V4 stale price fields (close/open/high/low/volume/change_rate/base_date frozen at 2026-09-04)", updated,
                       "UPDATE from latest price_history row where its date > base_date", f"close mismatch >0.5%: {mism[0]}/{mism[1]}; base_date 2026-09-04",
                       "price fields = latest price_history row", "refresh_stock_universe_price_fields_20260926.py", f"universe_price_refresh_{stamp}"))
         conn.commit()

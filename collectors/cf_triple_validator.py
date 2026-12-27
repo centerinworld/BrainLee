@@ -11,7 +11,9 @@ cf_triple_validator.py — DART·FnGuide·Seibro 3중 현금흐름 검증 모듈
     이 모듈의 ±3% 판정은 참고 플래그(cf_validation_flags)일 뿐 확정 근거가 아니다. SEIBro는 FnGuide 빈 분기 확인용 대리값으로만 쓴다
     (judge_fnguide_quarter_inconsistent_20261009.py — 같은 묶음 FnGuide 값과 전부 일치할 때만).
 
-비교 결과 → cf_validation_flags 에 CONFIRMED / CLOSE_MATCH / AMBIGUOUS 기록
+비교 결과 → cf_validation_flags 에 CONFIRMED / CLOSE_MATCH / AMBIGUOUS /
+STRUCTURAL 기록. 비교 가능한 독립 기준이 2개 미만이면 STRUCTURAL이며, 값을
+틀렸다고 뜻하는 AMBIGUOUS로 만들거나 단일 출처만으로 CONFIRMED하지 않는다.
 
 임계값 근거 (실데이터 95%+ 분석 기반):
   CONFIRMED  : ±3% 이내 — 실데이터 95% 이상이 0.1% 이내 정확 일치. 단위 반올림 허용.
@@ -24,7 +26,7 @@ cf_triple_validator.py — DART·FnGuide·Seibro 3중 현금흐름 검증 모듈
   ② DART ≈ FG (±3%), Seibro 없음     → CONFIRMED  (DART+FG 합의)
   ③ DART 3~15% ≈ Seibro 또는 FG     → CLOSE_MATCH (수동 확인 권고)
   ④ FG ≈ Seibro (±3%) ≠ DART        → AMBIGUOUS   (DART 오류 의심 — 플래그만. 2026-10-09: FG 값 자동 보정 중단, 원칙 0)
-  ⑤ DART None, FG ≈ Seibro (±3%)    → CONFIRMED  (FG 채택)
+  ⑤ DART None, FG ≈ Seibro (±3%)    → STRUCTURAL (DART 부재·외부 묶음 단독)
   ⑥ 15% 초과 불일치                   → AMBIGUOUS
 
 스케줄: scheduler.py에서 매일 05:30 호출 (DART 03:30 + FnGuide 배치 이후)
@@ -311,26 +313,37 @@ def adjudicate(
     if _close(dart_mn, fg_mn, CONFIRMED_RATIO):
         return "CONFIRMED", "dart_fg_agree", dart_mn
 
-    # ── 규칙 ⑤: DART None, FG ≈ Seibro ±3%
+    # ── 규칙 ⑤: DART 없이 외부 묶음만 일치해도 확정 근거가 아니다.
+    # SEIBro는 FnGuide와 같은 공급원으로 보이므로 두 값은 독립된 두 출처가 아니다.
     if dart_mn is None and _close(fg_mn, seibro, CONFIRMED_RATIO):
-        return "CONFIRMED", "fg_seibro_agree", fg_mn
+        return "STRUCTURAL", "external_bundle_only", None
+
+    # 비교 가능한 값이 하나 이하이면 불일치가 아니라 검증 불능이다. 이 가드가
+    # 없으면 세 값이 전부 None이거나 SEIBro만 있는 행도 three_way_mismatch가 된다.
+    source_count = sum(value is not None for value in (dart_mn, fg_mn, seibro))
+    if source_count < 2:
+        if dart_mn is not None:
+            reason = "dart_single_source"
+        elif fg_mn is not None:
+            reason = "fnguide_single_source"
+        elif seibro is not None:
+            reason = "seibro_single_source"
+        else:
+            reason = "no_comparable_source"
+        return "STRUCTURAL", reason, None
 
     # ── DART OFS: Seibro는 연결 기준이므로 비교 불가. FG와만 비교.
     if not dart_cfs:
         if dart_mn is None:
-            return "CONFIRMED", "dart_ofs_none", fg_mn
+            return "STRUCTURAL", "dart_ofs_none", None
         if fg_mn is None:
-            return "CONFIRMED", "dart_ofs_no_fg", dart_mn
+            return "STRUCTURAL", "dart_ofs_no_fg", None
         r_fg = _ratio(dart_mn, fg_mn)
         if r_fg is not None and r_fg <= CONFIRMED_RATIO:
             return "CONFIRMED", "dart_ofs_fg_agree", dart_mn
         if r_fg is not None and r_fg <= CLOSE_MATCH_RATIO:
             return "CLOSE_MATCH", "dart_ofs_fg_close", dart_mn
         return "AMBIGUOUS", "dart_ofs_fg_mismatch", None
-
-    # ── DART 단독 소스 (CFS, FG·Seibro 없음)
-    if seibro is None and fg_mn is None and dart_mn is not None:
-        return "CONFIRMED", "dart_only", dart_mn
 
     # ── 규칙 ③: CLOSE_MATCH 구간 (3~15%)
     r_dart_seibro = _ratio(dart_mn, seibro) if dart_cfs else None
@@ -372,7 +385,9 @@ def upsert_flag(
         WHERE stock_code=? AND year=? AND field=?
     """, (stock_code, year, field)).fetchone()
 
-    if existing and existing["status"] == "CONFIRMED" and status in ("AMBIGUOUS", "CLOSE_MATCH"):
+    if existing and existing["status"] == "CONFIRMED" and status in (
+        "AMBIGUOUS", "CLOSE_MATCH", "STRUCTURAL"
+    ):
         return "skip_confirmed"
 
     if existing:
@@ -412,7 +427,13 @@ def validate_recent(
     targets = get_recent_dart_rows(conn, days, codes or [])
     logger.info(f"[3중검증] 대상 {len(targets)}건 (최근 {days}일)")
 
-    stats = {"confirmed": 0, "ambiguous": 0, "skipped": 0, "total": len(targets)}
+    stats = {
+        "confirmed": 0,
+        "ambiguous": 0,
+        "structural": 0,
+        "skipped": 0,
+        "total": len(targets),
+    }
 
     for i, target in enumerate(targets):
         stock_code = target["stock_code"]
@@ -448,6 +469,8 @@ def validate_recent(
                     any_change = True
                     if status == "CONFIRMED":
                         stats["confirmed"] += 1
+                    elif status == "STRUCTURAL":
+                        stats["structural"] += 1
                     else:
                         stats["ambiguous"] += 1
 
@@ -475,7 +498,8 @@ def validate_recent(
     conn.close()
     logger.info(
         f"[3중검증] 완료 — CONFIRMED:{stats['confirmed']} "
-        f"AMBIGUOUS:{stats['ambiguous']} SKIP:{stats['skipped']}"
+        f"AMBIGUOUS:{stats['ambiguous']} STRUCTURAL:{stats['structural']} "
+        f"SKIP:{stats['skipped']}"
     )
     return stats
 

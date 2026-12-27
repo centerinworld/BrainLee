@@ -305,6 +305,21 @@ def _coerce_record(value) -> float | None:
     return float(value)
 
 
+def _pit_filing_date(value: object) -> pd.Timestamp | pd.NaT:
+    """Normalize the DART receipt date; missing dates use the statutory fallback."""
+    parsed = pd.to_datetime(value, format="mixed", errors="coerce")
+    return parsed if pd.notna(parsed) else pd.NaT
+
+
+def _pit_availability(receipt: object, period_end: object, quarter: object) -> pd.Timestamp:
+    """Use the earliest known filing receipt, otherwise the statutory deadline."""
+    received = _pit_filing_date(receipt)
+    if pd.notna(received):
+        return received
+    deadline_days = 90 if int(quarter) == 4 else 45
+    return pd.Timestamp(period_end) + pd.Timedelta(days=deadline_days)
+
+
 def _json_safe(value):
     if isinstance(value, dict):
         return {k: _json_safe(v) for k, v in value.items()}
@@ -322,6 +337,9 @@ def build_strategy_research_dataset(
     adjust_jumps: bool = False,
     legit_only: bool = False,
     ttm_valuation: bool = False,
+    persist: bool = True,
+    output_json: str | Path | None = OUTPUT_JSON,
+    return_frame: bool = False,
 ) -> dict:
     price, valuation, shares = _load_source_frames()
     jump_events: dict[str, set] = {}
@@ -354,15 +372,32 @@ def build_strategy_research_dataset(
         #   TTM net income = sum of the latest 4 consecutive quarters AVAILABLE at the snapshot (Q1-Q3 filed <=45d, Q4 <=90d after
         #   quarter end); per = close*shares / TTM NI (NaN if TTM NI <= 0); pbr = close / latest available bps.
         fd = pd.read_sql_query(text(
-            "SELECT stock_code, year, quarter, report_type, net_income, bps FROM financial_data "
-            "WHERE is_annual = false AND quarter BETWEEN 1 AND 4 AND year >= 2017 AND net_income IS NOT NULL"), engine)
+            """SELECT f.stock_code, f.year, f.quarter, f.report_type, f.net_income, f.bps,
+                      p.rcept_dt
+                 FROM financial_data f
+                 LEFT JOIN (
+                   SELECT stock_code, fiscal_year, fiscal_quarter, report_type,
+                          MIN(NULLIF(rcept_dt, '')) AS rcept_dt
+                     FROM financial_facts_pit
+                    WHERE field = 'net_income'
+                    GROUP BY stock_code, fiscal_year, fiscal_quarter, report_type
+                 ) p
+                   ON p.stock_code = f.stock_code
+                  AND p.fiscal_year = f.year
+                  AND p.fiscal_quarter = f.quarter
+                  AND p.report_type = f.report_type
+                WHERE f.is_annual = false AND f.quarter BETWEEN 1 AND 4
+                  AND f.year >= 2017 AND f.net_income IS NOT NULL"""), engine)
         # 2026-09-26 (HANDOFF §15 V2): ONE statement basis per 4-quarter window. The earlier "CFS first per quarter" rule mixed consolidated and separate
         # quarters inside one TTM for ~15% of stocks (consolidated market cap / partly-separate net income). Now: 4 consecutive CFS quarters -> CFS,
         # else 4 consecutive OFS quarters -> OFS, else no PER. `ttm_pref` (CFS-first per quarter) is kept only for the latest-bps PBR.
         fd["basis"] = np.where(fd.report_type == "CFS", "CFS", "OFS")
         fd = fd.sort_values(["stock_code", "year", "quarter"]).drop_duplicates(["stock_code", "year", "quarter", "basis"], keep="last")
         fd["period_end"] = pd.to_datetime(fd.year.astype(int).astype(str) + "-" + (fd.quarter * 3).astype(int).map("{:02d}".format) + "-01") + pd.offsets.MonthEnd(0)
-        fd["avail"] = fd.period_end + pd.to_timedelta(np.where(fd.quarter == 4, 90, 45), unit="D")
+        fd["avail"] = [
+            _pit_availability(receipt, period_end, quarter)
+            for receipt, period_end, quarter in zip(fd["rcept_dt"], fd["period_end"], fd["quarter"])
+        ]
         fd["qidx"] = fd.year * 4 + fd.quarter
         for code, g in fd.groupby("stock_code", sort=False):
             ttm_q[code] = {b: g[g.basis == b].sort_values("qidx").reset_index(drop=True) for b in ("CFS", "OFS")}
@@ -668,15 +703,19 @@ def build_strategy_research_dataset(
         },
     }
 
-    persist = frame.copy()
-    persist["snapshot_date"] = persist["snapshot_date"].dt.strftime("%Y-%m-%d")
-    _ensure_table(snapshot_table)
-    with engine.begin() as conn:
-        conn.execute(text(f"DELETE FROM {snapshot_table}"))
-        persist.to_sql(snapshot_table, conn, if_exists="append", index=False, chunksize=1000)
+    persist_frame = frame.copy()
+    persist_frame["snapshot_date"] = persist_frame["snapshot_date"].dt.strftime("%Y-%m-%d")
+    if persist:
+        _ensure_table(snapshot_table)
+        with engine.begin() as conn:
+            conn.execute(text(f"DELETE FROM {snapshot_table}"))
+            persist_frame.to_sql(snapshot_table, conn, if_exists="append", index=False, chunksize=1000)
 
     safe_report = _json_safe(report)
-    Path(OUTPUT_JSON).write_text(json.dumps(safe_report, ensure_ascii=False, indent=2, allow_nan=False))
+    if output_json is not None:
+        Path(output_json).write_text(json.dumps(safe_report, ensure_ascii=False, indent=2, allow_nan=False))
+    if return_frame:
+        return safe_report, persist_frame
     return safe_report
 
 

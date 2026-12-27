@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""Portfolio sell-signal Telegram monitor.
+"""보유종목 매도 알림 (텔레그램, 자동매도 아님).
 
-This does not place sell orders. It scans real portfolio holdings and sends a
-Telegram alert when several validated sell-risk conditions line up.
+2026-10-29 단순화: 점수제(손실·고점이탈·이평·수급·프로그램·대차 합산)를 없애고 가격 규칙만 쓴다.
+스탁이지 실제 매수 716건 비교에서 수급·대차·프로그램 항목은 성과를 높이지 못했다(빼면 오히려 소폭 개선).
+  매도  ① 손절 −8%: 장중 저가 ≤ 매입가×0.92
+        ② 60일선 이탈: 종가 < MA60×0.97 이고 MA20 < MA60
+           (716건: 피크 평균 +12.6%·모멘텀 +5.8%, 최악 −33% — 점수제 최악 −57.5%)
+  경고  급등 후 장대음봉: 매입 후 최고가가 매입가 +20% 이상이었고 오늘 −7% 이상 하락 (매도할지는 사람이 판단)
+근거: scripts/research/exit_rule_compare.py, docs/STOCKEASY_RECONCILIATION_20261027.md (2026-10-29)
 """
 
 from __future__ import annotations
 
-from db_compat import connect_primary_db
 import argparse
 import html
 import json
@@ -21,6 +25,8 @@ ROOT = Path("/Volumes/Realtek_NVME/stock_dashboard/runtime")
 DB_PATH = ROOT / "stock.db"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+from db_compat import connect_primary_db  # noqa: E402  (ROOT를 경로에 넣은 뒤 import — 직접 실행 시 ModuleNotFoundError 방지)
 
 
 def _conn() -> sqlite3.Connection:
@@ -56,18 +62,6 @@ def _fmt_pct(v: float | None) -> str:
     if v is None:
         return "-"
     return f"{v:+.1f}%"
-
-
-def _fmt_krw(v: float | None) -> str:
-    if v is None:
-        return "-"
-    a = abs(v)
-    sign = "-" if v < 0 else ""
-    if a >= 1e8:
-        return f"{sign}{a / 1e8:,.1f}억"
-    if a >= 1e6:
-        return f"{sign}{a / 1e6:,.1f}백만"
-    return f"{sign}{a:,.0f}원"
 
 
 def _ensure_tables(c: sqlite3.Connection) -> None:
@@ -113,55 +107,6 @@ def _price_rows(c: sqlite3.Connection, code: str, limit: int = 270) -> list[sqli
     return list(reversed(rows))
 
 
-def _sum_recent_price_flow(rows: list[sqlite3.Row], col: str, n: int) -> float:
-    return sum(_f(r[col]) for r in rows[-n:])
-
-
-def _program_flow(c: sqlite3.Connection, code: str, n: int = 5) -> float | None:
-    try:
-        rows = c.execute(
-            """
-            SELECT net_buy_amt_krw
-            FROM broker_program_stock_daily
-            WHERE stock_code=? AND net_buy_amt_krw IS NOT NULL
-            ORDER BY dt DESC
-            LIMIT ?
-            """,
-            (code, n),
-        ).fetchall()
-        if not rows:
-            return None
-        return sum(_f(r[0]) for r in rows)
-    except Exception:
-        return None
-
-
-def _short_context(c: sqlite3.Connection, code: str) -> dict[str, Any]:
-    rows = c.execute(
-        """
-        SELECT bas_dt, borrow_bal_qty, borrow_bal_pct
-        FROM short_sell_daily
-        WHERE stock_code=? AND borrow_bal_qty IS NOT NULL
-        ORDER BY bas_dt DESC
-        LIMIT 6
-        """,
-        (code,),
-    ).fetchall()
-    if not rows:
-        return {}
-    latest = rows[0]
-    old = rows[-1]
-    qty = _f(latest["borrow_bal_qty"])
-    old_qty = _f(old["borrow_bal_qty"])
-    chg = _pct(qty, old_qty)
-    return {
-        "date": latest["bas_dt"],
-        "borrow_bal_qty": qty,
-        "borrow_bal_pct": _f(latest["borrow_bal_pct"], None),
-        "change_5row_pct": chg,
-    }
-
-
 def _stock_name(c: sqlite3.Connection, code: str, fallback: str | None = None) -> str:
     name = (fallback or "").strip()
     if name and name != code:
@@ -180,6 +125,19 @@ def _stock_name(c: sqlite3.Connection, code: str, fallback: str | None = None) -
     return name or code
 
 
+def _below_ma60_days(closes: list[float]) -> int:
+    """오늘부터 거꾸로 '종가 < MA60×0.97 이고 MA20 < MA60'이 이어진 일수."""
+    n = 0
+    for k in range(len(closes) - 1, 59, -1):
+        m60 = sum(closes[k - 59:k + 1]) / 60
+        m20 = sum(closes[k - 19:k + 1]) / 20
+        if closes[k] < m60 * 0.97 and m20 < m60:
+            n += 1
+        else:
+            break
+    return n
+
+
 def evaluate_holding(c: sqlite3.Connection, h: sqlite3.Row) -> dict[str, Any] | None:
     code = str(h["stock_code"] or "").strip().zfill(6)
     if not code.isdigit() or len(code) != 6:
@@ -195,6 +153,7 @@ def evaluate_holding(c: sqlite3.Connection, h: sqlite3.Row) -> dict[str, Any] | 
 
     latest = rows[-1]
     cur = _f(latest["close"])
+    low = _f(latest["low"]) or cur
     closes = [_f(r["close"]) for r in rows if _f(r["close"]) > 0]
     ma20 = _ma(closes, 20)
     ma60 = _ma(closes, 60)
@@ -206,56 +165,18 @@ def evaluate_holding(c: sqlite3.Connection, h: sqlite3.Row) -> dict[str, Any] | 
     ret_pct = _pct(cur, avg)
     peak_dd = _pct(cur, peak)
 
-    frn5 = _sum_recent_price_flow(rows, "frn_net_buy_amt", 5)
-    inst5 = _sum_recent_price_flow(rows, "inst_net_buy_amt", 5)
-    frn20 = _sum_recent_price_flow(rows, "frn_net_buy_amt", 20)
-    inst20 = _sum_recent_price_flow(rows, "inst_net_buy_amt", 20)
-    program5 = _program_flow(c, code, 5)
-    short = _short_context(c, code)
-
-    reasons: list[dict[str, Any]] = []
-    score = 0
-
-    def add(level: str, label: str, detail: str, points: int) -> None:
-        nonlocal score
-        score += points
-        reasons.append({"level": level, "label": label, "detail": detail, "points": points})
-
-    if ret_pct is not None and ret_pct <= -15:
-        add("critical", "하드손절", f"매입가 대비 {_fmt_pct(ret_pct)}", 3)
-    elif ret_pct is not None and ret_pct <= -10:
-        add("warning", "손절주의", f"매입가 대비 {_fmt_pct(ret_pct)}", 2)
-
-    if peak_dd is not None and peak_dd <= -30:
-        add("critical", "고점대비 -30% 이탈", f"보유 이후/최근 고점 {peak:,.0f}원 대비 {_fmt_pct(peak_dd)}", 3)
-    elif peak_dd is not None and peak_dd <= -20 and ret_pct is not None and ret_pct > 3:
-        add("warning", "이익 반납 확대", f"고점 대비 {_fmt_pct(peak_dd)}", 2)
-
-    if ma60 and cur < ma60 * 0.97 and (not ma20 or ma20 < ma60):
-        add("critical", "중기 추세 붕괴", f"현재가 {cur:,.0f}원 < MA60 {ma60:,.0f}원", 3)
-    elif ma20 and ma60 and cur < ma20 and cur < ma60:
-        add("warning", "MA20/MA60 동시 하회", f"MA20 {ma20:,.0f}원 / MA60 {ma60:,.0f}원", 2)
-    elif ma20 and cur < ma20:
-        add("info", "MA20 하회", f"MA20 {ma20:,.0f}원", 1)
-
-    if frn5 < 0 and inst5 < 0:
-        add("warning", "외국인·기관 5일 동반매도", f"외국인 {_fmt_krw(frn5 * 1_000_000)} / 기관 {_fmt_krw(inst5 * 1_000_000)}", 2)
-    if frn20 < 0 and inst20 < 0 and ret_pct is not None and ret_pct < 0:
-        add("warning", "20일 수급 이탈", f"외국인 {_fmt_krw(frn20 * 1_000_000)} / 기관 {_fmt_krw(inst20 * 1_000_000)}", 2)
-
-    if program5 is not None and program5 < 0:
-        add("info", "프로그램 5일 순매도", _fmt_krw(program5), 1)
-
-    short_chg = short.get("change_5row_pct")
-    short_pct = short.get("borrow_bal_pct")
-    if short_chg is not None and short_chg >= 10:
-        add("warning", "대차잔고 증가", f"최근 5개 관측치 {_fmt_pct(short_chg)}", 2)
-    if short_pct is not None and short_pct >= 5:
-        add("info", "대차잔고비율 높음", f"{short_pct:.2f}%", 1)
-
-    has_critical = any(r["level"] == "critical" for r in reasons)
-    should_alert = has_critical or score >= 4
-    severity = "긴급 매도검토" if has_critical or score >= 6 else "매도주의"
+    sells: list[dict[str, Any]] = []
+    warns: list[dict[str, Any]] = []
+    if low <= avg * 0.92:
+        sells.append({"label": "손절 −8%", "detail": f"저가 {low:,.0f}원 ≤ 매입가×0.92 {avg * 0.92:,.0f}원"})
+    days = _below_ma60_days(closes) if ma60 else 0
+    if days:
+        when = "오늘 첫 이탈" if days == 1 else f"{days}일째"
+        sells.append({"label": "60일선 이탈", "detail": f"현재가 {cur:,.0f}원 < MA60 {ma60:,.0f}원×0.97, MA20 {ma20:,.0f}원 < MA60 ({when})"})
+    best_gain = _pct(peak, avg)
+    day_chg = _pct(cur, closes[-2]) if len(closes) >= 2 else None
+    if best_gain is not None and best_gain >= 20 and day_chg is not None and day_chg <= -7:
+        warns.append({"label": "급등 후 장대음봉", "detail": f"최고 {peak:,.0f}원(매입가 대비 {_fmt_pct(best_gain)}) 이후 오늘 {_fmt_pct(day_chg)}"})
 
     return {
         "stock_code": code,
@@ -269,60 +190,51 @@ def evaluate_holding(c: sqlite3.Connection, h: sqlite3.Row) -> dict[str, Any] | 
         "peak_drawdown_pct": peak_dd,
         "ma20": ma20,
         "ma60": ma60,
-        "score": score,
-        "severity": severity,
-        "should_alert": should_alert,
-        "reasons": reasons,
+        "severity": "매도" if sells else "경고",
+        "should_alert": bool(sells or warns),
+        "sells": sells,
+        "warns": warns,
     }
 
 
+def _lines(s: dict[str, Any]) -> str:
+    return "\n".join([f"   ⛔ {html.escape(r['label'])}: {html.escape(r['detail'])}" for r in s["sells"]]
+                     + [f"   ⚠️ {html.escape(r['label'])}: {html.escape(r['detail'])}" for r in s["warns"]])
+
+
+def _head(s: dict[str, Any]) -> str:
+    return (f"<b>{html.escape(s['stock_name'])}</b>({s['stock_code']}) "
+            f"수익률 {_fmt_pct(s['return_pct'])} / 현재가 {s['current_price']:,.0f}원 / 매입가 {s['avg_price']:,.0f}원")
+
+
+FOOTER = ("매도 = −8% 손절 · 60일선 이탈(종가 &lt; MA60×0.97, MA20 &lt; MA60)\n"
+          "경고 = 매입 후 +20% 이상 오른 뒤 −7% 이상 장대음봉 (판단은 직접)\n"
+          "※ 15시 가격 기준, 자동매도 아님.")
+
+
 def _message(s: dict[str, Any]) -> str:
-    reasons = "\n".join(
-        f"• {html.escape(r['label'])}: {html.escape(r['detail'])}"
-        for r in s["reasons"][:6]
-    )
-    return (
-        f"🔴 <b>[보유종목 {html.escape(s['severity'])}]</b>\n"
-        f"{html.escape(s['stock_name'])}({s['stock_code']})\n"
-        f"현재가 {s['current_price']:,.0f}원 / 매입가 {s['avg_price']:,.0f}원 "
-        f"({_fmt_pct(s['return_pct'])})\n"
-        f"고점대비 {_fmt_pct(s['peak_drawdown_pct'])} · 점수 {s['score']}점 · 기준 {s['price_date']}\n"
-        f"{reasons}\n\n"
-        f"※ 자동매도 아님. 매도 검토 알림입니다. -30% 고점이탈은 단독 절대규칙이 아니라 "
-        f"손절·추세·수급과 함께 판단합니다."
-    )
+    icon = "🔴" if s["sells"] else "🟠"
+    return f"{icon} <b>[보유종목 {s['severity']}]</b> 기준 {s['price_date']}\n{_head(s)}\n{_lines(s)}\n\n{FOOTER}"
 
 
-def _summary_message(signals: list[dict[str, Any]], scanned: int, candidate_count: int) -> str:
+def _summary_message(signals: list[dict[str, Any]], scanned: int) -> str:
     today = datetime.now().strftime("%Y-%m-%d")
     if not signals:
-        return (
-            f"🟢 <b>[보유종목 매도점검]</b> {today}\n"
-            f"스캔 {scanned}종목 / 매도검토 후보 0종목\n"
-            f"오늘은 점수 기준을 넘는 매도검토 종목이 없습니다."
-        )
-
-    lines = []
-    for i, s in enumerate(signals, 1):
-        top_reasons = ", ".join(r["label"] for r in s["reasons"][:3])
-        lines.append(
-            f"{i}. <b>{html.escape(s['stock_name'])}</b>({s['stock_code']}) "
-            f"{html.escape(s['severity'])} {s['score']}점\n"
-            f"   수익률 {_fmt_pct(s['return_pct'])} / 고점대비 {_fmt_pct(s['peak_drawdown_pct'])} / "
-            f"현재가 {s['current_price']:,.0f}원\n"
-            f"   사유: {html.escape(top_reasons)}"
-        )
-
-    return (
-        f"🔴 <b>[보유종목 매도점검]</b> {today} 15시 기준\n"
-        f"스캔 {scanned}종목 / 후보 {candidate_count}종목 / 상위 {len(signals)}종목\n"
-        f"※ 자동매도 아님. 종목별 매도검토 요약입니다.\n\n"
-        + "\n\n".join(lines)
-        + "\n\n-30% 고점이탈은 단독 절대규칙이 아니라 손절·추세·수급과 함께 판단합니다."
-    )
+        return (f"🟢 <b>[보유종목 매도점검]</b> {today} 15시 기준\n"
+                f"보유 {scanned}종목 / 매도·경고 0종목\n\n{FOOTER}")
+    sells = [s for s in signals if s["sells"]]
+    warns = [s for s in signals if not s["sells"]]
+    parts = [f"🔴 <b>[보유종목 매도점검]</b> {today} 15시 기준\n보유 {scanned}종목 / 매도 {len(sells)} / 경고 {len(warns)}"]
+    if sells:
+        parts.append("<b>⛔ 매도</b>\n" + "\n\n".join(f"{i}. {_head(s)}\n{_lines(s)}" for i, s in enumerate(sells, 1)))
+    if warns:
+        parts.append("<b>⚠️ 경고</b>\n" + "\n\n".join(f"{i}. {_head(s)}\n{_lines(s)}" for i, s in enumerate(warns, 1)))
+    parts.append(FOOTER)
+    return "\n\n".join(parts)
 
 
 def _record(c: sqlite3.Connection, s: dict[str, Any], sent: bool) -> None:
+    # score 열은 호환용 — 이제 매도 규칙 해당 개수
     c.execute(
         """
         INSERT INTO portfolio_sell_signal_alerts
@@ -335,19 +247,19 @@ def _record(c: sqlite3.Connection, s: dict[str, Any], sent: bool) -> None:
             s["stock_code"],
             s["stock_name"],
             s["severity"],
-            int(s["score"]),
+            len(s["sells"]),
             s["current_price"],
             s["avg_price"],
             s["return_pct"],
             s["peak_drawdown_pct"],
-            json.dumps(s["reasons"], ensure_ascii=False),
+            json.dumps({"sells": s["sells"], "warns": s["warns"]}, ensure_ascii=False),
             1 if sent else 0,
         ),
     )
     c.commit()
 
 
-def scan(send_telegram: bool = False, min_score: int = 6, limit: int = 10, summary: bool = False) -> dict[str, Any]:
+def scan(send_telegram: bool = False, summary: bool = False) -> dict[str, Any]:
     c = _conn()
     _ensure_tables(c)
     try:
@@ -360,30 +272,14 @@ def scan(send_telegram: bool = False, min_score: int = 6, limit: int = 10, summa
             ORDER BY stock_name
             """
         ).fetchall()
-        candidates = []
+        signals = [s for s in (evaluate_holding(c, h) for h in holdings) if s and s["should_alert"]]
+        signals.sort(key=lambda s: (len(s["sells"]), -float(s.get("return_pct") or 0)), reverse=True)
         sent_count = 0
-        for h in holdings:
-            s = evaluate_holding(c, h)
-            if not s:
-                continue
-            if s["should_alert"] and s["score"] >= min_score:
-                candidates.append(s)
-
-        candidates.sort(
-            key=lambda s: (
-                s["score"],
-                1 if s["severity"] == "긴급 매도검토" else 0,
-                abs(float(s.get("return_pct") or 0)),
-            ),
-            reverse=True,
-        )
-        signals = candidates[:limit] if limit > 0 else candidates
-
-        if send_telegram and summary:
+        today = datetime.now().strftime("%Y-%m-%d")
+        if send_telegram:
             from notifier import send
-
-            today = datetime.now().strftime("%Y-%m-%d")
-            sent = send(_summary_message(signals, len(holdings), len(candidates)), key=f"portfolio_sell_summary_{today}")
+        if send_telegram and summary:
+            sent = send(_summary_message(signals, len(holdings)), key=f"portfolio_sell_summary_{today}")
             sent_count = 1 if sent else 0
             for s in signals:
                 _record(c, s, sent)
@@ -391,22 +287,11 @@ def scan(send_telegram: bool = False, min_score: int = 6, limit: int = 10, summa
             for s in signals:
                 sent = False
                 if send_telegram:
-                    from notifier import send
-
-                    today = datetime.now().strftime("%Y-%m-%d")
-                    top_label = s["reasons"][0]["label"] if s["reasons"] else "signal"
-                    key = f"portfolio_sell_{s['stock_code']}_{top_label}_{today}"
-                    sent = send(_message(s), key=key)
+                    top = (s["sells"] or s["warns"])[0]["label"]
+                    sent = send(_message(s), key=f"portfolio_sell_{s['stock_code']}_{top}_{today}")
                     sent_count += 1 if sent else 0
                 _record(c, s, sent)
-        return {
-            "ok": True,
-            "scanned": len(holdings),
-            "candidate_count": len(candidates),
-            "signals": signals,
-            "signal_count": len(signals),
-            "sent_count": sent_count,
-        }
+        return {"ok": True, "scanned": len(holdings), "signals": signals, "signal_count": len(signals), "sent_count": sent_count}
     finally:
         c.close()
 
@@ -414,11 +299,11 @@ def scan(send_telegram: bool = False, min_score: int = 6, limit: int = 10, summa
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--send-telegram", action="store_true")
-    ap.add_argument("--min-score", type=int, default=6)
-    ap.add_argument("--limit", type=int, default=10)
+    ap.add_argument("--min-score", type=int, help="(호환용, 무시 — 2026-10-29 점수제 폐지)")
+    ap.add_argument("--limit", type=int, help="(호환용, 무시 — 해당 종목은 모두 보고)")
     ap.add_argument("--summary", action="store_true", help="텔레그램을 종목별이 아니라 1개 요약 메시지로 발송")
     args = ap.parse_args()
-    result = scan(send_telegram=args.send_telegram, min_score=args.min_score, limit=args.limit, summary=args.summary)
+    result = scan(send_telegram=args.send_telegram, summary=args.summary)
     printable = {
         **result,
         "signals": [
@@ -426,10 +311,9 @@ def main() -> None:
                 "stock_code": s["stock_code"],
                 "stock_name": s["stock_name"],
                 "severity": s["severity"],
-                "score": s["score"],
                 "return_pct": round(s["return_pct"], 2) if s["return_pct"] is not None else None,
-                "peak_drawdown_pct": round(s["peak_drawdown_pct"], 2) if s["peak_drawdown_pct"] is not None else None,
-                "reasons": [r["label"] for r in s["reasons"]],
+                "sells": [f"{r['label']}: {r['detail']}" for r in s["sells"]],
+                "warns": [f"{r['label']}: {r['detail']}" for r in s["warns"]],
             }
             for s in result["signals"]
         ],

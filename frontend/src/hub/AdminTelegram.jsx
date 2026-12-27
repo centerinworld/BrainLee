@@ -22,7 +22,7 @@ export default function AdminTelegram() {
   const [form, setForm] = useState({ channel_id: '', channel_name: '', collect_pdf: true, collect_text: true, collect_photo: false });
   const [days, setDays] = useState('');
   const [posts, setPosts] = useState({ total: 0, items: [] });
-  const [filter, setFilter] = useState({ channel_id: '', q: '' });
+  const [filter, setFilter] = useState({ channel_name: '', q: '' });
 
   const call = useCallback(async (url, opt) => {
     const r = await fetch(url, { headers: { 'Content-Type': 'application/json' }, ...opt });
@@ -36,9 +36,9 @@ export default function AdminTelegram() {
   const load = useCallback(() => call('/api/telegram/channels').then(setChannels).catch((e) => setMsg(e.message)), [call]);
   const loadPosts = useCallback(() => {
     const p = new URLSearchParams({ limit: '30' });
-    if (filter.channel_id) p.set('channel_id', filter.channel_id);
+    if (filter.channel_name) p.set('channel_name', filter.channel_name);
     if (filter.q) p.set('q', filter.q);
-    return call(`/api/telegram/posts?${p}`).then(setPosts).catch((e) => setMsg(e.message));
+    return call(`/api/telegram/posts?${p}`).then((d) => setPosts(d && Array.isArray(d.items) ? d : { total: 0, items: [] })).catch((e) => setMsg(e.message));
   }, [call, filter]);
 
   useEffect(() => { load(); }, [load]);
@@ -54,19 +54,20 @@ export default function AdminTelegram() {
     act(() => call('/api/telegram/channels', { method: 'POST', body: JSON.stringify(form) }), '채널을 추가했습니다.')
       .then(() => setForm({ ...form, channel_id: '', channel_name: '' }));
   };
-  const toggle = (c, key) => act(() => call(`/api/telegram/channels/${enc(c.channel_id)}`, { method: 'PATCH', body: JSON.stringify({ [key]: !c[key] }) }));
+  const toggle = (c, key) => act(() => call(`/api/telegram/channels/${enc(c.channel_name)}`, { method: 'PATCH', body: JSON.stringify({ [key]: !c[key] }) }));
   const remove = (c) => {
-    if (!window.confirm(`'${c.channel_name || c.channel_id}' 채널을 목록에서 삭제할까요?\n이미 수집된 PDF·본문·사진 데이터는 보존됩니다.`)) return;
-    act(() => call(`/api/telegram/channels/${enc(c.channel_id)}`, { method: 'DELETE' }), '삭제했습니다.');
+    if (!window.confirm(`'${c.channel_name}' 채널을 목록에서 삭제할까요?\n이미 수집된 PDF·본문·사진 데이터는 보존됩니다.`)) return;
+    act(() => call(`/api/telegram/channels/${enc(c.channel_name)}`, { method: 'DELETE' }), '삭제했습니다.');
   };
-  const collect = (channel_id) => act(() => call('/api/telegram/collect', {
-    method: 'POST', body: JSON.stringify({ channel_id, days: days ? Number(days) : undefined, limit: days ? 5000 : undefined }),
-  }), `수집을 시작했습니다(${channel_id || '전체'}${days ? `, 최근 ${days}일` : ''}). 잠시 후 새로고침하세요.`);
+  const collect = (channel_name) => act(() => call('/api/telegram/collect', {
+    method: 'POST', body: JSON.stringify({ channel_id: channel_name, days: days ? Number(days) : undefined, limit: days ? 5000 : undefined }),
+  }), `수집을 시작했습니다(${channel_name || '전체'}${days ? `, 최근 ${days}일` : ''}). 잠시 후 새로고침하세요.`);
 
   return (
     <div className="adm">
       <section className="adm-panel">
         <h2>채널 추가</h2>
+        <p className="adm-note" style={{ marginTop: 0 }}>채널 추가·수정·삭제·수집·RAG 실행은 관리자 인증이 필요합니다. 인증 없이 화면을 열어도 변경 요청은 서버에서 거부됩니다.</p>
         <form onSubmit={add} style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center' }}>
           <input style={{ ...input, minWidth: 220 }} placeholder="@채널명 또는 채널 ID (필수)" value={form.channel_id}
             onChange={(e) => setForm({ ...form, channel_id: e.target.value })} required />
@@ -102,17 +103,17 @@ export default function AdminTelegram() {
                 <th key={h} style={{ ...cell, textAlign: 'left', color: 'var(--text-muted, #64748b)', fontWeight: 600 }}>{h}</th>))}</tr>
             </thead>
             <tbody>
-              {channels.map((c) => (
-                <tr key={c.id} style={{ opacity: c.is_active ? 1 : 0.5 }}>
-                  <td style={cell}><b>{c.channel_name || c.channel_id}</b><br /><small style={{ color: '#94a3b8' }}>{c.channel_id}{c.is_active ? '' : ' · 비활성'}</small></td>
+              {channels.map((c, i) => (
+                <tr key={c.channel_name || `channel-${i}`} style={{ opacity: c.is_active ? 1 : 0.5 }}>
+                  <td style={cell}><b>{c.channel_name}</b><br /><small style={{ color: '#94a3b8' }}>{c.is_active ? '공개 채널' : '공개 채널 · 비활성'}</small></td>
                   {FLAGS.map(([k]) => (
                     <td key={k} style={cell}><input type="checkbox" checked={!!c[k]} onChange={() => toggle(c, k)} /></td>
                   ))}
                   <td style={cell}>PDF {fmt(c.pdf_count)} · 본문 {fmt(c.post_count)} · 사진 {fmt(c.photo_count)}</td>
                   <td style={cell}>{c.last_sync ? c.last_sync.slice(0, 16).replace('T', ' ') : '–'}</td>
                   <td style={{ ...cell, whiteSpace: 'nowrap' }}>
-                    {!c.is_active && <button type="button" className="adm-btn" onClick={() => act(() => call(`/api/telegram/channels/${enc(c.channel_id)}`, { method: 'PATCH', body: JSON.stringify({ is_active: true }) }))}>활성화</button>}
-                    <button type="button" className="adm-btn" onClick={() => collect(c.channel_id)}><Play size={13} /> 수집</button>{' '}
+                    {!c.is_active && <button type="button" className="adm-btn" onClick={() => act(() => call(`/api/telegram/channels/${enc(c.channel_name)}`, { method: 'PATCH', body: JSON.stringify({ is_active: true }) }))}>활성화</button>}
+                    <button type="button" className="adm-btn" onClick={() => collect(c.channel_name)}><Play size={13} /> 수집</button>{' '}
                     <button type="button" className="adm-btn" onClick={() => remove(c)}><Trash2 size={13} /> 삭제</button>
                   </td>
                 </tr>
@@ -126,15 +127,15 @@ export default function AdminTelegram() {
       <section className="adm-panel">
         <h2>수집된 채팅 본문 ({fmt(posts.total)}건)</h2>
         <div style={{ display: 'flex', gap: 8, marginBottom: 12, flexWrap: 'wrap' }}>
-          <select style={input} value={filter.channel_id} onChange={(e) => setFilter({ ...filter, channel_id: e.target.value })}>
+          <select style={input} value={filter.channel_name} onChange={(e) => setFilter({ ...filter, channel_name: e.target.value })}>
             <option value="">전체 채널</option>
-            {channels.map((c) => <option key={c.id} value={c.channel_id}>{c.channel_name || c.channel_id}</option>)}
+            {channels.map((c) => <option key={c.channel_name} value={c.channel_name}>{c.channel_name}</option>)}
           </select>
           <input style={{ ...input, minWidth: 220 }} placeholder="본문 검색" value={filter.q} onChange={(e) => setFilter({ ...filter, q: e.target.value })} />
         </div>
         {posts.items.map((p) => (
-          <div key={`${p.channel_id}-${p.message_id}`} style={{ padding: '10px 0', borderBottom: '1px solid var(--line, #e5e7eb)' }}>
-            <small style={{ color: '#94a3b8' }}>{p.msg_date} · {p.channel_id}{p.has_saved_photo ? ' · 📷' : ''}{p.has_document ? ` · 📄 ${p.file_name || ''}` : ''}</small>
+          <div key={`${p.channel_name || 'channel'}-${p.msg_date || 'date'}-${posts.items.indexOf(p)}`} style={{ padding: '10px 0', borderBottom: '1px solid var(--line, #e5e7eb)' }}>
+            <small style={{ color: '#94a3b8' }}>{p.msg_date} · {p.channel_name}{p.has_saved_photo ? ' · 📷' : ''}{p.has_document ? ` · 📄 ${p.file_name || ''}` : ''}</small>
             <div style={{ whiteSpace: 'pre-wrap', fontSize: 13, lineHeight: 1.55, marginTop: 4 }}>{p.text || '(본문 없음)'}</div>
           </div>
         ))}

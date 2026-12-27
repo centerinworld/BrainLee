@@ -46,6 +46,7 @@ class DatasetContract:
     source_filter: str | None = None
     source: str = ""
     schedule: str = ""
+    job_name: str | None = None
 
 
 DATASET_CONTRACTS: tuple[DatasetContract, ...] = (
@@ -111,12 +112,14 @@ DATASET_CONTRACTS: tuple[DatasetContract, ...] = (
                     min_latest_coverage=1, coverage_expr="COUNT(*)", collected_at_col="created_at", source="DART", schedule="매일 3회"),
     DatasetContract("telegram", "텔레그램 채널", STOCK_DB, "telegram_channels", "last_sync", cadence="calendar", allowed_lag=1,
                     min_latest_coverage=1, coverage_expr="COUNT(*)", collected_at_col="last_sync", source="Telegram API", schedule="매일"),
-    DatasetContract("etf", "ETF 구성", ETF_DB, "etf_inclusion_daily", "trade_date", ready_hour=19,
-                    min_latest_coverage=500,
-                    coverage_expr="SUM(CASE WHEN COALESCE(etf_amount, 0) > 0 THEN 1 ELSE 0 END)",
-                    source="ETF CHECK", schedule="영업일 20:30"),
+    # The direct-publish pipeline writes the raw PDF snapshot to ETF_check/etf_check.db;
+    # etf_inclusion_daily is the retired legacy publication table.  Only successful
+    # snapshots count: KRX publishes D-1 holdings after roughly 19:00 KST.
+    DatasetContract("etf", "ETF 구성", ETF_DB, "etf_pdf_full_snapshot", "base_date", ready_hour=19,
+                    min_latest_coverage=1000, coverage_expr="COUNT(*)",
+                    source_filter="status = 'success'", source="ETF CHECK direct PDF", schedule="영업일 20:30", job_name="ETF수집점검"),
     DatasetContract("employment_wlb", "고용보험", EMPLOYMENT_DB, "wlb_monthly", "data_ym", cadence="monthly", allowed_lag=75,
-                    min_latest_coverage=1000, coverage_expr="COUNT(*)", collected_at_col="fetched_at", source="근로복지공단", schedule="매일 변화감지"),
+                    min_latest_coverage=1000, coverage_expr="COUNT(*)", collected_at_col="fetched_at", source="근로복지공단", schedule="매일 변화감지", job_name="근로복지공단변화감지"),
     DatasetContract("hs_confirmed", "HS 월간 확정", HS_DB, "customs_monthly_record", "period_ym", cadence="monthly", allowed_lag=75,
                     min_latest_coverage=1000, coverage_expr="COUNT(*)", collected_at_col="updated_at",
                     source_filter="period_ym GLOB '20[0-9][0-9]-[0-1][0-9]'", source="관세청", schedule="월간"),
@@ -126,7 +129,7 @@ DATASET_CONTRACTS: tuple[DatasetContract, ...] = (
     # 실패가 보이도록 등록. allowed_lag=10은 주1회 수집 스케줄(최대 2주 간격)을 감안한 여유.
     DatasetContract("listed_company_info", "상장회사 기본정보(공공데이터)", STOCK_DB, "listed_company_info", "bas_dt",
                     cadence="calendar", allowed_lag=10,
-                    min_latest_coverage=1, coverage_expr="COUNT(*)", source="공공데이터포털", schedule="매주 월요일 07:00"),
+                    min_latest_coverage=1, coverage_expr="COUNT(*)", source="공공데이터포털", schedule="매주 월요일 07:00", job_name="공공데이터"),
     # 2026-09-24: 장중 키움 실시간 피드(분봉/틱/스냅샷)가 어떤 계약에도 묶여 있지 않아
     # 토큰 실패(8050)로 이틀치가 통째로 비어도 조용히 success로 남았다 — 잡 이름
     # '키움실시간스냅샷'이 JOB_DATASET_KEYS에 없어 evaluate_job_outputs가 []를 돌려줬다.
@@ -175,6 +178,8 @@ JOB_DATASET_KEYS = {
     # stale·lag 3) 계약이 잡 실행을 볼 수 없어 테이블 워터마크만이 유일한 감지기였다.
     # 점검 잡을 계약에 묶어 원장·실패 알림 경로로 편입한다.
     "ETF수집점검": ("etf",),
+    "근로복지공단변화감지": ("employment_wlb",),
+    "공공데이터": ("listed_company_info",),
     "미국일별시세팩터수집": ("us_price", "us_factor"),
     "글로벌매크로수집": ("global_macro_fast",),
     "퀀트주요지표일일": ("quant_macro_bridge",),
@@ -233,6 +238,9 @@ def finish_collection_run(run_id: int, status: str, *, error: str | None = None,
     conn = _connect_ledger()
     try:
         now = datetime.now()
+        details = dict(details or {})
+        if status not in {"success", "success_with_warning", "closed_ok", "skipped_backoff"} and not str(error or "").strip():
+            error = str(details.get("exception") or details.get("error") or f"{status}: no error detail provided")
         row = conn.execute("SELECT started_at FROM collection_job_runs WHERE run_id=?", (run_id,)).fetchone()
         started = datetime.fromisoformat(row["started_at"]) if row else now
         conn.execute(
@@ -240,11 +248,46 @@ def finish_collection_run(run_id: int, status: str, *, error: str | None = None,
                SET status=?,finished_at=?,duration_seconds=?,error=?,details_json=?
                WHERE run_id=?""",
             (status, now.isoformat(timespec="seconds"), round((now - started).total_seconds(), 3), error,
-             json.dumps(details or {}, ensure_ascii=False, default=str), run_id),
+             json.dumps(details, ensure_ascii=False, default=str), run_id),
         )
         conn.commit()
     finally:
         conn.close()
+
+
+def record_collection_outcome(
+    job_name: str,
+    *,
+    attempted: int = 0,
+    inserted: int = 0,
+    skipped_reason: str | None = None,
+    exception: BaseException | str | None = None,
+    exit_code: int = 0,
+    status: str | None = None,
+    details: dict[str, Any] | None = None,
+) -> int:
+    """Record one small, durable collection outcome in the existing ledger.
+
+    The legacy ledger schema is intentionally unchanged.  These fields live in
+    ``details_json`` so external jobs and scheduler jobs share one readback
+    shape without introducing a migration during an incident.
+    """
+    run_id = start_collection_run(job_name)
+    error_text = None if exception is None else str(exception)
+    if not error_text and int(exit_code) != 0:
+        error_text = f"collector exited with code {int(exit_code)}"
+    payload = dict(details or {})
+    payload.update({
+        "job_start": payload.get("job_start") or datetime.now().isoformat(timespec="seconds"),
+        "attempted": int(attempted),
+        "inserted": int(inserted),
+        "skipped_reason": skipped_reason,
+        "exception": error_text,
+        "exit_code": int(exit_code),
+    })
+    final_status = status or ("success" if exception is None and int(exit_code) == 0 else "failed")
+    finish_collection_run(run_id, final_status, error=error_text, details=payload)
+    return run_id
 
 
 def latest_collection_runs(limit: int = 100) -> list[dict[str, Any]]:
@@ -294,21 +337,86 @@ def interrupt_running_collection_runs(reason: str = "scheduler_restarted") -> in
 def _parse_date(value: Any) -> date | None:
     if value is None:
         return None
-    text = str(value).strip()[:10]
-    for fmt, length in (("%Y-%m-%d", 10), ("%Y%m%d", 8), ("%Y-%m", 7), ("%Y%m", 6)):
+    text = str(value).strip()
+    # Parse the source formats explicitly.  In particular, do not let a
+    # compact YYYYMM value fall through a day-oriented parser: monthly
+    # sources use the first of the represented month for comparisons.
+    if len(text) >= 10 and text[4] == "-" and text[7] == "-":
+        formats = (("%Y-%m-%d", text[:10]),)
+    elif len(text) >= 8 and text[:8].isdigit():
+        formats = (("%Y%m%d", text[:8]),)
+    elif len(text) >= 7 and text[4] == "-":
+        formats = (("%Y-%m", text[:7]),)
+    elif len(text) >= 6 and text[:6].isdigit():
+        formats = (("%Y%m", text[:6]),)
+    else:
+        formats = ()
+    for fmt, candidate in formats:
         try:
-            parsed = datetime.strptime(text[:length], fmt).date()
+            parsed = datetime.strptime(candidate, fmt).date()
             return parsed.replace(day=1) if fmt in {"%Y-%m", "%Y%m"} else parsed
         except ValueError:
             continue
     return None
 
 
+def _monthly_lag(actual: date, expected: date) -> int:
+    """Days elapsed since the END of the represented month (allowed_lag is in days).
+
+    Any date inside the current month is current; a monthly series for month M is fresh until
+    `allowed_lag` days after M ends (e.g. 75 for 고용보험/HS).
+    """
+    if actual.month == 12:
+        month_end = date(actual.year, 12, 31)
+    else:
+        month_end = date(actual.year, actual.month + 1, 1) - timedelta(days=1)
+    return max(0, (expected - month_end).days)
+
+
+def _last_success_for_contract(contract: DatasetContract) -> dict[str, Any]:
+    """Read the ledger without creating tables or changing its WAL state."""
+    result = {"last_success_at": None, "last_success_status": None, "last_success_output_count": None}
+    if not contract.job_name or not LEDGER_DB.exists():
+        return result
+    try:
+        conn = sqlite3.connect(f"file:{LEDGER_DB}?mode=ro", uri=True, timeout=10)
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            """SELECT finished_at,status,details_json FROM collection_job_runs
+               WHERE job_name=? AND status IN ('success','success_with_warning')
+               ORDER BY finished_at DESC, run_id DESC LIMIT 1""",
+            (contract.job_name,),
+        ).fetchone()
+        if row:
+            result["last_success_at"] = row["finished_at"]
+            result["last_success_status"] = row["status"]
+            try:
+                details = json.loads(row["details_json"] or "{}")
+            except (TypeError, ValueError):
+                details = {}
+            for item in details.get("datasets", []) if isinstance(details, dict) else []:
+                if item.get("key") == contract.key:
+                    result["last_success_output_count"] = item.get("output_count", item.get("row_count"))
+                    break
+        conn.close()
+    except (OSError, sqlite3.Error):
+        pass
+    return result
+
+
 def _expected_trading_date(now: datetime, contract: DatasetContract) -> date:
-    candidate = now.date()
     cutoff = dt_time(contract.ready_hour, contract.ready_minute)
+    # The direct KRX ETF feed is published for the prior session (D-1) after
+    # the evening release.  Before the release, the latest complete source is
+    # D-2; this preserves the 19:00 ready-hour boundary without treating the
+    # current calendar date as an ETF base_date.
+    if contract.key == "etf" and contract.table == "etf_pdf_full_snapshot":
+        candidate = now.date() - timedelta(days=1 if now.time() >= cutoff else 2)
+    else:
+        candidate = now.date()
     if not is_trading_day(candidate, "KR") or now.time() < cutoff:
-        candidate -= timedelta(days=1)
+        if not (contract.key == "etf" and contract.table == "etf_pdf_full_snapshot" and candidate < now.date()):
+            candidate -= timedelta(days=1)
     while not is_trading_day(candidate, "KR"):
         candidate -= timedelta(days=1)
     return candidate
@@ -343,7 +451,13 @@ def evaluate_contract(contract: DatasetContract, now: datetime | None = None) ->
         "source_as_of": None, "collected_at": None, "expected_as_of": None,
         "lag": None, "latest_coverage": 0, "minimum_coverage": contract.min_latest_coverage,
         "issues": [],
+        "expected_cadence": contract.cadence,
+        "last_success_at": None,
+        "last_success_status": None,
+        "last_success_output_count": None,
+        "output_count": 0,
     }
+    result.update(_last_success_for_contract(contract))
     if not contract.db_path.exists():
         result["issues"].append("database_missing")
         return result
@@ -383,7 +497,7 @@ def evaluate_contract(contract: DatasetContract, now: datetime | None = None) ->
         result["expected_as_of"] = expected.isoformat()
     else:
         expected = now.date()
-        lag = max(0, (expected - actual).days)
+        lag = _monthly_lag(actual, expected) if contract.cadence == "monthly" else max(0, (expected - actual).days)
         result["expected_as_of"] = expected.isoformat()
     if contract.min_latest_coverage:
         coverage_date = latest
@@ -406,40 +520,28 @@ def evaluate_contract(contract: DatasetContract, now: datetime | None = None) ->
             ).fetchone()
             result["latest_coverage"] = int(row["v"] or 0)
             result["coverage_as_of"] = coverage_date
-        if contract.key == "etf" and latest is not None:
+        if contract.key in {"etf", "employment_wlb", "listed_company_info"} and coverage_date is not None:
+            count_where = [f"{contract.source_date_col}=?"]
+            if contract.source_filter:
+                count_where.append(contract.source_filter)
+            result["output_count"] = int(conn.execute(
+                f"SELECT COUNT(*) FROM {contract.table} WHERE {' AND '.join(count_where)}",
+                (coverage_date,),
+            ).fetchone()[0] or 0)
+        if contract.key == "etf" and contract.table == "etf_pdf_full_snapshot" and latest is not None:
             stats = conn.execute(
                 """
-                SELECT
-                    COUNT(*) AS total_rows,
-                    SUM(CASE WHEN COALESCE(etf_amount, 0) > 0 THEN 1 ELSE 0 END) AS positive_rows,
-                    SUM(CASE WHEN COALESCE(etf_amount, 0) = 0 AND COALESCE(etf_count, 0) = 0 THEN 1 ELSE 0 END) AS zero_rows,
-                    MAX(collected_at) AS latest_collected_at
-                FROM etf_inclusion_daily
-                WHERE trade_date = ?
+                SELECT COUNT(*) AS total_rows, MAX(collected_at) AS latest_collected_at
+                FROM etf_pdf_full_snapshot
+                WHERE base_date = ? AND status = 'success'
                 """,
                 (latest,),
             ).fetchone()
             result["row_count"] = int(stats["total_rows"] or 0)
-            result["positive_rows"] = int(stats["positive_rows"] or 0)
-            result["zero_rows"] = int(stats["zero_rows"] or 0)
+            result["positive_rows"] = result["row_count"]
+            result["zero_rows"] = 0
             if stats["latest_collected_at"]:
                 result["collected_at"] = stats["latest_collected_at"]
-            latest_run = conn.execute(
-                """
-                SELECT id, started_at, finished_at, total_stocks, success, failed, status
-                FROM collection_log
-                WHERE run_date = ?
-                ORDER BY id DESC
-                LIMIT 1
-                """,
-                (latest,),
-            ).fetchone()
-            if latest_run:
-                result["run_status"] = latest_run["status"]
-                result["run_success"] = int(latest_run["success"] or 0)
-                result["run_failed"] = int(latest_run["failed"] or 0)
-                if latest_run["status"] != "done":
-                    result["issues"].append(f"run_status:{latest_run['status']}")
     conn.close()
     result["lag"] = lag
     if lag > contract.allowed_lag:

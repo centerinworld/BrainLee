@@ -41,7 +41,7 @@ export default function DartExcelView() {
   const [yearsBack, setYearsBack]   = useState(5);
   const [jobs, setJobs]             = useState([]);  // [{job_id, stock_code, stock_name, status, step, ...}]
   const [searchResults, setSearchResults] = useState([]);
-  const [searching, setSearching]   = useState(false);
+  const [, setSearching]   = useState(false);
   const pollRefs = useRef({});
 
   // ── 종목 검색 ─────────────────────────────────────────────────
@@ -55,7 +55,7 @@ export default function DartExcelView() {
         const d = await r.json();
         setSearchResults(d.results || d || []);
       }
-    } catch (e) {}
+    } catch { /* 의도적으로 무시 */ }
     setSearching(false);
   };
 
@@ -93,7 +93,7 @@ export default function DartExcelView() {
         if (d.status === 'running' || d.status === 'queued') {
           pollRefs.current[job_id] = setTimeout(poll, 1500);
         }
-      } catch (e) {}
+      } catch { /* 의도적으로 무시 */ }
     };
     pollRefs.current[job_id] = setTimeout(poll, 800);
   };

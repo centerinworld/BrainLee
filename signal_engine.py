@@ -26,6 +26,7 @@ from pathlib import Path
 # ── 모듈 레벨 캐시 (섹터 활성화 맵 — 3개 함수에서 중복 호출 방지) ──────
 _sector_activation_cache: dict = {"data": None, "at": 0.0}
 from db_utils import connect_stock_db
+from signal_data_gate import preferred_period_source
 
 from signal_logic import (
     TREND_MKTCAP_MIN, TREND_TVOL_MIN_KRW, TREND_TVOL_MIN_SUOKU,
@@ -46,6 +47,80 @@ from signal_logic import (
 
 logger = logging.getLogger(__name__)
 DB_PATH = "/Volumes/Realtek_NVME/stock_dashboard/runtime/stock.db"
+
+
+def current_contract_versions(rows):
+    """Resolve corrections and remove terminated contract chains in O(n)."""
+    def value(row, name, default=None):
+        try:
+            return row[name]
+        except (KeyError, IndexError, TypeError):
+            return default
+
+    def text(row, name):
+        return str(value(row, name, "") or "")
+
+    ordered = sorted(list(rows), key=lambda r: (text(r, "disclosed_at") or text(r, "rcept_dt"), text(r, "rcept_no")))
+    by_id = {text(r, "rcept_no"): r for r in ordered if text(r, "rcept_no")}
+    parent, latest, invalid, ignored = {}, {}, set(), set()
+
+    def key(row):
+        # DART and order_contracts use different column names for the
+        # counterparty.  Corrections without corrects_rcept_no must therefore
+        # not depend on the full report title (which commonly gains a
+        # '[기재정정]' marker); use the contract identity instead.
+        name = text(row, "contract_name")
+        if not name:
+            name = text(row, "report_nm")
+            for marker in ("[기재정정]", "[첨부정정]", "기재정정", "첨부정정"):
+                name = name.replace(marker, "")
+            name = name.strip()
+        party = text(row, "counterparty") or text(row, "counterpart")
+        return (text(row, "stock_code"), name, party)
+
+    def root(rid):
+        seen = set()
+        while rid in parent and rid not in seen:
+            seen.add(rid)
+            rid = parent[rid]
+        return rid
+
+    def termination(row):
+        return bool(value(row, "is_termination", 0)) or any(w in text(row, "report_nm") for w in ("해지", "취소", "철회"))
+
+    for row in ordered:
+        rid = text(row, "rcept_no")
+        if not rid:
+            continue
+        target = text(row, "corrects_rcept_no")
+        if termination(row):
+            if target in by_id:
+                invalid.add(root(target))
+            ignored.add(rid)
+            continue
+        correction = bool(value(row, "is_correction", 0)) or "정정" in text(row, "report_nm")
+        if correction:
+            if target in by_id:
+                parent[rid] = target
+            elif key(row) in latest:
+                parent[rid] = latest[key(row)]
+        else:
+            # Keep only prior non-corrections for untargeted fallback.  The
+            # chosen-row pass below still lets a later correction supersede
+            # that root, while two same-day originals remain independent.
+            latest[key(row)] = rid
+
+    for row in ordered:
+        target = text(row, "corrects_rcept_no")
+        if termination(row) and target in by_id:
+            invalid.add(root(target))
+
+    chosen = {}
+    for row in ordered:
+        rid = text(row, "rcept_no")
+        if rid and rid not in ignored and root(rid) not in invalid:
+            chosen[root(rid)] = row
+    return list(chosen.values())
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -256,22 +331,29 @@ def _load_contract_bonus_map(days: int = 90) -> dict[str, dict]:
         conn = connect_primary_db(timeout=10)
         cutoff = (date.today() - timedelta(days=days)).strftime("%Y%m%d")
         rows = conn.execute("""
-            SELECT stock_code,
-                   MAX(signal_strength) as max_sig,
-                   MAX(is_overseas)     as overseas,
-                   MAX(contract_ratio_pct) as max_ratio,
-                   MAX(ai_signal)       as top_signal,
-                   COUNT(*)             as cnt
+            SELECT stock_code, rcept_no, disclosed_at, report_nm, counterparty,
+                   contract_amount, contract_ratio_pct, is_overseas,
+                   ai_signal, signal_strength, is_correction, corrects_rcept_no
             FROM dart_contracts
             WHERE stock_code IS NOT NULL AND stock_code != ''
               AND disclosed_at >= ?
               AND signal_strength >= 2
-            GROUP BY stock_code
         """, (cutoff,)).fetchall()
         conn.close()
 
         result = {}
-        for sc, sig, overseas, ratio, ai_sig, cnt in rows:
+        grouped = _defaultdict(list)
+        for row in rows:
+            grouped[row["stock_code"]].append(row)
+        for sc, versions in grouped.items():
+            versions = current_contract_versions(versions)
+            if not versions:
+                continue
+            sig = max((r["signal_strength"] or 1) for r in versions)
+            overseas = max((r["is_overseas"] or 0) for r in versions)
+            ratio = max((r["contract_ratio_pct"] or 0) for r in versions)
+            ai_sig = next((r["ai_signal"] for r in versions if r["ai_signal"] in ("강한매수", "매수")), None)
+            cnt = len(versions)
             # 보너스 점수 = 시그널 강도 그대로 (+1~+5)
             # 동일 기간 복수 공시면 최대 +1 추가
             bonus = (sig or 1) + (1 if cnt >= 2 else 0)
@@ -323,46 +405,38 @@ def _load_order_contract_surge_bonus_map(window_months: int = 3) -> dict[str, di
         prev_since = (date.today() - timedelta(days=window_months * 60)).strftime("%Y-%m-%d")
 
         rows = conn.execute("""
-            WITH oc AS (
-                SELECT stock_code,
-                       MAX(stock_name) AS stock_name,
-                       SUM(CASE WHEN is_termination=0 AND rcept_dt>=?
-                                THEN COALESCE(contract_amount,0) ELSE 0 END) AS recent_sum,
-                       SUM(CASE WHEN is_termination=0 AND rcept_dt>=? AND rcept_dt<?
-                                THEN COALESCE(contract_amount,0) ELSE 0 END) AS prev_sum,
-                       SUM(CASE WHEN is_termination=0 AND rcept_dt>=? THEN 1 ELSE 0 END) AS recent_cnt,
-                       SUM(CASE WHEN is_termination=0 AND rcept_dt>=? AND verified=1 THEN 1 ELSE 0 END) AS verified_cnt,
-                       MAX(CASE WHEN rcept_dt>=? THEN rcept_dt ELSE NULL END) AS latest_dt
-                FROM order_contracts
-                WHERE contract_amount IS NOT NULL
-                  AND length(stock_code)=6
-                  AND stock_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'
-                GROUP BY stock_code
-                HAVING SUM(CASE WHEN is_termination=0 AND rcept_dt>=?
-                                THEN COALESCE(contract_amount,0) ELSE 0 END) > 0
-            ),
-            rev AS (
-                SELECT fd.stock_code, fd.revenue
-                FROM financial_data fd
-                JOIN (
-                    SELECT stock_code, MAX(year) AS year
-                    FROM financial_data
-                    WHERE is_annual=1 AND revenue IS NOT NULL AND revenue > 0
-                    GROUP BY stock_code
-                ) latest ON latest.stock_code=fd.stock_code AND latest.year=fd.year
-                WHERE fd.is_annual=1
-            )
-            SELECT oc.*, rev.revenue
-            FROM oc
-            LEFT JOIN rev ON rev.stock_code=oc.stock_code
-        """, (recent_since, prev_since, recent_since, recent_since, recent_since, recent_since, recent_since)).fetchall()
+            SELECT stock_code, stock_name, rcept_no, rcept_dt, report_nm,
+                   counterpart, contract_amount, verified, is_termination,
+                   is_correction, corrects_rcept_no
+            FROM order_contracts
+            WHERE contract_amount IS NOT NULL
+              AND length(stock_code)=6
+              AND stock_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'
+        """).fetchall()
+        rev_rows = conn.execute(f"""
+            SELECT fd.stock_code, fd.revenue
+            FROM {preferred_period_source('financial_data', 'fd')} fd
+            JOIN (SELECT stock_code, MAX(year) AS year
+                  FROM {preferred_period_source('financial_data', 'fd2')} fd2
+                  WHERE is_annual=1 AND revenue IS NOT NULL AND revenue > 0
+                  GROUP BY stock_code) latest
+              ON latest.stock_code=fd.stock_code AND latest.year=fd.year
+            WHERE fd.is_annual=1
+        """).fetchall()
+        rev = {r["stock_code"]: r["revenue"] for r in rev_rows}
         conn.close()
 
         result: dict[str, dict] = {}
-        for r in rows:
-            recent_sum = float(r["recent_sum"] or 0)
-            prev_sum = float(r["prev_sum"] or 0)
-            revenue = float(r["revenue"] or 0)
+        grouped = _defaultdict(list)
+        for row in rows:
+            grouped[row["stock_code"]].append(row)
+        for sc, versions in grouped.items():
+            versions = current_contract_versions(versions)
+            recent = [r for r in versions if not r["is_termination"] and r["rcept_dt"] >= recent_since]
+            previous = [r for r in versions if not r["is_termination"] and prev_since <= r["rcept_dt"] < recent_since]
+            recent_sum = sum(float(r["contract_amount"] or 0) for r in recent)
+            prev_sum = sum(float(r["contract_amount"] or 0) for r in previous)
+            revenue = float(rev.get(sc) or 0)
             if recent_sum <= 0:
                 continue
             growth_pct = None
@@ -389,7 +463,7 @@ def _load_order_contract_surge_bonus_map(window_months: int = 3) -> dict[str, di
                     bonus += 2
                 elif recent_to_revenue >= 20:
                     bonus += 1
-            if (r["recent_cnt"] or 0) >= 2:
+            if len(recent) >= 2:
                 bonus += 1
             bonus = min(bonus, 6)
 
@@ -400,21 +474,21 @@ def _load_order_contract_surge_bonus_map(window_months: int = 3) -> dict[str, di
                 labels.append(f"수주+{growth_pct:.0f}%")
             if recent_to_revenue is not None:
                 labels.append(f"매출대비{recent_to_revenue:.0f}%")
-            if (r["recent_cnt"] or 0) >= 2:
-                labels.append(f"{r['recent_cnt']}건")
-            if not r["verified_cnt"]:
+            if len(recent) >= 2:
+                labels.append(f"{len(recent)}건")
+            if not any(r["verified"] for r in recent):
                 labels.append("검증필요")
 
-            result[r["stock_code"]] = {
+            result[sc] = {
                 "bonus": bonus,
                 "label": " ".join(labels),
                 "growth_pct": round(growth_pct, 1) if growth_pct is not None else None,
                 "recent_to_revenue_pct": round(recent_to_revenue, 2) if recent_to_revenue is not None else None,
                 "recent_sum": recent_sum,
                 "prev_sum": prev_sum,
-                "recent_count": r["recent_cnt"] or 0,
-                "verified_count": r["verified_cnt"] or 0,
-                "latest_date": r["latest_dt"],
+                "recent_count": len(recent),
+                "verified_count": sum(1 for r in recent if r["verified"]),
+                "latest_date": max((r["rcept_dt"] for r in recent), default=None),
             }
 
         _ORDER_SURGE_BONUS_CACHE = result
@@ -933,10 +1007,10 @@ def _crosscheck_market_metrics(conn: sqlite3.Connection, market_label: str, trad
         WHERE su.market LIKE ?
           AND COALESCE(su.stock_type,'') IN ('보통주','우선주')
           AND ph.stock_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'
-          AND substr(ph.date,1,10)=?
+          AND ph.date >= ? AND ph.date < ?
           AND ph.open > 0 AND ph.close > 0
         """,
-        (f"%{market_like}%", trade_date),
+        (f"%{market_like}%", str(trade_date)[:10], str(trade_date)[:10] + "~"),
     ).fetchone()
     up_ratio_alt = float(row[0] or 0.0)
 
@@ -967,6 +1041,13 @@ def _crosscheck_market_metrics(conn: sqlite3.Connection, market_label: str, trad
     return {"up_ratio_alt": round(up_ratio_alt, 1), "frn20_alt": frn20_alt}
 
 
+def _price_history_lower(conn, days: int) -> str:
+    """price_history 최신일 − days 일. substr(date) 전체 스캔을 피하고 date 인덱스 범위탐색을 쓰기 위한 하한."""
+    row = conn.execute("SELECT MAX(date) FROM price_history WHERE close > 0").fetchone()
+    mx = str(row[0])[:10] if row and row[0] else date.today().isoformat()
+    return (date.fromisoformat(mx) - timedelta(days=days)).isoformat()
+
+
 def _latest_trade_date_market(conn: sqlite3.Connection, market_name: str) -> str:
     row = conn.execute(
         """
@@ -979,13 +1060,14 @@ def _latest_trade_date_market(conn: sqlite3.Connection, market_name: str) -> str
         FROM price_history ph
         JOIN su ON su.stock_code=ph.stock_code AND su.rn=1
         WHERE su.market LIKE ?
+          AND ph.date >= ?
           AND ph.close > 0
           AND ph.stock_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'
         GROUP BY d
         ORDER BY d DESC
         LIMIT 1
         """,
-        (f"%{market_name}%",),
+        (f"%{market_name}%", _price_history_lower(conn, 14)),
     ).fetchone()
     return row[0] if row and row[0] else date.today().isoformat()
 
@@ -1132,6 +1214,7 @@ def _compute_market_regime_one(conn: sqlite3.Connection, market_label: str) -> d
           WHERE su.market LIKE ?
             AND COALESCE(su.stock_type,'') IN ('보통주','우선주')
             AND ph.stock_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'
+            AND ph.date >= ?
           GROUP BY d
           ORDER BY d DESC
           LIMIT 70
@@ -1146,7 +1229,7 @@ def _compute_market_regime_one(conn: sqlite3.Connection, market_label: str) -> d
           SELECT d.*, ROW_NUMBER() OVER(ORDER BY d DESC) rn FROM d
         )
         """,
-        (f"%{market_like}%",),
+        (f"%{market_like}%", _price_history_lower(conn, 140)),
     ).fetchone()
     frn5 = float(flow_row[0] or 0.0)
     frn20 = float(flow_row[1] or 0.0)
@@ -1205,7 +1288,7 @@ def _compute_market_regime_one(conn: sqlite3.Connection, market_label: str) -> d
             WHERE su.market LIKE ?
               AND COALESCE(su.stock_type,'') IN ('보통주','우선주')
               AND ph.stock_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'
-              AND substr(ph.date,1,10) >= date(?, '-10 days')
+              AND ph.date >= ?
         )
         SELECT
           AVG(CASE WHEN close > prev_close THEN 1.0 ELSE 0.0 END) * 100.0 as up_ratio,
@@ -1215,7 +1298,7 @@ def _compute_market_regime_one(conn: sqlite3.Connection, market_label: str) -> d
         WHERE d = ?
           AND prev_close IS NOT NULL
         """,
-        (f"%{market_like}%", trade_date, trade_date),
+        (f"%{market_like}%", (date.fromisoformat(str(trade_date)[:10]) - timedelta(days=10)).isoformat(), trade_date),
     ).fetchone()
     up_ratio = float(breadth_row[0] or 50.0)
     up_count = int(breadth_row[1] or 0)
@@ -1237,14 +1320,14 @@ def _compute_market_regime_one(conn: sqlite3.Connection, market_label: str) -> d
             WHERE su.market LIKE ?
               AND COALESCE(su.stock_type,'') IN ('보통주','우선주')
               AND ph.stock_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'
-              AND substr(ph.date,1,10) >= date(?, '-20 days')
+              AND ph.date >= ?
         )
         SELECT
           SUM(CASE WHEN d=? AND close >= h120 * 0.999 THEN 1 ELSE 0 END) as nh,
           SUM(CASE WHEN d=? AND close <= l120 * 1.001 THEN 1 ELSE 0 END) as nl
         FROM h
         """,
-        (f"%{market_like}%", trade_date, trade_date, trade_date),
+        (f"%{market_like}%", (date.fromisoformat(str(trade_date)[:10]) - timedelta(days=20)).isoformat(), trade_date, trade_date),
     ).fetchone()
     nh = int(hl_rows[0] or 0)
     nl = int(hl_rows[1] or 0)
@@ -2028,34 +2111,23 @@ def _load_quarterly_pl_pivot(conn, require_revenue: bool = True) -> list:
     """종목별 최근 5개 분기 영업이익/매출 피벗 (V10/V11용).
 
     financial_data 분기행은 CFS/OFS가 같은 (연도,분기)에 공존한다(2,246종목).
-    report_type을 가리지 않고 ROW_NUMBER를 매기면 rn=2/3이 같은 분기의 CFS·OFS가 되고
-    rn=5가 '전년 동기'가 아니게 된다. 종목마다 가장 최신 분기를 가진 report_type
-    하나(동률이면 CFS)만 사용하고, 5개 분기가 연속인지(idx0-idx4==4)도 반환한다.
+    ``preferred_period_source``가 (종목,연도,분기)마다 CFS→OFS 순서로 정확히
+    한 행을 고르므로, rn=2/3이 같은 분기의 CFS·OFS 쌍이 되는 문제 없이
+    5개 분기가 연속인지(idx0-idx4==4)를 계산한다. CFS 행이 없는 분기만 OFS를 쓴다.
     """
     rev_cond = "AND revenue IS NOT NULL" if require_revenue else ""
     rows = conn.execute(f"""
         WITH base AS (
-            SELECT stock_code, year, quarter, report_type, operating_profit, revenue,
+            SELECT stock_code, year, quarter, operating_profit, revenue,
                    (CAST(year AS INTEGER) * 4 + CAST(quarter AS INTEGER)) AS qidx
-            FROM financial_data
-            WHERE is_annual=0 AND quarter BETWEEN 1 AND 4
-              AND operating_profit IS NOT NULL {rev_cond}
-        ),
-        pick AS (
-            SELECT stock_code, report_type,
-                   ROW_NUMBER() OVER (
-                       PARTITION BY stock_code
-                       ORDER BY MAX(qidx) DESC,
-                                CASE report_type WHEN 'CFS' THEN 0 ELSE 1 END
-                   ) AS prn
-            FROM base GROUP BY stock_code, report_type
+            FROM {preferred_period_source('financial_data', 'f')} f
+            WHERE f.is_annual=0 AND f.quarter BETWEEN 1 AND 4
+              AND f.operating_profit IS NOT NULL {rev_cond}
         ),
         q AS (
             SELECT b.*,
                    ROW_NUMBER() OVER (PARTITION BY b.stock_code ORDER BY b.qidx DESC) AS rn
             FROM base b
-            JOIN pick p ON p.stock_code = b.stock_code
-                       AND p.report_type = b.report_type AND p.prn = 1
         )
         SELECT stock_code,
                MAX(CASE WHEN rn=1 THEN year END)             AS yr0,
@@ -2080,23 +2152,28 @@ def _load_quarterly_pl_pivot(conn, require_revenue: bool = True) -> list:
 
 def _last_two_consecutive_q(conn, table: str, stock_code: str, field: str,
                             extra_where: str = "", q_range: str = "1 AND 4"):
-    """같은 report_type에서 연속한 최근 두 분기 (cur, prev), 없으면 None.
-    (CFS·OFS가 같은 분기에 공존해 LIMIT 2가 같은 분기의 두 basis를 비교하던 문제 방지 —
-    tenbagger_engine._last_two_consecutive_quarters와 동일 규칙)"""
+    """연속한 최근 두 분기 (cur, prev), 없으면 None.
+
+    ``preferred_period_source``가 분기마다 CFS→OFS fallback을 적용한다. 같은
+    basis가 연속 두 분기를 덮으면 그 값을 쓰고, CFS-only/OFS-only 기간이
+    섞여 같은 basis가 2개 미만이면 기간 fallback 결과를 그대로 비교한다
+    (CFS 부재만으로 신호를 통째로 버리지 않는다).
+    """
     rows = conn.execute(f"""
         SELECT year, quarter, report_type, {field}
-        FROM {table}
-        WHERE stock_code=? AND is_annual=0 AND quarter BETWEEN {q_range}
-          AND {field} IS NOT NULL {extra_where}
-        ORDER BY year DESC, quarter DESC, CASE report_type WHEN 'CFS' THEN 0 ELSE 1 END
+        FROM {preferred_period_source(table, 't')} t
+        WHERE t.stock_code=? AND t.is_annual=0 AND t.quarter BETWEEN {q_range}
+          AND t.{field} IS NOT NULL {extra_where}
+        ORDER BY year DESC, quarter DESC
         LIMIT 12
     """, (stock_code,)).fetchall()
-    if not rows:
+    if len(rows) < 2:
         return None
     same = [r for r in rows if r[2] == rows[0][2]]
-    if len(same) < 2:
+    pair = same if len(same) >= 2 else rows
+    if len(pair) < 2:
         return None
-    (y0, q0, _, v0), (y1, q1, _, v1) = same[0], same[1]
+    (y0, q0, _, v0), (y1, q1, _, v1) = pair[0], pair[1]
     if (int(y0) * 4 + int(q0)) - (int(y1) * 4 + int(q1)) != 1:
         return None
     return float(v0), float(v1)
@@ -2882,8 +2959,8 @@ def _calc_threshold(conn, name, params, stock_code):
 
     elif name == 'debt_ratio':
         if not stock_code: return 'gray', None, '종목 필요'
-        row = conn.execute("""
-            SELECT total_liabilities, total_equity FROM financial_data
+        row = conn.execute(f"""
+            SELECT total_liabilities, total_equity FROM {preferred_period_source('financial_data', 'f')} f
             WHERE stock_code=? AND total_liabilities IS NOT NULL AND total_equity > 0
               AND is_annual = 0
             ORDER BY year DESC, quarter DESC LIMIT 1
@@ -2963,12 +3040,11 @@ def _calc_ma_position(conn, params, stock_code):
 def _calc_financial(conn, params, stock_code):
     if not stock_code: return 'gray', None, '종목 필요'
     check_eps = params.get('check_eps_trend', False)
-    rows = conn.execute("""
+    rows = conn.execute(f"""
         SELECT year, quarter, revenue, operating_profit, net_income, eps, is_annual
-        FROM financial_data WHERE stock_code=? AND is_annual=0
-          AND report_type = (SELECT b.report_type FROM financial_data b WHERE b.stock_code=? AND b.is_annual=0  ORDER BY b.year DESC, b.quarter DESC, CASE b.report_type WHEN 'CFS' THEN 0 ELSE 1 END LIMIT 1)
+        FROM {preferred_period_source('financial_data', 'f')} f WHERE stock_code=? AND is_annual=0
         ORDER BY year DESC, quarter DESC LIMIT 5
-    """, (stock_code, stock_code)).fetchall()  # 2026-09-24: CFS/OFS 혼재 시 rows[4]가 전년동기가 아니었음
+    """, (stock_code,)).fetchall()  # 2026-09-24: CFS/OFS 혼재 시 rows[4]가 전년동기가 아니었음
     if not rows: return 'gray', None, '재무 데이터 없음'
 
     if check_eps:
@@ -3102,29 +3178,17 @@ def _get_graham_data(conn, stock_code: str) -> dict:
     """
     import math
 
-    # 종목별 선호 report_type (없으면 CFS 기본값 — 기존 확립 관행)
-    cfg_row = conn.execute(
-        "SELECT config_value FROM stock_collection_config "
-        "WHERE stock_code=? AND config_key='preferred_report_type'",
-        (stock_code,),
-    ).fetchone()
-    preferred_rt = cfg_row[0] if cfg_row and cfg_row[0] else "CFS"
-    rt_sql = "report_type = 'OFS'" if preferred_rt == "OFS" else "(report_type = 'CFS' OR report_type IS NULL)"
-
-    # 최근 8개 분기 중 (year,quarter)별로 선호 report_type을 우선 채택해 중복 제거
+    # 최근 8개 분기. preferred_period_source가 (year,quarter)마다 CFS→OFS
+    # 순서로 정확히 한 행을 고르며, 명시적 preferred_report_type=OFS는
+    # CFS로 되돌아가지 않는다. CFS 행의 결측 필드는 OFS 값으로 채우지 않는다.
     q_rows = conn.execute(f"""
         WITH ranked AS (
             SELECT year, quarter, eps, bps, net_income, total_equity, roe,
-                   ROW_NUMBER() OVER (
-                       PARTITION BY year, quarter
-                       ORDER BY CASE WHEN {rt_sql} THEN 0 ELSE 1 END,
-                                CASE WHEN data_source='fnguide' THEN 0 ELSE 1 END,
-                                id DESC
-                   ) rn
-            FROM financial_data
+                   1 AS rn
+            FROM {preferred_period_source('financial_data', 'f')} f
             WHERE stock_code=? AND is_annual=0 AND quarter BETWEEN 1 AND 4
         )
-        SELECT * FROM ranked WHERE rn=1
+        SELECT * FROM ranked
         ORDER BY year DESC, quarter DESC
         LIMIT 8
     """, (stock_code,)).fetchall()
@@ -3894,7 +3958,8 @@ def calc_trend_candidates(conn=None) -> list:
         # 점수 높은 순 정렬, 동점이면 시총 큰 것 우선 (주도주 우선)
         # 상위 20종목으로 압축 (미너비니 로직 목표: 전체 2,000종목 → 10~20개 최상급 주도주)
         candidates.sort(key=lambda x: (x.get('score', 0), x.get('mktcap', 0)), reverse=True)
-        return candidates[:20]
+        from price_freshness import stale_price_status
+        return [x for x in candidates[:20] if not stale_price_status(conn, x.get('stock_code'))['stale']]
 
     finally:
         if own_conn:
@@ -4270,7 +4335,8 @@ def calc_stockeasy_trend_candidates(conn=None) -> list:
                 pass
 
         candidates.sort(key=lambda x: (x.get('score', 0), x.get('mktcap', 0)), reverse=True)
-        return candidates[:70]
+        from price_freshness import stale_price_status
+        return [x for x in candidates[:70] if not stale_price_status(conn, x.get('stock_code'))['stale']]
     finally:
         if own_conn:
             conn.close()
@@ -4291,10 +4357,10 @@ def calc_value_candidates(conn=None) -> list:
 
     try:
         # EPS가 있는 종목 목록 (BPS는 equity/shares로 관산 가능)
-        stocks = conn.execute("""
+        stocks = conn.execute(f"""
             SELECT DISTINCT fd.stock_code,
                    COALESCE(sm.stock_name, su.stock_name, fd.stock_code) AS stock_name
-            FROM financial_data fd
+            FROM {preferred_period_source('financial_data', 'fd')} fd
             LEFT JOIN stock_meta sm ON fd.stock_code = sm.stock_code
             LEFT JOIN (
                 SELECT stock_code, MAX(stock_name) AS stock_name
@@ -4324,33 +4390,22 @@ def calc_value_candidates(conn=None) -> list:
         #     그대로 PER 계산에 사용 — 예: 에이엘티가 2025Q4 반짝 흑자분기(EPS+2779원) 앞뒤로
         #     전부 적자인데도 "PER 3.0 강력 가치매수"로 오탐. CLAUDE.md 8절에 이미 문서화된
         #     정식 규칙(EPS_TTM=최근4분기 합산, BPS_TTM=최근1분기)대로 재계산하도록 수정.
-        #     또한 CFS/OFS 중복 로우가 섞이면 "4개 로우"가 실제로는 2개 분기만 반복 카운트되는
-        #     문제가 있어(routes/tenbagger.py 기존 검증패턴과 동일하게) 종목별 override
-        #     (stock_collection_config.preferred_report_type, 기본 CFS) 기준으로 분기당 1행만
-        #     선택 후 합산.
-        _report_type_overrides = {r[0]: r[1] for r in conn.execute(
-            "SELECT stock_code, config_value FROM stock_collection_config "
-            "WHERE config_key='preferred_report_type'"
-        ).fetchall()}
-        _fin_rows_bulk = conn.execute("""
-            SELECT stock_code, year, quarter, report_type, eps, bps, roe, total_equity, net_income
-            FROM financial_data
-            WHERE eps IS NOT NULL
-              AND is_annual = 0
-              AND stock_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'
-            ORDER BY stock_code, year DESC, quarter DESC
+        #     CFS/OFS 중복 로우는 preferred_period_source가 분기마다 정확히 1행으로
+        #     줄인다. CFS 행이 있는 분기는 CFS, 없는 분기만 OFS를 쓰며, CFS 행의
+        #     eps 결측을 OFS 값으로 채우지 않는다.
+        _fin_rows_bulk = conn.execute(f"""
+            SELECT stock_code, year, quarter, eps, bps, roe, total_equity, net_income,
+                   _basis_used
+            FROM {preferred_period_source('financial_data', 'f')} f
+            WHERE f.eps IS NOT NULL
+              AND f.is_annual = 0
+              AND f.stock_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'
+            ORDER BY f.stock_code, f.year DESC, f.quarter DESC
         """).fetchall()
 
-        # (stock_code, year, quarter) 단위로 report_type 후보를 모은 뒤 종목별 선호타입 선택
-        _variants_by_key: dict = _defaultdict(dict)
-        for sc, y, q, rt, eps, bps, roe, equity, net_inc in _fin_rows_bulk:
-            _variants_by_key[(sc, y, q)][rt] = (eps, bps, roe, equity, net_inc)
-
         _rows_by_sc: dict = _defaultdict(list)
-        for (sc, y, q), variants in _variants_by_key.items():
-            pref = _report_type_overrides.get(sc, "CFS")
-            chosen_row = variants.get(pref) or next(iter(variants.values()))
-            _rows_by_sc[sc].append((y, q, *chosen_row))
+        for sc, y, q, eps, bps, roe, equity, net_inc, _basis in _fin_rows_bulk:
+            _rows_by_sc[sc].append((y, q, eps, bps, roe, equity, net_inc))
         for sc in _rows_by_sc:
             _rows_by_sc[sc].sort(key=lambda r: (r[0], r[1]), reverse=True)
 
@@ -4484,7 +4539,8 @@ def calc_value_candidates(conn=None) -> list:
 
         # 점수 높은 순으로 정렬
         candidates.sort(key=lambda x: x.get('score', 0), reverse=True)
-        return candidates
+        from price_freshness import stale_price_status
+        return [x for x in candidates if not stale_price_status(conn, x.get('stock_code'))['stale']]
 
     finally:
         if own_conn:
@@ -4535,13 +4591,13 @@ def calc_top20_candidates(conn=None) -> list:
         # 가장 최근 분기 실적을 stock_code별로 1건만 (EPS 부호 무관하게 최신 데이터)
         # 이후 Python에서 EPS > 0 AND op > 0 필터링
         fin_map = {}   # stock_code → {eps, bps, op_positive}
-        _recent_fin = conn.execute("""
+        _recent_fin = conn.execute(f"""
             SELECT stock_code, eps, bps, operating_profit, revenue,
                    year * 10 + quarter AS yyyyq
-            FROM financial_data
-            WHERE is_annual = 0
-              AND stock_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'
-            ORDER BY stock_code, year DESC, quarter DESC
+            FROM {preferred_period_source('financial_data', 'f')} f
+            WHERE f.is_annual = 0
+              AND f.stock_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'
+            ORDER BY f.stock_code, f.year DESC, f.quarter DESC
         """).fetchall()
         _seen_fin = set()
         for sc, eps, bps, op_profit, rev, yyyyq in _recent_fin:
@@ -4743,7 +4799,8 @@ def calc_top20_candidates(conn=None) -> list:
 
         # 점수 높은 순, 동점 시 추세 우선
         candidates.sort(key=lambda x: (x['score'], x['track_a'], x['track_b']), reverse=True)
-        return candidates[:20]
+        from price_freshness import stale_price_status
+        return [x for x in candidates[:20] if not stale_price_status(conn, x.get('stock_code'))['stale']]
 
     finally:
         if own_conn:
@@ -4760,15 +4817,14 @@ def _calc_earnings_quality(conn, stock_code: str) -> tuple:
     반환: (quality_score 0~4, detail_str)
     """
     try:
-        rows = conn.execute("""
+        rows = conn.execute(f"""
             SELECT year, quarter, operating_profit
-            FROM financial_data
+            FROM {preferred_period_source('financial_data', 'f')} f
             WHERE stock_code=? AND is_annual=0
               AND operating_profit IS NOT NULL
-              AND report_type = (SELECT b.report_type FROM financial_data b WHERE b.stock_code=? AND b.is_annual=0 AND b.operating_profit IS NOT NULL ORDER BY b.year DESC, b.quarter DESC, CASE b.report_type WHEN 'CFS' THEN 0 ELSE 1 END LIMIT 1)
             ORDER BY year DESC, quarter DESC
             LIMIT 8
-        """, (stock_code, stock_code)).fetchall()  # 2026-09-24: 단일 basis(8행=실제 8분기)
+        """, (stock_code,)).fetchall()  # 2026-09-24: 단일 basis(8행=실제 8분기)
 
         if not rows:
             return 0, "실적데이터없음"
@@ -4977,16 +5033,15 @@ def calc_combo_v2(conn=None) -> list:
         # ── 실적 데이터 bulk 로드 ──────────────────────────────────
         # 최신 분기 영업이익이 양수인 종목만 대상
         profitable_codes = set()
-        _fin_rows = conn.execute("""
+        _fin_rows = conn.execute(f"""
             SELECT stock_code
             FROM (
                 SELECT stock_code, operating_profit,
                        ROW_NUMBER() OVER (
                            PARTITION BY stock_code
-                           ORDER BY year DESC, quarter DESC,
-                                    CASE WHEN report_type='CFS' THEN 0 ELSE 1 END
+                           ORDER BY year DESC, quarter DESC
                        ) AS rn
-                FROM financial_data
+                FROM {preferred_period_source('financial_data', 'f')} f
                 WHERE is_annual=0
                   AND stock_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'
             ) latest
@@ -5819,9 +5874,9 @@ def calc_kiwoom_conditions(conn=None, strategy: str = "all") -> dict:
 
         # 3. 최근 분기 매출 YoY (성장률 계산용)
         #    최근 2년치 연간 데이터로 YoY 추정
-        fin_rows = conn.execute("""
+        fin_rows = conn.execute(f"""
             SELECT f.stock_code, f.year, f.quarter, f.revenue
-            FROM financial_data f
+            FROM {preferred_period_source('financial_data', 'f')} f
             WHERE f.is_annual=0 AND f.revenue IS NOT NULL AND f.revenue > 0
               AND f.year >= 2022
             ORDER BY f.stock_code, f.year DESC, f.quarter DESC

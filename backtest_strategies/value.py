@@ -22,13 +22,14 @@ from backtest_common import (
     logger,
     sqlite3,
 )
+from signal_data_gate import preferred_period_source
 
 def _build_peg_map(conn) -> Dict[str, list]:
     """종목별 (avail_date, -PEG) 정렬 리스트. 부호를 반전해 '클수록 좋음'으로 통일
     (entry_bonus_fn과 동일 관례). EPS 역성장(적자전환/역성장) 연도는 PEG 정의상 제외."""
-    rows = conn.execute("""
-        SELECT stock_code, year, eps FROM financial_data
-        WHERE is_annual=1 AND report_type='CFS' AND eps IS NOT NULL AND eps>0
+    rows = conn.execute(f"""
+        SELECT stock_code, year, eps FROM {preferred_period_source('financial_data', 'f')} f
+        WHERE is_annual=1 AND eps IS NOT NULL AND eps>0
         ORDER BY stock_code, year
     """).fetchall()
     by_code: Dict[str, list] = {}
@@ -159,7 +160,8 @@ def run_backtest_value(start_date: str, end_date: str,
                     value_trap_gate: bool = False,  # 2026-09-06 실험(opt-in) — _run_generic_backtest 참조
                     value_trap_min_tvol_억: float = 3.0,
                     value_trap_max_concentration: float = 50.0,
-                    value_trap_extreme_concentration: float = 75.0) -> str:
+                    value_trap_extreme_concentration: float = 75.0,
+                    legacy_mode: bool = False) -> str:
     """V1 가치매수 (Graham 내재가치 25%+ 할인 OR PBR<0.7 AND PER<10) — 하락장 무관 매수
 
     data_asof_ts: 2026-09-04 신규. 재무데이터 실시간 보정 잡과의 경쟁으로 인한
@@ -193,6 +195,7 @@ def run_backtest_value(start_date: str, end_date: str,
         stop_loss=-0.12, take_profit=0.25,
         mktcap_min=500,     # 500억+ (억원 단위)
         max_new_per_month=10,
+        legacy_mode=legacy_mode,
         use_market_filter=False,      # 하락장에서도 저평가 종목 매수
         strategy_key='v1_value',
         # sell_signal_fn=_sell_signal_v2,  # 스마트머니이탈 테스트: 효과 없음(5.1%→5.0%), 기본값 사용

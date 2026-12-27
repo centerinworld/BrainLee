@@ -104,7 +104,8 @@ def run_backtest_piotroski_value(
              AND d.quarter=4 AND d.is_annual=1
             WHERE f.is_annual=1 AND f.year BETWEEN 2015 AND 2025 AND f.updated_at<=?
             ORDER BY f.stock_code, f.year,
-                     CASE f.report_type WHEN 'CFS' THEN 0 ELSE 1 END
+                     CASE f.report_type WHEN 'CFS' THEN 0 ELSE 1 END,
+                     f.updated_at DESC, f.id DESC
             """,
             (effective_data_asof_ts,),
         ).fetchall()
@@ -138,7 +139,8 @@ def run_backtest_piotroski_value(
             FROM cash_flow_data
             WHERE is_annual=1 AND year BETWEEN 2015 AND 2025 AND updated_at<=?
             ORDER BY stock_code,year,
-                     CASE report_type WHEN 'CFS' THEN 0 ELSE 1 END
+                     CASE report_type WHEN 'CFS' THEN 0 ELSE 1 END,
+                     updated_at DESC, id DESC
             """,
             (effective_data_asof_ts,),
         ).fetchall():

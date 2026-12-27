@@ -1,12 +1,13 @@
-from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Request, BackgroundTasks
+from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Request, BackgroundTasks, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
-from sqlalchemy import case
+from sqlalchemy import case, text
 import models, schemas, crud, processor, screener, ai_analyzer
 from database import get_db, engine
 import logging
 import re
+import os
 import sqlite3
 from datetime import datetime, date, timedelta
 from pathlib import Path
@@ -16,9 +17,40 @@ from hs_trade_lab.app.main import app as hs_trade_lab_app
 from hs_trade_lab.semiconductor_value_lab.fastapi_app import app as semiconductor_value_lab_app
 from db_utils import connect_stock_db
 from db_compat import install_sqlite_primary_router, primary_database_label, connect_primary_db
+from signal_data_gate import (pick_preferred_period_rows, preferred_period_source,
+                              preferred_report_type_for,
+                              preferred_report_type_period_predicate,
+                              read_series_preferred)
 from config import IS_POSTGRES
+from endpoint_swr_cache import endpoint_swr_cache, BoundedTTLMap, estimate_size, swr_endpoint
 
 install_sqlite_primary_router()
+
+# Startup cache work is intentionally lazy. A dashboard restart should make
+# the API available before any optional cache is rebuilt, and only one warmup
+# is allowed to run at a time below.
+_STARTUP_WARMUP_DELAY_SECONDS = 15
+_STARTUP_WARMUP_GAP_SECONDS = 3
+
+
+def _startup_memory_guard() -> bool:
+    """Return whether an optional startup warmup is safe to begin."""
+    try:
+        import psutil
+
+        memory = psutil.virtual_memory()
+        available = int(getattr(memory, "available", 0) or 0)
+        percent = float(getattr(memory, "percent", 100.0) or 100.0)
+        allowed = available >= 768 * 1024 * 1024 and percent < 90.0
+        if not allowed:
+            logger.warning(
+                "[캐시워밍] memory guard denied: available=%dMiB percent=%.1f",
+                available // (1024 * 1024), percent,
+            )
+        return allowed
+    except Exception as exc:
+        logger.warning("[캐시워밍] memory guard unavailable; skipping optional warmups: %s", exc)
+        return False
 
 # 로깅 설정
 logging.basicConfig(level=logging.INFO)
@@ -31,10 +63,20 @@ logger.info(f"  IS_POSTGRES: {IS_POSTGRES}")
 logger.info(f"  Primary Database Label: {primary_database_label()}")
 
 # 데이터베이스 테이블 생성 (상시 동기화)
-models.Base.metadata.create_all(bind=engine)
+if os.environ.get("RUNTIME_SKIP_DB_INIT") != "1":
+    models.Base.metadata.create_all(bind=engine)
 
 app = FastAPI(title="주식 분석 백엔드 (프로젝트 안티그래비티)")
+from routes._guard import require_mutation_guard
+app.router.dependencies.append(Depends(require_mutation_guard))
+from news.api import build_router as _build_news_router
+app.include_router(_build_news_router(), prefix="/api/news", tags=["news"])
 app.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=5)
+try:
+    from route_access_counter import RouteAccessMiddleware as _RouteAccessMiddleware
+    app.add_middleware(_RouteAccessMiddleware)
+except Exception:
+    logger.exception("route access counter middleware unavailable")
 # 2026-09-25 (§11 S0): 터널(인터넷) 경유 쓰기·민감 API는 API_WRITE_TOKEN 필요. 로컬 호출은 영향 없음. security_gate.py 참고.
 from security_gate import api_token_gate as _api_token_gate
 app.middleware("http")(_api_token_gate)
@@ -83,18 +125,27 @@ def _is_kr_code(code) -> bool:
 
 
 _collecting: dict      = {}   # stock_code -> "running"|"done"
-_valuation_cache: dict = {}   # stock_code -> {per,pbr,cached_at,...}
+_valuation_cache = BoundedTTLMap(4096, 4 * 1024 * 1024, 64 * 1024, 86400)
 _us_biotech_refresh_state: dict = {
     "status": "idle", "started_at": None, "finished_at": None,
     "min_market_cap": None, "limit": None, "result": None, "error": None,
 }
-_market_info_cache: dict = {} # stock_code -> {market,mktcap,mktcap_rank,cached_at}
-_signal_cache: dict = {}      # 'market' or stock_code -> {results, cached_at}
+_market_info_cache = BoundedTTLMap(2048, 4 * 1024 * 1024, 64 * 1024, 3600)
+_SIGNAL_PRECOMPUTE_KEYS = {
+    'market', 'trend_candidates', 'value_candidates', 'top20_candidates',
+    'fin_screener', 'combo_candidates', 'combo_meta', 'combo_v2',
+    'kiwoom_cond_all', '_computing_fin_screener', '_computing_combo_v2',
+}
+_signal_cache = BoundedTTLMap(
+    32, 32 * 1024 * 1024, 8 * 1024 * 1024,
+    persistent_keys=lambda key: key in _SIGNAL_PRECOMPUTE_KEYS,
+    logger=logger,
+)
 _macro_rt_running = False
 _macro_rt_last_ts = 0.0
 _MACRO_RT_MIN_INTERVAL = 180.0  # 초: 실시간 매크로 강제 갱신 최소 간격
 _us_sp500_cache: dict = {"symbols": set(), "ts": 0.0}
-_us_stock_detail_cache: dict = {}
+_us_stock_detail_cache = BoundedTTLMap(64, 32 * 1024 * 1024, 8 * 1024 * 1024, 3600)
 _us_stock_base_items_cache: dict = {"ts": 0.0, "items": []}
 
 
@@ -155,7 +206,9 @@ from routes.market_indicators  import router as _market_indicators_router
 from routes.quant_major_indicators import router as _quant_major_indicators_router
 from routes.extra_signals      import router as _extra_signals_router
 from routes.stock_analysis_rs  import router as _stock_analysis_rs_router
+from routes.stockeasy_metrics_api import router as _se_metrics_router  # 2026-10-28 스탁이지 정의 RS·시장신호·신고가
 from routes.market_radar       import router as _market_radar_router
+from routes.semiconductor_memory import router as _semiconductor_memory_router
 from routes.sector_define      import router as _sector_define_router
 from routes.kis_trading        import router as _kis_trading_router
 from routes.dart_contracts     import router as _dart_contracts_router
@@ -196,6 +249,14 @@ from routes.llm_proxy          import router as _llm_proxy_router
 from routes.system_map         import router as _system_map_router
 from routes.paper_trading      import router as _paper_trading_router
 from routes.stock_bundle       import router as _stock_bundle_router
+from routes.cell_status       import router as _cell_status_router
+from routes.surge_drop         import router as _surge_drop_router
+from routes.energy_outlook      import router as _energy_outlook_router
+from routes.cherry_notes        import router as _cherry_notes_router
+from routes.feedback_board       import router as _feedback_board_router
+from routes.data_health         import router as _data_health_router
+from routes.gems               import router as _gems_router
+from routes.worklog            import router as _worklog_router
 import sys as _sys
 _sys.path.insert(0, "/Volumes/Realtek_NVME/stock_dashboard/runtime/ETF_check")
 from routes_etf                import router as _etf_check_router
@@ -214,8 +275,10 @@ app.include_router(_market_indicators_router,  prefix="/api/market-indicators", 
 app.include_router(_quant_major_indicators_router, prefix="/api/quant-major-indicators", tags=["quant-major-indicators"])
 app.include_router(_extra_signals_router,      prefix="/api/extra-signals",      tags=["extra-signals"])
 app.include_router(_stock_analysis_rs_router,  prefix="/api/stock-analysis-rs",  tags=["stock-analysis-rs"])
+app.include_router(_se_metrics_router, prefix="/api/se-metrics", tags=["se-metrics"])
 app.include_router(_etf_check_router)  # prefix: /api/etf-check (router 내부 정의)
 app.include_router(_market_radar_router,  prefix="/api/market-radar",   tags=["market-radar"])
+app.include_router(_semiconductor_memory_router, prefix="/api/semiconductor", tags=["semiconductor"])
 app.include_router(_sector_define_router, prefix="/api/sector-define",  tags=["sector-define"])
 app.include_router(_employment_v2_router)  # prefix: /api/employment-v2 (router 내부 정의)
 app.include_router(_kis_trading_router)
@@ -267,6 +330,14 @@ app.include_router(_llm_proxy_router)
 app.include_router(_system_map_router, prefix="/api/sysmap", tags=["sysmap"])   # 관리자 전용 시스템 지도(security_gate OWNER_GET_PREFIXES)
 app.include_router(_paper_trading_router, tags=["paper-trading"])               # ★ 전략센터 가상매매(sc_paper) — 2026-10-02
 app.include_router(_stock_bundle_router, tags=["stock-bundle"])                 # ★ 국내종목 상세 API 번들 — 2026-10-02
+app.include_router(_cell_status_router, tags=["cell-status"])
+app.include_router(_surge_drop_router, prefix="/api/surge-drop", tags=["surge-drop"])
+app.include_router(_energy_outlook_router, prefix="/api/energy-outlook", tags=["energy-outlook"])   # ★ Stock Lab 에너지 투자 가이드(트릴리온 채널 원문 기반) — 2026-10-17
+app.include_router(_cherry_notes_router, prefix="/api/cherry-notes", tags=["cherry-notes"])   # ★ 체리형부 채널 정리(관리자 전용, security_gate) — 2026-10-17
+app.include_router(_feedback_board_router, prefix="/api/feedback", tags=["feedback"])   # ★ 사이트 개선 요청 게시판(외부 접수 공개, 상태변경 관리자) — 2026-11-21
+app.include_router(_data_health_router, prefix="/api/data-health", tags=["data-health"])   # ★ 데이터 건강 감시 결과 — 2026-11-21
+app.include_router(_gems_router, prefix="/api/gems", tags=["gems"])
+app.include_router(_worklog_router, prefix="/api/worklog", tags=["worklog"])
 
 
 def _send_telegram(msg: str, dedup_key: str = ""):
@@ -284,35 +355,20 @@ def _get_cached_valuation(stock_code: str) -> dict:
 
 
 def _scrape_naver(stock_code: str) -> dict:
-    """네이버 금융 PER/PBR 스크래핑. URL: .naver (구 .nhn 아님), EUC-KR."""
+    """네이버 증권 PER/PBR/EPS (모바일 JSON API). 2026-11 finance.naver.com HTML 이 막혀 API 로 교체."""
     empty = {"per": None, "pbr": None, "trailing_eps": None,
              "forward_per": None, "source": None}
     if not (stock_code and stock_code.isdigit() and len(stock_code) == 6):
         return empty
     try:
-        import requests as _r
-        from bs4 import BeautifulSoup
-        res = _r.get(
-            f"https://finance.naver.com/item/main.naver?code={stock_code}",
-            headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                                   "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                     "Referer": "https://finance.naver.com/"},
-            timeout=8,
-        )
-        res.encoding = "euc-kr"
-        soup = BeautifulSoup(res.text, "html.parser")
-        def _n(sel):
-            t = soup.select_one(sel)
-            if not t: return None
-            s = t.text.strip().replace(",","").replace("N/A","").strip()
-            try: return float(s) if s else None
-            except: return None
-        per, pbr, eps = _n("em#_per"), _n("em#_pbr"), _n("em#_eps")
-        if per is None and pbr is None and eps is None:
-            logger.warning(f"[Naver] {stock_code}: 파싱 없음")
+        from collectors.naver_mobile_api import get_integration
+        d = get_integration(stock_code)
+        if not d or (d["per"] is None and d["pbr"] is None and d["eps"] is None):
+            logger.warning(f"[Naver] {stock_code}: 값 없음")
             return empty
-        logger.info(f"[Naver] {stock_code}: PER={per} PBR={pbr}")
-        return {"per": per, "pbr": pbr, "trailing_eps": eps, "forward_per": None, "source": "네이버금융"}
+        logger.info(f"[Naver] {stock_code}: PER={d['per']} PBR={d['pbr']}")
+        return {"per": d["per"], "pbr": d["pbr"], "trailing_eps": d["eps"],
+                "forward_per": d["cns_per"], "source": "네이버증권"}
     except Exception as e:
         logger.warning(f"[Naver] {stock_code}: {e}")
         return empty
@@ -376,10 +432,13 @@ def _collect_dart_to_db(stock_code: str, db, latest_only: bool = False) -> int:
                 continue
             # 이미 DB에 있으면 스킵 (연간/분기 구분해서 체크)
             is_annual_flag = (rcode == "11011")
+            # financial_data is keyed by the fiscal key; year/qnum here are the DART key.
+            import fiscal_period as _fp
+            _fy, _fq = _fp.to_fiscal(stock_code, year, qnum, is_annual_flag)
             exists = db.query(models.FinancialData).filter(
                 models.FinancialData.stock_code == stock_code,
-                models.FinancialData.year       == year,
-                models.FinancialData.quarter    == qnum,
+                models.FinancialData.year       == _fy,
+                models.FinancialData.quarter    == _fq,
                 models.FinancialData.is_annual  == is_annual_flag,
                 models.FinancialData.data_source == "dart",
             ).first() is not None
@@ -428,12 +487,16 @@ def _collect_dart_to_db(stock_code: str, db, latest_only: bool = False) -> int:
                 elif any(k in acc for k in ["현금및현금성자산","현금성자산"]):          m["cash"] = val
             # 2026-10-04: 순이익·자본 연결=지배주주(검산 통과 시만), 비12월 결산은 회계 기준 키(fiscal_period.to_fiscal)
             try:
+                import fin_norm
+                # Keep this legacy endpoint on the same statement-aware path as
+                # the scheduled collector. Keyword parsing can select CFS
+                # total equity (including NCI) instead of parent equity.
+                m.update(fin_norm.canonical_values_from_rows(
+                    fn_data.to_dict(orient="records"), fs))
                 from collectors.dart_collector import _apply_parent_basis
                 _apply_parent_basis(fn_data, m)
             except Exception:
                 pass
-            import fiscal_period as _fp
-            _fy, _fq = _fp.to_fiscal(stock_code, year, qnum, rcode == "11011")
             try:
                 fin = schemas.FinancialIngest(
                     stock_code=stock_code, year=_fy, quarter=_fq,
@@ -537,10 +600,13 @@ def _collect_dart_cashflow(stock_code: str, db, latest_only: bool = False) -> in
             if year > latest_y or (year == latest_y and qnum > latest_q):
                 continue
             is_annual_flag = (rcode == "11011")
+            # cash_flow_data is keyed by the fiscal key; year/qnum here are the DART key.
+            import fiscal_period as _fp
+            _cfy, _cfq = _fp.to_fiscal(stock_code, year, qnum, is_annual_flag)
             exists = db.query(models.CashFlowData).filter(
                 models.CashFlowData.stock_code == stock_code,
-                models.CashFlowData.year       == year,
-                models.CashFlowData.quarter    == qnum,
+                models.CashFlowData.year       == _cfy,
+                models.CashFlowData.quarter    == _cfq,
                 models.CashFlowData.is_annual  == is_annual_flag,
             ).first() is not None
             if exists:
@@ -583,8 +649,6 @@ def _collect_dart_cashflow(stock_code: str, db, latest_only: bool = False) -> in
                     continue
 
                 try:
-                    import fiscal_period as _fp  # 2026-10-04: 비12월 결산 회계 기준 키
-                    _cfy, _cfq = _fp.to_fiscal(stock_code, year, qnum, is_annual_flag)
                     cf = schemas.CashFlowIngest(
                         stock_code=stock_code, year=_cfy, quarter=_cfq,
                         is_annual=is_annual_flag, report_type=fs, **m)
@@ -626,7 +690,6 @@ def _upsert_cashflow(db, cf: schemas.CashFlowIngest):
     try:
         import sqlite3 as _sl_wg
         _c = connect_primary_db()
-        _wg_ensure_schema(_c)
         ok, fixed, _ = _wg_gate_cashflow_row(_c, {
             "stock_code": row.stock_code,
             "year": row.year,
@@ -662,7 +725,6 @@ def _upsert_cashflow(db, cf: schemas.CashFlowIngest):
     try:
         import sqlite3 as _sl_wg
         _c = connect_primary_db()
-        _wg_ensure_schema(_c)
         _wg_upsert_canonical_cashflow(_c, {
             "stock_code": row.stock_code,
             "year": row.year,
@@ -922,6 +984,10 @@ def _realtime_fetch_macro(db) -> None:
             prices = _download_prices(symbol, "5d" if _gap_days <= 3 else "1mo")
             if not prices:
                 continue
+            from collectors.macro_price_filter import drop_weekend_macro_rows
+            prices = drop_weekend_macro_rows(prices, symbol)
+            if not prices:
+                continue
             prices = _filter_broad_index_prices(symbol, prices)
             from macro_data_quality import filter_plausible_price_rows
             prices, rejected = filter_plausible_price_rows(symbol, prices)
@@ -943,6 +1009,8 @@ def _realtime_fetch_macro(db) -> None:
                         f"[RT-MacroGuard] {symbol}: 급변 {diff_pct:.2f}% (prev={prev_c:.4f}, new={latest.close:.4f}) 재파싱"
                     )
                     retry_prices = _download_prices(symbol, "10d")
+                    if retry_prices:
+                        retry_prices = drop_weekend_macro_rows(retry_prices, symbol)
                     if retry_prices:
                         retry_latest = max(retry_prices, key=lambda p: p.date)
                         retry_diff = abs((retry_latest.close - prev_c) / prev_c * 100.0) if prev_c else 0.0
@@ -1362,15 +1430,117 @@ def _process_ai_combo_autotrade(combo_stocks: list):
 
 @app.on_event("startup")
 async def startup_event():
+    try:
+        from scripts.dilution_event_relation import ensure_current_view
+        conn = connect_primary_db(lock_timeout=5.0)
+        try:
+            ensure_current_view(conn)
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        logger.warning("dilution current-view bootstrap failed; continuing startup", exc_info=True)
     from notifier import load_history as _notifier_load
+    from write_protection import start_periodic_write_protection_metrics
+    # Write-gate DDL belongs to deployment/startup, never to an ingest request.
+    # A bounded lock timeout prevents startup migration from wedging the API.
+    _wg_conn = None
+    try:
+        _wg_conn = connect_primary_db(timeout=30, lock_timeout=5)
+        _wg_ensure_schema(_wg_conn)
+        _wg_conn.commit()
+    except Exception as exc:
+        logger.warning("write-gate schema initialization failed; continuing startup: %s", exc)
+    finally:
+        if _wg_conn is not None:
+            _wg_conn.close()
     _notifier_load()
+    start_periodic_write_protection_metrics()
     _scheduler.start()
 
     # 서버 시작 직후 시그널 캐시 즉시 워밍업 (프론트 첫 로딩 시 10초 대기 방지)
     def _warm_cache():
-        _tm.sleep(3)  # 서버 완전 기동 대기
+        _tm.sleep(_STARTUP_WARMUP_DELAY_SECONDS)  # 서버 완전 기동 및 첫 요청 우선
         logger.info("[캐시워밍] 시작 — 시장시그널·스크리너 사전계산")
-        _run_screener_precompute()
+        first_warmup = True
+        for warm_fn in (
+            # Non-financial page-level SWR caches: use the route handlers so
+            # the warm-up follows the exact cache keys and compute functions
+            # used by the corresponding GET requests.
+            lambda: globals()["get_db_stats"](),
+            lambda: __import__("routes.global_macro", fromlist=["get_dashboard"]).get_dashboard(),
+            lambda: __import__("routes.reports", fromlist=["get_report_sectors"]).get_report_sectors(),
+            lambda: __import__("routes.strategy_data_lab", fromlist=["get_strategy_data_lab"]).get_strategy_data_lab(
+                limit=15),
+            lambda: __import__("routes.backtest", fromlist=["get_strategy_research_summary"]).get_strategy_research_summary(),
+            lambda: __import__("routes.backtest", fromlist=["get_strategy_center_audit"]).get_strategy_center_audit(),
+            lambda: _run_screener_precompute(),
+            lambda: __import__("routes.research_lab", fromlist=["price_integrity"]).price_integrity(),
+            lambda: __import__("routes.kiwoom", fromlist=["kiwoom_data_status"]).kiwoom_data_status(),
+            lambda: __import__("routes.tenbagger", fromlist=["triple_winners_by_year"]).triple_winners_by_year(
+                start_year=2020, end_year=2026, limit_per_year=80,
+                min_multiple=3.0, max_multiple=50.0, min_price=100.0),
+            lambda: __import__("routes.tenbagger", fromlist=["get_turnaround_filter"]).get_turnaround_filter(
+                depr_threshold=20.0, revenue_qoq_streak=1, revenue_yoy_streak=1,
+                loss_improve_threshold=20.0, min_score=3, limit=100),
+            lambda: __import__("routes.tenbagger", fromlist=["get_action_signals_api"]).get_action_signals_api(limit=50),
+            lambda: __import__("routes.tenbagger", fromlist=["get_empirical_scoreboard"]).get_empirical_scoreboard(
+                min_score=55.0, limit=250000),
+            lambda: __import__("routes.tenbagger", fromlist=["get_bq_composite"]).get_bq_composite(limit=100),
+            lambda: __import__("routes.sector_taxonomy", fromlist=["overview"]).overview(),
+            lambda: __import__("routes.us_virtual_trading", fromlist=["us_virtual_candidates"]).us_virtual_candidates(limit=20),
+            lambda: __import__("routes.surge_drop", fromlist=["get_candidates"]).get_candidates(
+                as_of=None, lookback_sessions=120, min_runup_pct=40, min_crash_pct=10, limit=100),
+            lambda: __import__("routes.surge_drop", fromlist=["strategy_candidates"]).strategy_candidates(as_of=None, limit=30),
+            lambda: globals()["get_macro_dashboard"](),
+            lambda: __import__("routes.buy_candidates", fromlist=["get_buy_candidates"]).get_buy_candidates(),
+            lambda: __import__("routes.backtest", fromlist=["get_backtest_matrix"]).get_backtest_matrix(include_legacy=True),
+            lambda: __import__("routes.backtest", fromlist=["get_backtest_matrix"]).get_backtest_matrix(include_legacy=False),
+            lambda: __import__("routes.backtest", fromlist=["get_monthly_picks"]).get_monthly_picks(
+                signal_date=None, top_n=5, sizing="vol_inv"),
+            lambda: __import__("routes.backtest", fromlist=["list_strategy_combinations"]).list_strategy_combinations(),
+            lambda: __import__("routes.market_radar", fromlist=["get_market_radar_all"]).get_market_radar_all(),
+            lambda: __import__("routes.market_radar", fromlist=["get_sector_us_overnight_signals"]).get_sector_us_overnight_signals(),
+            lambda: __import__("routes.sector_rotation", fromlist=["get_sector_us_leadlag"]).get_sector_us_leadlag(universe="sp500"),
+            lambda: __import__("routes.signals", fromlist=["get_v12_sector_megatrend"]).get_v12_sector_megatrend(),
+            lambda: __import__("routes.signals", fromlist=["get_v10_earnings_explosion"]).get_v10_earnings_explosion(),
+            lambda: __import__("routes.signals", fromlist=["get_v11_turnaround"]).get_v11_turnaround(),
+        ):
+            if not _startup_memory_guard():
+                logger.warning("[캐시워밍] memory guard denied; remaining warmups deferred to lazy request paths")
+                return
+            if not first_warmup:
+                _tm.sleep(_STARTUP_WARMUP_GAP_SECONDS)
+            first_warmup = False
+            try:
+                warm_fn()
+            except Exception:
+                logger.exception("[캐시워밍] 엔드포인트 사전계산 실패")
+
+        # 급등락 분석은 cold path가 길기 때문에, 저비용 워밍업이 끝난 뒤
+        # 짧게 양보하고 프론트 기본 요청과 동일한 SWR 키를 순차 생성한다.
+        _tm.sleep(1)
+        for warm_fn in (
+            lambda: __import__("routes.surge_drop", fromlist=["get_backtest"]).get_backtest(
+                start=None, end=None, lookback_sessions=120, min_runup_pct=40,
+                min_crash_pct=10, hold_days=10, round_trip_cost_bps=0,
+                risk_managed=False),
+            lambda: __import__("routes.surge_drop", fromlist=["compare_strategies"]).compare_strategies(
+                start=None, end=None, min_crash_pct=10, hold_days=10),
+            lambda: __import__("routes.surge_drop", fromlist=["walk_forward"]).walk_forward(
+                start=None, end=None, min_crash_pct=10, hold_days=10),
+            lambda: __import__("routes.surge_drop", fromlist=["operational_backtest"]).operational_backtest(
+                start=None, end=None, hold_days=10, round_trip_cost_bps=50,
+                max_positions=10),
+        ):
+            if not _startup_memory_guard():
+                logger.warning("[캐시워밍] memory guard denied; remaining cold-path warmups deferred")
+                return
+            try:
+                warm_fn()
+            except Exception:
+                logger.exception("[캐시워밍] 급등락 분석 엔드포인트 사전계산 실패")
+            _tm.sleep(_STARTUP_WARMUP_GAP_SECONDS)
         logger.info("[캐시워밍] 완료")
 
     _th.Thread(target=_warm_cache, daemon=True, name="StartupCacheWarm").start()
@@ -1379,7 +1549,9 @@ async def startup_event():
 
 @app.on_event("shutdown")
 async def shutdown_event():
+    from write_protection import stop_periodic_write_protection_metrics
     _scheduler.stop()
+    stop_periodic_write_protection_metrics()
     logger.info("서버 종료 — 스케줄러 중지")
 
 # [CORS] 로컬 개발 + Cloudflare Tunnel 외부 접속 허용.
@@ -1473,17 +1645,30 @@ def get_realtime_prices(db: Session = Depends(get_db)):
 
 
 @app.get("/api/realtime/macro")
-def get_realtime_macro(db: Session = Depends(get_db)):
+def get_realtime_macro():
     """
     매크로 지표 최신값 반환 (300초 폴링용).
     - 장 시간: Yahoo Finance 즉시 갱신 후 DB 최신값 반환
     - 장 외: DB 저장된 최신값 바로 반환
     반환: { index:{KOSPI,KOSDAQ}, vix:{...}, commodities:{...} }
     """
-    # 무거운 Yahoo 갱신은 백그라운드 비동기 처리하고, API는 즉시 DB 최신값을 반환.
-    if _is_market_hours() or _is_us_market_hours() or _us_macro_stale(db):
-        _trigger_macro_refresh_async()
-    result = processor.get_macro_status(db)
+    return endpoint_swr_cache.get(
+        ("realtime-macro",),
+        _compute_realtime_macro,
+        ttl=300,
+    )
+
+
+def _compute_realtime_macro():
+    # 요청 범위 세션은 응답 후 닫히므로(SWR 백그라운드 갱신에서 재사용 불가) 계산마다 자체 세션을 연다.
+    db = _SessionLocal()
+    try:
+        # 무거운 Yahoo 갱신은 백그라운드 비동기 처리하고, API는 즉시 DB 최신값을 반환.
+        if _is_market_hours() or _is_us_market_hours() or _us_macro_stale(db):
+            _trigger_macro_refresh_async()
+        result = processor.get_macro_status(db)
+    finally:
+        db.close()
     result.setdefault("index",       {})
     result.setdefault("vix",         {"value": 0, "change": 0, "date": "-", "history": []})
     result.setdefault("commodities", {})
@@ -1507,23 +1692,72 @@ def get_market_info(stock_code: str, refresh: bool = False, db: Session = Depend
     if not _is_kr_code(stock_code):
         return {"market": None, "mktcap": None, "mktcap_rank": None}
 
+    # Feed the Kiwoom margin collector's daily-priority queue.  The table is
+    # created by the collector; failures here must never affect stock-page
+    # reads, especially during a first deployment before that job has run.
+    try:
+        db.execute(text("""
+            INSERT INTO stock_page_views(stock_code, last_viewed_at)
+            VALUES (:code, CURRENT_TIMESTAMP)
+            ON CONFLICT(stock_code) DO UPDATE
+            SET last_viewed_at=excluded.last_viewed_at
+        """), {"code": stock_code.upper()})
+        db.commit()
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+
     # ── 캐시 확인 (1시간 유효) ──────────────────────────────────
     cached = _market_info_cache.get(stock_code, {})
     cache_age = _tm.time() - cached.get("cached_at", 0)
-    if cached and cache_age < 3600 and not refresh:
+    # 이전 네이버 장애 응답(Npay/증권 제목 또는 NULL 시총)을 프로세스
+    # 재시작 없이도 폐기한다. DB 정본이 있으면 아래 조회가 즉시 복구한다.
+    cached_bad = (
+        str(cached.get("stock_name") or "").lower().find("npay") >= 0
+        or "증권" in str(cached.get("stock_name") or "")
+        or (cached.get("market") is None and cached.get("mktcap") is None)
+    )
+    if cached and cache_age < 3600 and not refresh and not cached_bad:
         return cached
+    if cached_bad:
+        _market_info_cache.pop(stock_code, None)
 
     result = {"market": None, "mktcap": None, "mktcap_rank": None, "stock_name": None}
 
-    # ── 시장구분: DB 먼저 확인 ──────────────────────────────────
+    # ── 정본 마스터: stock_universe 우선, stock_meta 보조 ─────────
+    # stock_universe.market_cap은 억원 단위이며, 외부 페이지는 정본이 아니다.
+    universe = db.execute(text("""
+        SELECT stock_name, market, market_cap
+        FROM stock_universe
+        WHERE stock_code = :code
+        ORDER BY base_date DESC NULLS LAST, id DESC
+        LIMIT 1
+    """), {"code": stock_code}).mappings().first()
     meta = db.query(models.StockMeta).filter(
         models.StockMeta.stock_code == stock_code
     ).first()
-    if meta:
-        result["market"]     = meta.market
+    if universe:
+        result["market"] = universe.get("market")
+        result["stock_name"] = universe.get("stock_name")
+        result["mktcap"] = universe.get("market_cap")
+        if result["market"] and result["mktcap"] is not None:
+            rank = db.execute(text("""
+                SELECT COUNT(*) + 1
+                FROM stock_universe
+                WHERE market = :market AND market_cap > :mktcap
+            """), {"market": result["market"], "mktcap": result["mktcap"]}).scalar()
+            result["mktcap_rank"] = int(rank or 1)
+    elif meta:
+        result["market"] = meta.market
         result["stock_name"] = meta.stock_name
 
-    # ── 네이버 금융 스크래핑 (시총·순위·시장구분) ───────────────
+    # ── DB에 없을 때만 네이버 fallback (Npay/증권 제목은 거부) ────
+    if universe:
+        result["cached_at"] = _tm.time()
+        _market_info_cache[stock_code] = result
+        return result
     try:
         import requests as _req, re as _re_mi
         from bs4 import BeautifulSoup as _BS
@@ -1567,7 +1801,8 @@ def get_market_info(stock_code: str, refresh: bool = False, db: Session = Depend
                 nm = t.get_text(strip=True)
                 if ":" in nm: nm = nm.split(":")[0].strip()
                 if nm and len(nm) < 30:
-                    result["stock_name"] = nm
+                    if "Npay" not in nm and "증권" not in nm:
+                        result["stock_name"] = nm
                     break
 
         # 시가총액 — table.tb_type1 에서 "시가총액(억)" 행
@@ -1952,15 +2187,6 @@ def _build_us_stock_base_items() -> list:
     conn.row_factory = _sl3.Row
     rows = conn.execute(
         """
-        WITH latest_price AS (
-            SELECT p.ticker, p.date AS latest_date, p.close AS latest_close
-            FROM us_price_history p
-            JOIN (
-                SELECT ticker, MAX(date) AS max_date
-                FROM us_price_history
-                GROUP BY ticker
-            ) mx ON mx.ticker = p.ticker AND mx.max_date = p.date
-        )
         SELECT m.ticker,
                m.country,
                COALESCE(s.market_cap, m.market_cap, r.market_cap, 0) AS market_cap,
@@ -1984,7 +2210,13 @@ def _build_us_stock_base_items() -> list:
         LEFT JOIN us_frontend_snapshot s ON s.ticker = m.ticker
         LEFT JOIN radar_market_cache r ON r.ticker = m.ticker
         LEFT JOIN us_factor_snapshot f ON f.ticker = m.ticker
-        LEFT JOIN latest_price lp ON lp.ticker = m.ticker
+        LEFT JOIN LATERAL (
+            SELECT p.date AS latest_date, p.close AS latest_close
+            FROM us_price_history p
+            WHERE p.ticker = m.ticker
+            ORDER BY p.date DESC
+            LIMIT 1
+        ) lp ON TRUE
         WHERE UPPER(COALESCE(m.country,''))='US'
           AND m.ticker IS NOT NULL AND m.ticker <> ''
         ORDER BY market_cap DESC, m.ticker ASC
@@ -2031,7 +2263,13 @@ def _get_us_stock_base_items_cached() -> list:
         return _us_stock_base_items_cache["items"]
     items = _build_us_stock_base_items()
     _us_stock_base_items_cache["ts"] = now
-    _us_stock_base_items_cache["items"] = items
+    if estimate_size(items) <= 8 * 1024 * 1024:
+        _us_stock_base_items_cache["items"] = items
+    else:
+        # Do not retain or timestamp an oversized result: return this full
+        # response, then rebuild on the next request instead of serving [].
+        _us_stock_base_items_cache["ts"] = 0.0
+        _us_stock_base_items_cache["items"] = []
     return items
 
 
@@ -2087,8 +2325,24 @@ def get_us_indices():
     return out
 
 
+_US_TABLES_READY = False
+_US_TABLES_LOCK = _th.Lock()
+
+
 def _ensure_us_tables() -> None:
+    global _US_TABLES_READY
+    if _US_TABLES_READY:
+        return
+    with _US_TABLES_LOCK:
+        if _US_TABLES_READY:
+            return
+        if _ensure_us_tables_unlocked():
+            _US_TABLES_READY = True
+
+
+def _ensure_us_tables_unlocked() -> bool:
     import sqlite3 as _sl3
+    ddl_ok = True
     conn = connect_primary_db(timeout=120)
     conn.execute("PRAGMA busy_timeout=120000")
     conn.execute(
@@ -2190,6 +2444,7 @@ def _ensure_us_tables() -> None:
             try:
                 conn.execute(f"ALTER TABLE us_price_history ADD COLUMN {col} {typ}")
             except Exception:
+                ddl_ok = False
                 pass  # DB locked 시 무시 (다음 재시작 시 재시도)
 
     conn.execute(
@@ -2256,6 +2511,7 @@ def _ensure_us_tables() -> None:
             try:
                 conn.execute(f"ALTER TABLE us_factor_snapshot ADD COLUMN {col} {typ}")
             except Exception:
+                ddl_ok = False
                 pass
     conn.execute(
         """
@@ -2319,6 +2575,7 @@ def _ensure_us_tables() -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_us_disclosures_ticker_date ON us_disclosures(ticker, filing_date DESC)")
     conn.commit()
     conn.close()
+    return ddl_ok
 
 
 def _us_to_float(v):
@@ -2364,6 +2621,9 @@ def _refresh_us_stock_data(ticker: str) -> dict:
         if h is not None and not h.empty:
             for d, row in h.iterrows():
                 dstr = d.strftime("%Y-%m-%d") if hasattr(d, "strftime") else str(d)[:10]
+                # 2026-10-17: 장중·미확정 행은 Close가 NaN — 그대로 REPLACE하면 06:30 수집기의 정상 종가를 빈 값으로 덮어쓴다.
+                if _us_to_float(row.get("Close")) is None:
+                    continue
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO us_price_history (ticker, date, open, high, low, close, volume, created_at)
@@ -4272,9 +4532,17 @@ def get_latest_report(stock_code: str, db: Session = Depends(get_db)):
     return report
 
 @app.get("/api/dashboard/financial-table/{stock_code}")
-def get_financial_table(stock_code: str, type: str = "annual", report_type: str = "CFS", db: Session = Depends(get_db)):
-    """재무제표 반환. ?type=annual(기본,연간5년) 또는 ?type=quarter(분기8개) &report_type=CFS|OFS"""
-    return processor.get_financial_summary(db, stock_code, data_type=type, report_type=report_type)
+def get_financial_table(stock_code: str, response: Response, type: str = "annual", report_type: str = "CFS", db: Session = Depends(get_db)):
+    """재무제표 반환. ?type=annual(기본,연간5년) 또는 ?type=quarter(분기8개) &report_type=CFS|OFS
+
+    적용 기준은 응답 헤더 X-Report-Type-Used(CFS|OFS)로 알린다. 반환 행은 요청 report_type만 따른다(연간 부재 시 분기 대체 조회는 기존대로 필터 없음)
+    (7fc9185의 지주사 OFS 우선·CFS 부재 fallback은 2026-11-14 되돌림). 본문은 기존과 동일한 배열이다."""
+    basis: dict = {}
+    data = processor.get_financial_summary(db, stock_code, data_type=type, report_type=report_type, basis_out=basis)
+    if basis.get("used"):
+        response.headers["X-Report-Type-Used"] = str(basis["used"])
+        response.headers["X-Report-Type-Requested"] = str(basis.get("requested") or "")
+    return data
 
 def _kis_est_num(v):
     try:
@@ -4580,36 +4848,40 @@ def _calc_ttm_fundamentals(stock_code: str, report_type: str = "CFS") -> dict:
 
     try:
         conn = connect_stock_db(timeout=30, row_factory=sqlite3.Row)
-        if report_type == "OFS":
-            rt_sql = "report_type = 'OFS'"
-        else:
-            rt_sql = "(report_type = 'CFS' OR report_type IS NULL)"
-
-        rows = conn.execute(f"""
-            WITH ranked AS (
+        # Explicit OFS stays authoritative; otherwise CFS wins per period and
+        # OFS is used only where CFS has no row for that exact period.
+        if str(report_type).upper() == "OFS":
+            # Explicit OFS is authoritative even when the stock's configured
+            # preference is CFS, so this must read OFS directly rather than
+            # asking the config-aware period selector.
+            rows = conn.execute("""
+                WITH ranked AS (
+                    SELECT year, quarter, revenue, operating_profit, net_income, eps,
+                           report_type, data_source,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY year, quarter
+                               ORDER BY CASE WHEN data_source = 'fnguide' THEN 0
+                                             WHEN data_source LIKE '%q4%' THEN 1
+                                             WHEN data_source = 'dart' THEN 2
+                                             ELSE 3 END,
+                                        id DESC
+                           ) rn
+                    FROM financial_data
+                    WHERE stock_code = ? AND is_annual = 0 AND quarter BETWEEN 1 AND 4
+                      AND report_type = 'OFS'
+                )
                 SELECT year, quarter, revenue, operating_profit, net_income, eps,
-                       report_type, data_source, id,
-                       ROW_NUMBER() OVER (
-                           PARTITION BY year, quarter
-                           ORDER BY
-                             CASE WHEN report_type = ? THEN 0 WHEN report_type IS NULL THEN 1 ELSE 2 END,
-                             CASE WHEN data_source = 'fnguide' THEN 0
-                                  WHEN data_source LIKE '%q4%' THEN 1
-                                  WHEN data_source = 'dart' THEN 2
-                                  ELSE 3 END,
-                             id DESC
-                       ) rn
-                FROM financial_data
-                WHERE stock_code = ?
-                  AND is_annual = 0
-                  AND quarter BETWEEN 1 AND 4
-                  AND {rt_sql}
+                       report_type, data_source
+                FROM ranked WHERE rn = 1
+                ORDER BY year DESC, quarter DESC LIMIT 8
+            """, (stock_code,)).fetchall()
+            basis = "OFS"
+        else:
+            basis, _pref_rows = read_series_preferred(
+                conn, stock_code, is_annual=False, limit=8,
+                columns=("revenue", "operating_profit", "net_income", "eps"),
             )
-            SELECT * FROM ranked
-            WHERE rn = 1
-            ORDER BY year DESC, quarter DESC
-            LIMIT 8
-        """, (report_type, stock_code)).fetchall()
+            rows = _pref_rows
 
         if len(rows) < 4:
             conn.close()
@@ -4676,6 +4948,7 @@ def _calc_ttm_fundamentals(stock_code: str, report_type: str = "CFS") -> dict:
             "per": per,
             "source": "financial_data quarterly",
             "message": None,
+            "report_basis": basis,
         }
     except Exception as exc:
         logger.warning("[TTM] %s 계산 실패: %s", stock_code, exc)
@@ -4713,11 +4986,15 @@ def get_cashflow_table(stock_code: str, type: str = "annual", report_type: str =
     _conn.row_factory = _sl.Row
 
     is_annual = (type != "quarter")
-    # report_type 필터: CFS → CFS + NULL, OFS → OFS만
-    if report_type == "OFS":
+    # Explicit ?report_type=OFS is authoritative.  The default CFS request
+    # now applies the documented period-level fallback instead of switching
+    # the whole series only when the stock has zero CFS rows: CFS wins each
+    # period it has, OFS fills exactly the periods CFS lacks.
+    if str(report_type).upper() == "OFS":
         _rt_sql = "AND (report_type = 'OFS')"
     else:
-        _rt_sql = "AND (report_type = 'CFS' OR report_type IS NULL)"
+        _rt_sql = ("AND " + preferred_report_type_period_predicate(
+            "cash_flow_data", "cash_flow_data"))
 
     if is_annual:
         # 연간: DART 최우선 → FnGuide(연간CF 정확, capex 없음) → NULL Q4증분(capex 있으나 CF 오류)
@@ -5013,6 +5290,41 @@ def get_cashflow_table(stock_code: str, type: str = "annual", report_type: str =
         except Exception:
             pass
     return result
+
+
+@app.get("/api/dashboard/cashflow-detail/{stock_code}")
+def get_cashflow_detail(stock_code: str, report_type: str = "CFS",
+                        year: int | None = None, quarter: int | None = None,
+                        limit: int = 500):
+    """Read governed DART cash-flow detail; missing migration means empty data."""
+    conn = connect_primary_db()
+    try:
+        clauses = ["stock_code = ?", "report_type = ?"]
+        params: list[object] = [stock_code, str(report_type or "CFS").upper()]
+        if year is not None:
+            clauses.append("year = ?")
+            params.append(year)
+        if quarter is not None:
+            clauses.append("quarter = ?")
+            params.append(quarter)
+        safe_limit = max(1, min(int(limit or 500), 2000))
+        rows = conn.execute(
+            "SELECT stock_code, year, quarter, report_type, account_id, label, "
+            "amount_ytd, amount_3m, rcept_no, source, amount_raw, amount_cash_effect, "
+            "amount_raw_3m, amount_cash_effect_3m, category, direction "
+            "FROM cash_flow_detail WHERE " + " AND ".join(clauses) +
+            " ORDER BY year DESC, quarter DESC, account_id, label LIMIT ?",
+            (*params, safe_limit),
+        ).fetchall()
+        return [dict(row) for row in rows]
+    except Exception as exc:
+        # The endpoint is additive and must not make existing dashboards fail
+        # before the explicitly gated migration has been applied.
+        if "cash_flow_detail" in str(exc).lower():
+            return []
+        raise
+    finally:
+        conn.close()
 
 
 @app.post("/api/commands/refresh-cashflow/{stock_code}")
@@ -5385,11 +5697,10 @@ def get_data_quality(stock_code: str):
         return "ok"
 
     # ── 2. CF NULL 현황 (최근 3년 연간) ─────────────────────────────
-    cf_rows = conn.execute("""
+    cf_rows = conn.execute(f"""
         SELECT year, depreciation, capex, operating_cf, investing_cf, financing_cf, cash_end
-        FROM cash_flow_data
+        FROM {preferred_period_source('cash_flow_data', 'c')} c
         WHERE stock_code=? AND is_annual=1 AND year>=2022
-          AND (report_type='CFS' OR report_type IS NULL)
         ORDER BY year DESC LIMIT 3
     """, (stock_code,)).fetchall()
 
@@ -5403,11 +5714,10 @@ def get_data_quality(stock_code: str):
     icf_null   = _null_rate(cf_rows, "investing_cf")
 
     # ── 3. 재무제표 NULL 현황 (최근 3년 연간) ─────────────────────
-    fin_rows = conn.execute("""
+    fin_rows = conn.execute(f"""
         SELECT year, revenue, operating_profit, net_income, total_assets, total_equity
-        FROM financial_data
+        FROM {preferred_period_source('financial_data', 'f')} f
         WHERE stock_code=? AND is_annual=1 AND year>=2022
-          AND (report_type='CFS' OR report_type IS NULL)
         ORDER BY year DESC LIMIT 3
     """, (stock_code,)).fetchall()
 
@@ -5458,6 +5768,58 @@ def get_data_quality(stock_code: str):
         SELECT COUNT(*) FROM cf_validation_flags
         WHERE stock_code=? AND flag_type='FIN_NAVER' AND field='revenue' AND year>=2022
     """, (stock_code,)).fetchone()[0]
+
+    # 2026-10-18: P&L 표시 판정은 최신 field_verification 원장을 우선한다.
+    # cf_validation_flags는 과거 AI 분류/계정 매핑 결과가 남는 레거시 감사 로그라서,
+    # 최신 DART·FnGuide·Naver 재검증이 확정된 종목을 오래된 AMBIGUOUS로 되돌리면 안 된다.
+    current_fin_rows = conn.execute("""
+        SELECT field, status, COUNT(*) AS cnt
+        FROM financial_field_verification
+        WHERE stock_code=? AND field IN ('revenue', 'operating_profit')
+        GROUP BY field, status
+    """, (stock_code,)).fetchall()
+    current_fin_map = {}
+    for row in current_fin_rows:
+        field = row["field"]
+        status = (row["status"] or "").strip()
+        item = current_fin_map.setdefault(field, {
+            "total": 0, "confirmed": 0, "confirmed_3": 0, "investigating": 0,
+        })
+        cnt = int(row["cnt"] or 0)
+        item["total"] += cnt
+        if status.startswith("확정"):
+            item["confirmed"] += cnt
+            if "3소스" in status:
+                item["confirmed_3"] += cnt
+        elif status == "원인 조사":
+            item["investigating"] += cnt
+
+    # 같은 원장의 연도별 상태도 보관해 연도×항목 매트릭스가 레거시 플래그를
+    # 다시 사용하지 않도록 한다. 동일 연도에 여러 상태가 있으면 원인 조사 > 확정
+    # > 미확인 순으로 보수적으로 선택한다.
+    current_fin_year_map = {}
+    current_fin_year_rows = conn.execute("""
+        SELECT year, field, status
+        FROM financial_field_verification
+        WHERE stock_code=? AND field IN ('revenue', 'operating_profit', 'net_income')
+    """, (stock_code,)).fetchall()
+    for row in current_fin_year_rows:
+        year = int(row["year"])
+        field = row["field"]
+        status = (row["status"] or "").strip()
+        if status == "원인 조사":
+            rank = 3
+            normalized = "current_ambiguous"
+        elif status.startswith("확정"):
+            rank = 2
+            normalized = "current_confirmed_3" if "3소스" in status else "current_confirmed"
+        else:
+            rank = 1
+            normalized = "current_unverified"
+        key = (year, field)
+        previous = current_fin_year_map.get(key)
+        if previous is None or rank > previous["rank"]:
+            current_fin_year_map[key] = {"rank": rank, "status": normalized}
 
     conn.close()
 
@@ -5539,9 +5901,17 @@ def get_data_quality(stock_code: str):
         """
         nm = fin_naver_map.get(fd, {})
         nc = fin_cross_map.get(fd, {})
+        current = current_fin_map.get(fd)
         naver_confirmed = nm.get("confirmed", 0) > 0
         naver_ambiguous = nm.get("ambiguous", 0) > 0
         cross_ambiguous = nc.get("ambiguous", 0) > 0
+
+        # 최신 원장에 해당 필드의 모든 검증 행이 확정이면 레거시 플래그보다 우선한다.
+        if current and current["total"] > 0:
+            if current["investigating"] > 0:
+                return "ambiguous"
+            if current["confirmed"] == current["total"]:
+                return "current_confirmed_3" if current["confirmed_3"] == current["total"] else "current_confirmed"
 
         # FIN_NAVER AMBIGUOUS는 최우선 경고
         if naver_ambiguous:
@@ -5584,6 +5954,12 @@ def get_data_quality(stock_code: str):
                     "label": f"⚠️ {ambig_field} 재확인 필요",
                     "detail": f"DART·FnGuide·Naver 수치 불일치{fin_yr}",
                     "sources": "DART+FnGuide+Naver"}
+    elif fin_op_st in ("current_confirmed_3", "current_confirmed") and fin_rev_st in ("current_confirmed_3", "current_confirmed"):
+        fin_sources = "DART·FnGuide·Naver" if fin_op_st == "current_confirmed_3" and fin_rev_st == "current_confirmed_3" else "최신 검증 원장"
+        fin_item = {"field": "재무제표 (매출·영업이익)", "status": "confirmed",
+                    "label": "✅ 현행 재검증 확정",
+                    "detail": f"{fin_sources} 기준 매출·영업이익 확정{fin_yr}",
+                    "sources": fin_sources}
     elif fin_op_st == "naver_confirmed":
         # 영업이익 3중(DART·FnGuide·Naver) 검증 완료
         if rev_structural > 0 and rev_total_naver > 0:
@@ -5731,8 +6107,14 @@ def get_data_quality(stock_code: str):
         ORDER BY year DESC
     """, (stock_code,)).fetchall()
 
-    # 2025년 기준 QUARTERLY_4WAY P&L
-    q4way_2025 = [r for r in q4way_rows if r["year"] == 2025 and r["field"] in ("revenue","operating_profit","net_income")]
+    # 가장 최근에 실제로 존재하는 QUARTERLY_4WAY P&L만 요약한다.
+    # 고정된 2025년 기준은 시간이 지나면 오래된 검증 결과를 최신 결과처럼 보이게 한다.
+    _q4way_years = [int(r["year"]) for r in q4way_rows if r["year"] is not None]
+    _q4way_latest_year = max(_q4way_years) if _q4way_years else None
+    q4way_latest = [r for r in q4way_rows
+                    if _q4way_latest_year is not None
+                    and r["year"] == _q4way_latest_year
+                    and r["field"] in ("revenue", "operating_profit", "net_income")]
 
     # 연간별 financial_data 소스 (연간만)
     annual_sources = conn2.execute("""
@@ -5741,18 +6123,25 @@ def get_data_quality(stock_code: str):
                total_assets, total_liabilities, total_equity
         FROM financial_data
         WHERE stock_code=? AND is_annual=1
-          AND year BETWEEN 2016 AND 2025
         ORDER BY year
     """, (stock_code,)).fetchall()
 
     # 분기별 financial_data (검증 대상 분기)
     quarterly_rows = conn2.execute("""
-        SELECT year, quarter, data_source, revenue
+        SELECT year, quarter, data_source, revenue, report_type
         FROM financial_data
         WHERE stock_code=? AND is_annual=0
-          AND year BETWEEN 2019 AND 2025
         ORDER BY year, quarter
     """, (stock_code,)).fetchall()
+
+    # A6: one preferred basis per period (CFS first; OFS only where CFS is
+    # absent).  Explicit/configured OFS never borrows a CFS row.
+    _display_pref = preferred_report_type_for(conn2, stock_code)
+    annual_sources = pick_preferred_period_rows(
+        annual_sources, period_key="year", preferred=_display_pref)
+    quarterly_rows = pick_preferred_period_rows(
+        quarterly_rows, period_key=lambda r: (r["year"], r["quarter"]),
+        preferred=_display_pref)
 
     # naver_financial 수집 여부
     # ⚠️ naver_financial.is_annual은 numeric 컬럼(financial_data와 달리 boolean 아님) —
@@ -5978,7 +6367,7 @@ def get_data_quality(stock_code: str):
     else:
         nc_item = None
 
-    # 2019~2021 한계 안내
+    # 외부 비교 소스가 없는 구간 한계 안내
     if dart_only_years:
         limit_item = {"field": f"구기 데이터 ({min(dart_only_years)}~{max(dart_only_years)}년)",
                       "status": "na",
@@ -6002,35 +6391,35 @@ def get_data_quality(stock_code: str):
                       "sources": "—"}
 
     # 분기 4중 검증 항목 (QUARTERLY_4WAY)
-    if q4way_2025:
-        q4_confirmed = sum(1 for r in q4way_2025 if r["status"] in ("CONFIRMED","CLOSE_MATCH"))
-        q4_ambiguous = sum(1 for r in q4way_2025 if r["status"] == "AMBIGUOUS")
-        q4_open      = sum(1 for r in q4way_2025 if r["status"] == "OPEN")
-        q4_total     = len(q4way_2025)
+    if q4way_latest:
+        q4_confirmed = sum(1 for r in q4way_latest if r["status"] in ("CONFIRMED","CLOSE_MATCH"))
+        q4_ambiguous = sum(1 for r in q4way_latest if r["status"] == "AMBIGUOUS")
+        q4_open      = sum(1 for r in q4way_latest if r["status"] == "OPEN")
+        q4_total     = len(q4way_latest)
         q4_pct       = round(100*q4_confirmed/q4_total) if q4_total > 0 else 0
         # 소스 수 최대값
-        max_src = max((r["source_count"] or 0) for r in q4way_2025)
+        max_src = max((r["source_count"] or 0) for r in q4way_latest)
         src_label = {1:"DART단독", 2:"DART+1소스", 3:"DART+FnGuide+Naver", 4:"4중검증"}.get(max_src, f"{max_src}소스")
         if q4_ambiguous > 0 and q4_ambiguous > q4_total * 0.15:
-            q4way_item = {"field": "분기 4중 검증 (2025, P&L)",
+            q4way_item = {"field": f"분기 4중 검증 ({_q4way_latest_year}, P&L)",
                           "status": "ambiguous",
                           "label": f"⚠️ 불일치 {q4_ambiguous}건 ({round(100*q4_ambiguous/q4_total)}%)",
                           "detail": f"CONFIRMED {q4_confirmed}/{q4_total} ({q4_pct}%) · AMBIGUOUS {q4_ambiguous}건 · {src_label}",
                           "sources": src_label}
         elif q4_confirmed >= q4_total * 0.7:
-            q4way_item = {"field": "분기 4중 검증 (2025, P&L)",
+            q4way_item = {"field": f"분기 4중 검증 ({_q4way_latest_year}, P&L)",
                           "status": "confirmed",
                           "label": f"✅ 교차확인 {q4_pct}%",
                           "detail": f"CONFIRMED {q4_confirmed}/{q4_total} ({q4_pct}%) · {src_label}",
                           "sources": src_label}
         elif q4_open == q4_total:
-            q4way_item = {"field": "분기 4중 검증 (2025, P&L)",
+            q4way_item = {"field": f"분기 4중 검증 ({_q4way_latest_year}, P&L)",
                           "status": "missing",
                           "label": "❌ 교차소스 없음",
                           "detail": "FnGuide·Naver 분기 데이터 미제공",
                           "sources": "DART단독"}
         else:
-            q4way_item = {"field": "분기 4중 검증 (2025, P&L)",
+            q4way_item = {"field": f"분기 4중 검증 ({_q4way_latest_year}, P&L)",
                           "status": "partial",
                           "label": f"△ 부분확인 {q4_pct}%",
                           "detail": f"CONFIRMED {q4_confirmed}/{q4_total} ({q4_pct}%) · {src_label}",
@@ -6188,8 +6577,29 @@ def get_data_quality(stock_code: str):
             grade, grade_label, grade_color = "B+", "핵심 검증(연간 재검증 이견 있음)", "#f59e0b"
 
     # ── 6. 연도×항목 매트릭스 (새 UI용) ─────────────────────────────────
-    # 표시 연도: 최근 7년 (2019~2025)
-    _matrix_years = list(range(2019, 2026))
+    # 표시 연도는 고정 연도가 아니라 실제 연간 값 원장의 최신 7개년으로
+    # 계산한다. 현재연도 미완료 추정치나 특정 종목의 상장 전 공백을 임의로 채우지 않는다.
+    _matrix_year_candidates = set()
+    _candidate_conn = connect_primary_db(timeout=10)
+    try:
+        # 표시 연도는 실제 값 원장에 존재하는 연도만
+        # 사용한다. 소스 스냅샷만 있고 값 원장이 없는 미래 연도는 빈 열로 만들지 않는다.
+        for _year_table in ("financial_data", "cash_flow_data"):
+            try:
+                for _yr_row in _candidate_conn.execute(
+                    f"SELECT DISTINCT year FROM {_year_table} WHERE stock_code=? AND is_annual=1",
+                    (stock_code,),
+                ).fetchall():
+                    if _yr_row[0] is not None:
+                        _matrix_year_candidates.add(int(_yr_row[0]))
+            except Exception:
+                pass
+    finally:
+        _candidate_conn.close()
+    _matrix_years = sorted(_matrix_year_candidates)[-7:]
+    if not _matrix_years:
+        _matrix_years = [date.today().year]
+    _matrix_year_min, _matrix_year_max = _matrix_years[0], _matrix_years[-1]
 
     # (a) 연도별 financial_data 상태
     _fin_annual = {}  # year -> {rev, op, ni, assets, equity, source, report_type}
@@ -6200,13 +6610,13 @@ def get_data_quality(stock_code: str):
     _mc.row_factory = _sl3.Row
 
     # 연간 재무 (CFS 우선)
-    for r in _mc.execute("""
+    for r in _mc.execute(f"""
         SELECT year, data_source, report_type,
                revenue, operating_profit, net_income, total_assets, total_equity
-        FROM financial_data
-        WHERE stock_code=? AND is_annual=1 AND year BETWEEN 2019 AND 2025
-        ORDER BY year,
-          CASE WHEN (report_type IS NULL OR report_type='CFS') THEN 0 ELSE 1 END,
+        FROM financial_data f
+        WHERE f.stock_code=? AND f.is_annual=1 AND f.year BETWEEN {_matrix_year_min} AND {_matrix_year_max}
+          AND {preferred_report_type_period_predicate('f', 'financial_data')}
+        ORDER BY f.year,
           CASE WHEN data_source LIKE '%fnguide%' THEN 0
                WHEN data_source LIKE '%dart%' THEN 1 ELSE 2 END
     """, (stock_code,)).fetchall():
@@ -6223,13 +6633,13 @@ def get_data_quality(stock_code: str):
             }
 
     # 연간 CF (CFS 우선)
-    for r in _mc.execute("""
+    for r in _mc.execute(f"""
         SELECT year, data_source, report_type,
                operating_cf, investing_cf, financing_cf, capex, depreciation
-        FROM cash_flow_data
-        WHERE stock_code=? AND is_annual=1 AND year BETWEEN 2019 AND 2025
-        ORDER BY year,
-          CASE WHEN (report_type IS NULL OR report_type='CFS') THEN 0 ELSE 1 END,
+        FROM cash_flow_data c
+        WHERE c.stock_code=? AND c.is_annual=1 AND c.year BETWEEN {_matrix_year_min} AND {_matrix_year_max}
+          AND {preferred_report_type_period_predicate('c', 'cash_flow_data')}
+        ORDER BY c.year,
           CASE WHEN data_source LIKE '%fnguide%' THEN 0
                WHEN data_source LIKE '%dart%' THEN 1 ELSE 2 END
     """, (stock_code,)).fetchall():
@@ -6245,6 +6655,27 @@ def get_data_quality(stock_code: str):
                 "rt": r["report_type"] or "CFS",
             }
 
+    # 연도별 검증 스냅샷. 검증 원장이 없는 구간도 실제 스냅샷의
+    # verification_status/note를 사용해 DART 교차검증 여부를 표시한다.
+    _snapshot_sources = {}
+    _snapshot_rows = _mc.execute(f"""
+        SELECT year, data_source, verification_status, verification_note, report_type
+        FROM financial_source_snapshot
+        WHERE stock_code=? AND is_annual=1 AND report_type IN ('CFS','OFS')
+          AND year BETWEEN {_matrix_year_min} AND {_matrix_year_max}
+        ORDER BY CASE WHEN verification_status='verified' THEN 0 ELSE 1 END,
+                 fetched_at DESC
+    """, (stock_code,)).fetchall()
+    for r in pick_preferred_period_rows(
+        _snapshot_rows, period_key="year",
+        preferred=preferred_report_type_for(_mc, stock_code),
+    ):
+        _snapshot_sources.setdefault(int(r["year"]), {
+            "data_source": r["data_source"] or "",
+            "verification_status": r["verification_status"] or "",
+            "verification_note": r["verification_note"] or "",
+        })
+
     # (b) 연도별 검증 플래그 (cf_validation_flags)
     # ⚠️ 2026-09-02: 위 배지(items/ambiguousItems)는 비금융·비지주사인데
     # ai_verdict='STRUCTURAL_DIFF_FINANCIAL_SECTOR' 근거로 CONFIRMED 처리된
@@ -6253,10 +6684,10 @@ def get_data_quality(stock_code: str):
     # (에이엘티 등에서 사용자가 "느낌표 표시가 안 된다"고 지적). 아래에서도
     # 동일 로직으로 CONFIRMED→AMBIGUOUS 재분류해 배지와 매트릭스를 일치시킨다.
     _vflags = {}  # (year, field) -> {status, flag_type}
-    for r in _mc.execute("""
+    for r in _mc.execute(f"""
         SELECT year, field, flag_type, status, ai_verdict, COUNT(*) cnt
         FROM cf_validation_flags WHERE stock_code=?
-          AND year BETWEEN 2019 AND 2025
+          AND year BETWEEN {_matrix_year_min} AND {_matrix_year_max}
         GROUP BY year, field, flag_type, status, ai_verdict
         ORDER BY year, field,
           CASE flag_type WHEN 'FIN_NAVER' THEN 0 WHEN 'FIN_CROSS' THEN 1 WHEN 'MATCH' THEN 2 ELSE 3 END
@@ -6278,10 +6709,10 @@ def get_data_quality(stock_code: str):
     # try/except 폴백은 향후 재발방지용으로 유지.
     _locked_years = set()
     try:
-        for r in _mc.execute("""
+        for r in _mc.execute(f"""
             SELECT DISTINCT year FROM data_lock
             WHERE stock_code=? AND is_locked=1 AND table_name='financial_data'
-              AND year BETWEEN 2019 AND 2025
+              AND year BETWEEN {_matrix_year_min} AND {_matrix_year_max}
         """, (stock_code,)).fetchall():
             _locked_years.add(int(r["year"]))
     except Exception:
@@ -6304,6 +6735,31 @@ def get_data_quality(stock_code: str):
         locked = year in _locked_years
         if not has_data:
             return {"s": "MISS", "src": "—", "locked": locked}
+
+        # 최신 필드별 검증 원장이 있으면 레거시 cf_validation_flags보다 우선한다.
+        # 그래야 확정된 연도가 과거 오탐 플래그 때문에 WARN으로 되돌아가지 않는다.
+        current_vf = current_fin_year_map.get((year, field_key))
+        if current_vf:
+            current_status = current_vf["status"]
+            if current_status == "current_ambiguous":
+                return {"s": "WARN", "src": "D+F+N", "locked": locked}
+            if current_status == "current_confirmed_3":
+                return {"s": "V3", "src": "D+F+N", "locked": locked}
+            if current_status == "current_confirmed":
+                return {"s": "V2", "src": "D+F", "locked": locked}
+
+        snapshot = _snapshot_sources.get(year)
+        if snapshot and field_key in _fin_field_map:
+            source = snapshot["data_source"].lower()
+            note = snapshot["verification_note"]
+            if "dart" in source and "fnguide" in source:
+                return {"s": "V2", "src": "D+F", "locked": locked}
+            if snapshot["verification_status"] == "verified" and "DART교차검증OK" in note:
+                return {"s": "V2", "src": "D+F", "locked": locked}
+            if "dart" in source:
+                return {"s": "V1", "src": "DART", "locked": locked}
+            if "fnguide" in source:
+                return {"s": "V2", "src": "FnG", "locked": locked}
 
         vf = _vflags.get((year, field_key))
         if vf:
@@ -6759,13 +7215,14 @@ def get_stock_fundamentals(stock_code: str, db: Session = Depends(get_db)):
             pass
 
     # ── 재무 DB 확인 → 없으면 동기 수집 ─────────────────────────
-    # 핵심 카드(매출/영업이익/순이익)는 연간 연결(CFS) 기준으로 고정
-    # 동일 연도에 CFS/OFS가 공존할 때 OFS가 섞여 노출되는 문제를 방지한다.
+    # 핵심 카드(매출/영업이익/순이익)도 다른 조회와 같은 기간별 기준을 쓴다:
+    # 해당 연도에 CFS가 있으면 CFS, 없으면 OFS. 연도 전체에서 CFS를 먼저
+    # 정렬하면 CFS가 있는 옛 연도가 OFS만 있는 최신 연도를 가려버린다.
     data = db.query(models.FinancialData).filter(
         models.FinancialData.stock_code == stock_code,
         models.FinancialData.is_annual.is_(True),
+        text(preferred_report_type_period_predicate('financial_data', 'financial_data')),
     ).order_by(
-        case((models.FinancialData.report_type == 'CFS', 0), else_=1),
         models.FinancialData.year.desc(),
         case((models.FinancialData.quarter == 4, 0), (models.FinancialData.quarter == 0, 1), else_=2),
         case((models.FinancialData.data_source == 'dart', 0), (models.FinancialData.data_source == 'fnguide', 1), else_=2),
@@ -6812,8 +7269,9 @@ def get_stock_fundamentals(stock_code: str, db: Session = Depends(get_db)):
             _cur_price = _pr["close"] if _pr else None
             # 최근 연간 EPS/BPS (FnGuide 수집분 우선, 그 다음 DART)
             _fin = _conn_v.execute(
-                """SELECT eps, bps FROM financial_data
-                   WHERE stock_code=? AND is_annual=1 AND year >= 2020
+                f"""SELECT eps, bps FROM financial_data f
+                   WHERE f.stock_code=? AND f.is_annual=1 AND f.year >= 2020
+                     AND {preferred_report_type_period_predicate('f', 'financial_data')}
                    ORDER BY year DESC,
                             (CASE WHEN data_source='fnguide' THEN 0 ELSE 1 END) ASC,
                             (CASE WHEN quarter=4 THEN 0 WHEN quarter=0 THEN 1 ELSE 2 END) ASC,
@@ -6916,7 +7374,7 @@ def get_stock_fundamentals(stock_code: str, db: Session = Depends(get_db)):
             float_shares = shareholder_profile.get("float_shares")
         shares_outstanding = shareholder_profile.get("shares_outstanding") or shares_outstanding
 
-    ttm = _calc_ttm_fundamentals(stock_code, report_type="CFS") if is_kr else {
+    ttm = _calc_ttm_fundamentals(stock_code) if is_kr else {
         "available": False,
         "periods": [],
         "period_start": None,
@@ -7090,11 +7548,18 @@ def rebuild_shareholder_profiles(limit: int = 0):
         logger.error("[shareholder_profile] rebuild failed: %s", e, exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
 
+_READY_REPORTS_CACHE = {"at": 0.0, "data": None}
+_READY_REPORTS_TTL = 300  # 스크리닝 전종목 계산이 7~40초 걸려 5분 캐시
+
+
 @app.get("/api/reports/ready")
 def get_ready_reports(db: Session = Depends(get_db)):
     """
     OpenClaw 전송용(텔레그램 등)으로 스크리닝 통과 종목 및 AI 분석 결과를 통합 반환합니다.
     """
+    _c = _READY_REPORTS_CACHE
+    if _c["data"] is not None and _tm.time() - _c["at"] < _READY_REPORTS_TTL:
+        return _c["data"]
     try:
         passed_stocks = screener.apply_triple_screening(db)
 
@@ -7123,6 +7588,7 @@ def get_ready_reports(db: Session = Depends(get_db)):
                 "ai_report": ai_report_text,
             })
 
+        _c["data"], _c["at"] = results, _tm.time()
         return results
     except Exception as e:
         logger.error(f"최종 리포트 준비 중 오류 발생: {e}")
@@ -7221,6 +7687,13 @@ def command_analyze_stock(stock_name: str, db: Session = Depends(get_db)):
             import sqlite3 as _sl2
             from datetime import date as _date
             from db_utils import stock_db_write_lock as _stock_db_write_lock
+            from trading_calendar import is_kr_trading_day
+
+            # 수급은 거래일에만 바뀐다. 주말·공휴일에 종목 페이지를 열어도
+            # KIS를 반복 호출하지 않고 직전 확정 거래일 데이터를 사용한다.
+            if not is_kr_trading_day(_date.today()):
+                logger.debug(f"[Analyze] {code} 휴장일 수급 갱신 스킵")
+                return
 
             def _do_update(c2):
                 try:
@@ -7230,6 +7703,9 @@ def command_analyze_stock(stock_name: str, db: Session = Depends(get_db)):
                         "SELECT frn_net_buy, inst_net_buy FROM price_history WHERE stock_code=? AND date=?",
                         (code, today_str)
                     ).fetchone()
+                    # End the implicit PostgreSQL read transaction before the
+                    # network call and the 20-second retry delay below.
+                    c2.commit()
                     # 오늘 수급이 없거나 0이면 KIS에서 갱신
                     if row is None or ((row[0] or 0) == 0.0 and (row[1] or 0) == 0.0):
                         trends = kis_client.get_investor_trends_bulk(code)
@@ -7260,8 +7736,13 @@ def command_analyze_stock(stock_name: str, db: Session = Depends(get_db)):
                                 c2.commit()
                                 logger.info(f"[Analyze] {code} 수급 업데이트: {updated_cnt}/{len(trends)}건")
                 except Exception as e2:
+                    try:
+                        c2.rollback()
+                    except Exception:
+                        pass
                     logger.warning(f"[Analyze] {code} 수급 업데이트 오류: {e2}")
 
+            c2 = None
             try:
                 c2 = connect_primary_db(timeout=30)
                 c2.execute("PRAGMA busy_timeout=30000")
@@ -7269,9 +7750,15 @@ def command_analyze_stock(stock_name: str, db: Session = Depends(get_db)):
                 # _bg_collect 완료 대기 후 재시도 (race-condition 방지)
                 _tm.sleep(20)
                 _do_update(c2)
-                c2.close()
             except Exception as e2:
                 logger.warning(f"[Analyze] {code} 수급 스레드 오류: {e2}")
+            finally:
+                if c2 is not None:
+                    try:
+                        c2.rollback()
+                    except Exception:
+                        pass
+                    c2.close()
 
         _th.Thread(target=_update_supply, args=(stock_code,), daemon=True).start()
 
@@ -7305,14 +7792,52 @@ def remove_from_watchlist(stock_code: str, db: Session = Depends(get_db)):
     db.commit()
     return {"status": "success", "removed": stock_code}
 
+def _compute_macro_dashboard():
+    # 요청 범위 세션은 응답 후 닫히므로(SWR 백그라운드 갱신에서 재사용 불가) 계산마다 자체 세션을 연다.
+    db = _SessionLocal()
+    try:
+        result = processor.get_macro_status(db)
+        result.setdefault("index",       {})
+        result.setdefault("vix",         {"value": 0, "change": 0, "date": "-", "history": []})
+        result.setdefault("commodities", {})
+        return result
+    finally:
+        db.close()
+
+
 @app.get("/api/dashboard/macro")
-def get_macro_dashboard(db: Session = Depends(get_db)):
+def get_macro_dashboard():
     """지수, 환율, 원자재 등 매크로 지표 현황을 반환합니다."""
-    result = processor.get_macro_status(db)
-    result.setdefault("index",       {})
-    result.setdefault("vix",         {"value": 0, "change": 0, "date": "-", "history": []})
-    result.setdefault("commodities", {})
-    return result
+    return endpoint_swr_cache.get(
+        ("/api/dashboard/macro",),
+        _compute_macro_dashboard,
+        ttl=300,
+    )
+
+@app.get("/api/dashboard/risk-signals/{stock_code}")
+def get_risk_signals(stock_code: str):
+    from collectors.dart_risk_signal_collector import classify_severity
+    conn = connect_primary_db()
+    try:
+        rows = conn.execute("""SELECT rcept_no,rcept_dt,report_nm,risk_type,status,
+            audit_opinion,source_excerpt FROM dart_risk_signals
+            WHERE stock_code=? AND rcept_dt::date >= (CURRENT_DATE - INTERVAL '3 years')::date
+            ORDER BY rcept_dt DESC LIMIT 100""", (stock_code,)).fetchall()
+        signals = []
+        for r in rows:
+            item = dict(r)
+            severity, reason = classify_severity(
+                item["risk_type"], audit_opinion=item.get("audit_opinion"),
+                report_nm=item.get("report_nm") or "",
+                source_excerpt=item.get("source_excerpt") or "",
+                amount_krw=item.get("amount_krw"),
+            )
+            item.update({"severity": severity, "severity_reason": reason,
+                         "dart_url": f"https://dart.fss.or.kr/dsaf001/main.do?rcpNo={item['rcept_no']}"})
+            signals.append(item)
+        return {"stock_code": stock_code, "risk_signals": signals}
+    finally:
+        conn.close()
 
 @app.get("/api/market-regime")
 def get_market_regime():
@@ -7360,57 +7885,71 @@ def get_market_regime():
 
 
 @app.get("/api/dashboard/stats")
-def get_db_stats(db: Session = Depends(get_db)):
+@swr_endpoint(("dashboard-stats",), 60)
+def get_db_stats():
+    return _compute_db_stats()
+
+
+def _compute_db_stats():
     """Return page-facing collection health derived from dataset contracts."""
-    dataset_health = evaluate_all_contracts()
-    health_by_key = {item["key"]: item for item in dataset_health}
-    freshness = {
-        "kr_price_latest": health_by_key.get("kr_price", {}).get("source_as_of"),
-        "program_market_latest": health_by_key.get("program_market", {}).get("source_as_of"),
-        "program_stock_latest": health_by_key.get("program_stock", {}).get("source_as_of"),
-        "program_market_age_days": health_by_key.get("program_market", {}).get("lag"),
-        "program_stock_age_days": health_by_key.get("program_stock", {}).get("lag"),
-    }
-    stale_items = [
-        {
-            "key": item["key"],
-            "label": item["label"],
-            "latest": item["source_as_of"],
-            "collected_at": item["collected_at"],
-            "expected": item["expected_as_of"],
-            "age_days": item["lag"],
-            "limit_days": next(
-                (contract.allowed_lag for contract in DATASET_CONTRACTS if contract.key == item["key"]),
-                None,
-            ),
-            "status": item["status"],
-            "coverage": item["latest_coverage"],
-            "minimum_coverage": item["minimum_coverage"],
-            "issues": item["issues"],
+    db = _SessionLocal()
+    try:
+        dataset_health = evaluate_all_contracts()
+        health_by_key = {item["key"]: item for item in dataset_health}
+        freshness = {
+            "kr_price_latest": health_by_key.get("kr_price", {}).get("source_as_of"),
+            "program_market_latest": health_by_key.get("program_market", {}).get("source_as_of"),
+            "program_stock_latest": health_by_key.get("program_stock", {}).get("source_as_of"),
+            "program_market_age_days": health_by_key.get("program_market", {}).get("lag"),
+            "program_stock_age_days": health_by_key.get("program_stock", {}).get("lag"),
         }
-        for item in dataset_health
-        if item["status"] != "healthy"
-    ]
+        stale_items = [
+            {
+                "key": item["key"],
+                "label": item["label"],
+                "latest": item["source_as_of"],
+                "collected_at": item["collected_at"],
+                "expected": item["expected_as_of"],
+                "age_days": item["lag"],
+                "limit_days": next(
+                    (contract.allowed_lag for contract in DATASET_CONTRACTS if contract.key == item["key"]),
+                    None,
+                ),
+                "status": item["status"],
+                "coverage": item["latest_coverage"],
+                "minimum_coverage": item["minimum_coverage"],
+                "issues": item["issues"],
+            }
+            for item in dataset_health
+            if item["status"] != "healthy"
+        ]
 
-    if IS_POSTGRES:
-        from routes.tenbagger import get_data_status
-        table_status = get_data_status()
-        stock_count = table_status.get("financial_data", {}).get("stocks", 0)
-        price_records = table_status.get("price_history", {}).get("rows", 0)
-    else:
-        stock_count = db.query(models.FinancialData.stock_code).distinct().count()
-        price_records = db.query(models.PriceHistory).count()
+        if IS_POSTGRES:
+            from routes.tenbagger import get_data_status
+            table_status = get_data_status()
+            # pg_stats.n_distinct is an estimate and can be NULL/0 for a recently
+            # refreshed table.  The dashboard contract needs the exact covered
+            # stock count, so use a small exact aggregate for this one value.
+            stock_count = db.execute(
+                text("SELECT COUNT(DISTINCT stock_code) FROM financial_data")
+            ).scalar() or 0
+            price_records = table_status.get("price_history", {}).get("rows", 0)
+        else:
+            stock_count = db.query(models.FinancialData.stock_code).distinct().count()
+            price_records = db.query(models.PriceHistory).count()
 
-    return {
-        "stock_count": stock_count,
-        "price_records": price_records,
-        "db_path": primary_database_label(),
-        "last_update": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "data_freshness": freshness,
-        "dataset_health": dataset_health,
-        "collection_runs": latest_collection_runs(limit=30),
-        "stale_collection_items": stale_items,
-    }
+        return {
+            "stock_count": stock_count,
+            "price_records": price_records,
+            "db_path": primary_database_label(),
+            "last_update": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "data_freshness": freshness,
+            "dataset_health": dataset_health,
+            "collection_runs": latest_collection_runs(limit=30),
+            "stale_collection_items": stale_items,
+        }
+    finally:
+        db.close()
 
 
 @app.get("/api/dashboard/collection-runs")

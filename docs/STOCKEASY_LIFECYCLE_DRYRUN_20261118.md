@@ -1,0 +1,3 @@
+# Stockeasy lifecycle dry-run
+
+The audit candidate key is `(strategy, date, stock_code)`. Site evidence is ordered before independent replay evidence by timestamp. A candidate is `repairable` only when exactly one matching, complete dated site sell event and exactly one matching, independent dated replay sell event exist, with distinct event IDs and valid order. Partial snapshots, mismatched strategy/date, contradictory state, duplicate events, missing timestamps, and absent independent evidence are `held` with explicit reason codes. The CLI is read-only and emits `writes: 0`; it does not repair or publish any row.

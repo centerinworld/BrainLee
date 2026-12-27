@@ -151,12 +151,14 @@ def action_factors(code, dates_asc, closes_asc, conn):
     """원주가 시계열의 기업행위(무상증자·분할·병합) 보정 계수 목록 [(event_date, factor)].
 
     price_history는 원주가(2026-10-04 정본)라 무상증자일에 가짜 급락이 생겨 이평선·고점이 왜곡된다(494120 큐리오시스 2026-07-15 2:1).
-    corporate_action_events 중 factor_confirmed 만 쓰고, **그날 실제 가격 비율이 계수와 맞을 때만** 적용한다
+    corporate_action_events 중 factor_confirmed 이고 KRX 기준가 배율과 맞는 것(price_factor_check, 2026-12-27)만 쓰고, **그날 실제 가격 비율이 계수와 맞을 때만** 적용한다
     (같은 이벤트가 신주 상장일로 한 번 더 등록된 경우 — 494120 2026-08-21 — 를 걸러냄). 허용: 실제 비율이 계수의 0.6~1.4배."""
     try:
         evs = conn.execute("SELECT event_date, backward_price_factor FROM corporate_action_events WHERE stock_code=? "
                            "AND adjustment_status='factor_confirmed' AND backward_price_factor IS NOT NULL AND backward_price_factor>0 "
                            "AND backward_price_factor<>1 ORDER BY event_date", (code,)).fetchall()
+        from price_factor_check import verified
+        evs = [(d, f) for _, d, f in verified(conn, [(code, d, f) for d, f in evs])]
     except Exception:
         return []
     idx = {str(d)[:10]: k for k, d in enumerate(dates_asc)}

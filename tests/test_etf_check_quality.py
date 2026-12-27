@@ -1,5 +1,12 @@
 import sqlite3
+import sys
 import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).parents[1] / "ETF_check"))
+from ETF_check.publish_direct_stock_daily import _quality_gate
+from ETF_check.verify_daily_pipeline import _partial_allowed
 
 from ETF_check.collector import (
     _append_unprocessed_failures,
@@ -102,6 +109,37 @@ class EtfCheckQualityTest(unittest.TestCase):
         self.assertIsNone(previous)
         self.assertTrue(quality["date_gap_rejected"])
 
+    def test_last_available_gap_fallback_keeps_regime_checks(self):
+        self._insert_day("2026-08-20", 400, 20)
+        self._insert_day("2026-08-06", 400, 20)
+
+        previous, quality = _find_comparable_previous_date(
+            self.conn,
+            "2026-08-20",
+            ["2026-08-06"],
+            max_gap_days=4,
+            allow_last_available_gap=True,
+        )
+
+        self.assertEqual(previous, "2026-08-06")
+        self.assertTrue(quality["compare_with_last_available"])
+        self.assertEqual(quality["gap_days"], 14)
+
+    def test_last_available_gap_fallback_still_rejects_regime_break(self):
+        self._insert_day("2026-08-20", 400, 20)
+        self._insert_day("2026-08-06", 400, 40)
+
+        previous, quality = _find_comparable_previous_date(
+            self.conn,
+            "2026-08-20",
+            ["2026-08-06"],
+            max_gap_days=4,
+            allow_last_available_gap=True,
+        )
+
+        self.assertIsNone(previous)
+        self.assertTrue(quality["regime_break_detected"])
+
     def test_large_ratio_with_etf_count_regime_jump_is_anomaly(self):
         is_bad, reason = _is_etf_change_anomaly(
             {
@@ -169,6 +207,140 @@ class EtfCheckQualityTest(unittest.TestCase):
 
         self.assertEqual(_find_missing_scope_codes(stocks, {"000001"}), ["000002"])
 
+    def test_partial_requires_a_persistable_failed_list(self):
+        self.assertTrue(
+            _partial_allowed(
+                universe=100,
+                successful=99,
+                scale=100,
+                failed_tickers=[{"etf_ticker": "000100", "status": "error"}],
+                failures=["pdf_success_coverage", "pdf_empty_or_error"],
+            )
+        )
+        self.assertFalse(
+            _partial_allowed(
+                universe=100,
+                successful=99,
+                scale=100,
+                failed_tickers=[],
+                failures=["pdf_success_coverage", "pdf_empty_or_error"],
+            )
+        )
+
+    def test_partial_rejects_unknown_non_success_status(self):
+        self.assertFalse(
+            _partial_allowed(
+                universe=100,
+                successful=99,
+                scale=100,
+                failed_tickers=[{"etf_ticker": "000100", "status": "pending"}],
+                failures=["pdf_success_coverage", "pdf_empty_or_error"],
+            )
+        )
+
+    def test_partial_requires_each_failed_ticker_to_be_recorded_once(self):
+        self.assertFalse(
+            _partial_allowed(
+                universe=100,
+                successful=99,
+                scale=100,
+                failed_tickers=[
+                    {"etf_ticker": "000100", "status": "error"},
+                    {"etf_ticker": "000100", "status": "error"},
+                ],
+                failures=["pdf_success_coverage", "pdf_empty_or_error"],
+            )
+        )
+
+    def test_publisher_records_partial_health_with_quality_details(self):
+        import ETF_check.publish_direct_stock_daily as publisher
+
+        result = {
+            "base_date": "20261119",
+            "published": 2500,
+            "positive": 1200,
+            "quality": "partial",
+            "partial": True,
+            "failed_etfs": [{"etf_ticker": "000100", "status": "empty"}],
+        }
+        with patch.object(publisher, "publish", return_value=result), \
+             patch.object(sys, "argv", ["publish_direct_stock_daily.py", "--date", "20261119"]), \
+             patch("collection_health.record_collection_outcome") as record:
+            publisher.main()
+
+        self.assertEqual(record.call_args.kwargs["status"], "partial")
+        self.assertEqual(
+            record.call_args.kwargs["details"],
+            {
+                "base_date": "20261119",
+                "output_count": 2500,
+                "positive_rows": 1200,
+                "quality": "partial",
+                "partial": True,
+                "failed_etfs": [{"etf_ticker": "000100", "status": "empty"}],
+            },
+        )
+
+    def test_publisher_gate_records_issuer_exception_pdf_as_failed(self):
+        class Result:
+            def __init__(self, one=None, many=None):
+                self.one, self.many = one, many
+
+            def fetchone(self):
+                return self.one
+
+            def fetchall(self):
+                return self.many
+
+        class GateConn:
+            def execute(self, sql, params=()):
+                if "etf_delisting_exclusion" in sql:
+                    return []
+                if "etf_universe_daily" in sql and "COUNT" in sql:
+                    return Result(one=(100,))
+                if "etf_pdf_full_snapshot" in sql:
+                    return Result(many=[*(('000100', 'success') for _ in range(98)),
+                                        ('000101', 'error'), ('000102', 'empty')])
+                if "etf_scale_daily" in sql:
+                    return Result(one=(100,))
+                if "etfcheck_k_sample_daily" in sql:
+                    return Result(one=(60, 60))
+                if "etf_source_parity_daily" in sql:
+                    return Result(one=None)
+                if "etf_source_control" in sql:
+                    return Result(one={"mode": "krx_primary", "consecutive_pass_days": 5,
+                                       "last_evaluated_date": "20261119"})
+                raise AssertionError(sql)
+
+        import ETF_check.publish_direct_stock_daily as publisher
+        original = publisher.validated_domestic_exceptions
+        publisher.validated_domestic_exceptions = lambda conn, day: [
+            {"etf_ticker": "000102", "status": "issuer_exception"}
+        ]
+        try:
+            result = _quality_gate(GateConn(), "20261119")
+        finally:
+            publisher.validated_domestic_exceptions = original
+
+        self.assertEqual(
+            result["failed_etfs"],
+            [
+                {"etf_ticker": "000101", "status": "error"},
+                {"etf_ticker": "000102", "status": "empty"},
+            ],
+        )
+        self.assertTrue(result["partial"])
+
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_price_parts_without_price_history_table_returns_null_change():
+    import sqlite3
+    from ETF_check.routes_etf import _price_parts
+    conn = sqlite3.connect(":memory:")
+    assert _price_parts(conn) == ("NULL AS price_change_pct", "")
+    conn.execute("CREATE TABLE price_history(stock_code TEXT, date TEXT, close REAL)")
+    change_sql, join_sql = _price_parts(conn)
+    assert "price_change_pct" in change_sql and "price_history" in join_sql and change_sql != "NULL AS price_change_pct"

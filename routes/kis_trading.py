@@ -285,7 +285,7 @@ def _gate_dilution_risk(c: sqlite3.Connection, stock_code: str, dilution_max: in
     today = datetime.now().strftime("%Y-%m-%d")
     cutoff = (datetime.now() - timedelta(days=365)).strftime("%Y-%m-%d")
     r = c.execute(
-        """SELECT COUNT(*) FROM dilution_events
+        """SELECT COUNT(*) FROM dilution_events_current
            WHERE stock_code=? AND event_type IN ('CB','BW','EB','RIGHTS')
              AND COALESCE(risk_amount_status, 'amount_confirmed') != 'not_amount_applicable'
              AND disclosed_at BETWEEN ? AND ?""",

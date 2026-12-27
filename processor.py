@@ -1,6 +1,7 @@
 from sqlalchemy.orm import Session
 import models
 from datetime import datetime, timedelta
+import math
 import json
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -100,7 +101,7 @@ def _to_uk(val) -> float | None:
         return None
     try:
         return round(float(val) / 1e8, 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -161,11 +162,187 @@ def _calc_eps(eps, net_income, shares_issued):
     if eps is not None and eps != 0.0:
         return eps
     if net_income is not None and net_income != 0 and shares_issued and shares_issued > 0:
-        return round(net_income / shares_issued, 2)
+        try:
+            return round(net_income / shares_issued, 2)
+        except (TypeError, ValueError, OverflowError):
+            return net_income / shares_issued
     return eps
 
 
-def get_financial_summary(db: Session, stock_code: str, data_type: str = "annual", report_type: str = "CFS"):
+def _validated_ebitda(operating_profit, depreciation_amortization):
+    """Response-only EBITDA from validated values on one period basis."""
+    if operating_profit is None or depreciation_amortization is None:
+        return None
+    try:
+        op = float(operating_profit)
+        da = float(depreciation_amortization)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(op) and math.isfinite(da)) or da < 0:
+        return None
+    return _to_uk(op + da)
+
+
+def _payout_ratio(dps, shares, parent_net_income, report_type, is_annual):
+    """Return payout % only when annual DPS and parent-NI bases are aligned."""
+    if not is_annual or str(report_type or "CFS").upper() != "CFS":
+        return None
+    if dps is None or shares is None or parent_net_income is None:
+        return None
+    try:
+        dps = float(dps)
+        shares = float(shares)
+        parent_net_income = float(parent_net_income)
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in (dps, shares, parent_net_income)):
+        return None
+    if dps < 0 or shares <= 0 or parent_net_income <= 0:
+        return None
+    payout = dps * shares / parent_net_income * 100.0
+    return round(payout, 2) if math.isfinite(payout) else None
+
+
+def _add_financial_ratios(rows: list[dict]) -> list[dict]:
+    """Add NULL-safe response-layer ratios in period order.
+
+    Balance-sheet denominators are period-end values.  ROA uses the average of
+    the current and immediately preceding returned period; this is especially
+    important for a synthesized Q4, where the preceding Q3 assets are already
+    available.  If no preceding assets exist, current assets are used as the
+    only observable denominator.  Net debt is the dashboard's conservative
+    stored-balance proxy (total liabilities minus cash); the raw debt
+    components are not canonical columns yet.
+    """
+    ordered = sorted(rows, key=lambda r: _period_sort_key(r.get("period")))
+    previous_assets = None
+    for row in ordered:
+        assets = row.get("assets")
+        net_income = row.get("net_income")
+        if assets is not None and net_income is not None:
+            denominator = assets
+            if previous_assets is not None:
+                denominator = (previous_assets + assets) / 2.0
+            row["roa"] = (net_income / denominator * 100.0) if denominator > 0 else None
+        else:
+            row["roa"] = None
+
+        liabilities = row.get("liabilities")
+        equity = row.get("equity")
+        row["debt_ratio"] = (
+            liabilities / equity * 100.0
+            if liabilities is not None and equity not in (None, 0) else None
+        )
+
+        cash = row.get("cash")
+        row["net_debt"] = (
+            liabilities - cash
+            if liabilities is not None and cash is not None else None
+        )
+
+        interest = row.get("interest_expense")
+        operating_profit = row.get("op_profit")
+        row["interest_coverage"] = (
+            operating_profit / interest
+            if operating_profit is not None and interest is not None and interest > 0 else None
+        )
+        if assets is not None:
+            previous_assets = assets
+
+    # Keep the financial-table response JSON-safe at its single response
+    # builder boundary.  Database fixtures and legacy calculations can carry
+    # IEEE non-finite values even when a derived metric (for example EBITDA)
+    # has already rejected them.  Starlette's JSON response rejects these
+    # values, so expose them as JSON null consistently for amounts and ratios.
+    for row in rows:
+        for key, value in row.items():
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                continue
+            try:
+                if not math.isfinite(float(value)):
+                    row[key] = None
+            except (TypeError, ValueError, OverflowError):
+                row[key] = None
+    return rows
+
+
+def _period_sort_key(period) -> tuple[int, int]:
+    text = str(period or "")
+    match = __import__("re").search(r"(\d{4})\.(\d{2})", text)
+    if match:
+        month = int(match.group(2))
+        return int(match.group(1)), {3: 1, 6: 2, 9: 3, 12: 4}.get(month, 0)
+    annual = __import__("re").search(r"(\d{4})년", text)
+    quarter = __import__("re").search(r"(\d{2})년([1-4])Q", text)
+    if quarter:
+        return 2000 + int(quarter.group(1)), int(quarter.group(2))
+    if annual:
+        return int(annual.group(1)), 4
+    return (0, 0)
+
+
+_DS_PRIORITY = {'dart': 0, 'fnguide': 1}  # DART 최우선 (EPS 정확성)
+
+
+def _row_basis(row) -> str:
+    """Legacy NULL report_type rows are consolidated (CFS) rows."""
+    return "OFS" if str(getattr(row, "report_type", None) or "").upper() == "OFS" else "CFS"
+
+
+def _filter_preferred_period_rows(rows, period_key, report_type: str):
+    """Keep only the preferred basis' rows for each exact period.
+
+    Explicit OFS is authoritative and never borrows CFS.  Otherwise CFS (and
+    legacy NULL) wins whenever the period has a CFS row, and OFS is used only
+    where the period has no CFS row.
+    """
+    explicit_ofs = str(report_type or "CFS").upper() == "OFS"
+    grouped: dict = {}
+    order: list = []
+    for row in rows:
+        key = period_key(row)
+        if key not in grouped:
+            grouped[key] = []
+            order.append(key)
+        grouped[key].append(row)
+    kept = []
+    for key in order:
+        variants = grouped[key]
+        cfs = [r for r in variants if _row_basis(r) == "CFS"]
+        ofs = [r for r in variants if _row_basis(r) == "OFS"]
+        kept.extend(ofs if explicit_ofs else (cfs or ofs))
+    return kept
+
+
+def _pick_one_preferred_period_row(rows, period_key, report_type: str,
+                                   preferred_report_type=None):
+    """Pick one row per exact period using the documented CFS→OFS order."""
+    kept = _filter_preferred_period_rows(rows, period_key, report_type)
+    best: dict = {}
+    for row in kept:
+        key = period_key(row)
+        rank = (
+            0 if preferred_report_type and _row_basis(row) == str(preferred_report_type).upper() else 1,
+            _DS_PRIORITY.get(getattr(row, "data_source", None) or "other", 2),
+            -(getattr(row, "revenue", None) or 0),
+            -(getattr(row, "id", None) or 0),
+        )
+        if key not in best or rank < best[key][0]:
+            best[key] = (rank, row)
+    return [v[1] for v in best.values()]
+
+
+def _basis_summary(rows, requested: str) -> str:
+    bases = {_row_basis(r) for r in rows}
+    if not bases:
+        return "OFS" if str(requested or "CFS").upper() == "OFS" else "CFS"
+    if len(bases) == 1:
+        return next(iter(bases))
+    return "MIXED"
+
+
+def get_financial_summary(db: Session, stock_code: str, data_type: str = "annual", report_type: str = "CFS",
+                          basis_out: dict | None = None):
     # 주식수 + stock_collection_config 로드
     from db_compat import connect_primary_db
     import sqlalchemy as _sa
@@ -186,14 +363,21 @@ def get_financial_summary(db: Session, stock_code: str, data_type: str = "annual
     except Exception:
         pass
 
-    # report_type 필터 조건 (API 파라미터 우선)
-    if report_type == "OFS":
-        _rt_filter = models.FinancialData.report_type == "OFS"
-    else:  # CFS 또는 기본값
-        _rt_filter = _sa.or_(
-            models.FinancialData.report_type == "CFS",
-            models.FinancialData.report_type.is_(None),
-        )
+    # A6: read both bases, then choose at the exact-period level.  Explicit
+    # OFS is authoritative; otherwise CFS wins per period and OFS is used only
+    # for periods without a CFS row.  preferred_report_type is a tie-breaker,
+    # not an override of an explicit CFS request.
+    _rt_filter = _sa.or_(
+        models.FinancialData.report_type.in_(("CFS", "OFS")),
+        models.FinancialData.report_type.is_(None),
+    )
+    _used_basis = "OFS" if str(report_type or "CFS").upper() == "OFS" else "CFS"
+
+    # 실제 적용된 기준을 호출자에게 알린다(헤더 X-Report-Type-Used·화면 라벨용).
+    if basis_out is not None:
+        basis_out["requested"] = report_type
+        basis_out["used"] = _used_basis
+        basis_out["preferred"] = _preferred_report_type
 
     if data_type == "quarter":
         data = (
@@ -206,6 +390,11 @@ def get_financial_summary(db: Session, stock_code: str, data_type: str = "annual
             .order_by(models.FinancialData.year.desc(), models.FinancialData.quarter.desc())
             .all()
         )
+        data = _pick_one_preferred_period_row(
+            data, lambda r: (r.year, r.quarter), report_type, _preferred_report_type)
+        data.sort(key=lambda r: (r.year, r.quarter), reverse=True)
+        if basis_out is not None:
+            basis_out["used"] = _basis_summary(data, report_type)
         result = []
         for d in data:
             if not _is_valid_record(d):
@@ -221,14 +410,26 @@ def get_financial_summary(db: Session, stock_code: str, data_type: str = "annual
                 "period":      q_label,
                 "revenue":     _to_uk(d.revenue),
                 "op_profit":   _to_uk(d.operating_profit),
+                "gross_profit": _to_uk(d.gross_profit),
+                "cost_of_sales": _to_uk(d.cost_of_sales),
+                "pretax_income": _to_uk(d.pretax_income),
+                "tax_expense": _to_uk(d.tax_expense),
+                "interest_expense": _to_uk(d.interest_expense),
                 "net_income":  _to_uk(d.net_income),
-                "opm":         round(opm, 1),
+                "opm":         round(opm, 1) if math.isfinite(opm) else opm,
                 "assets":      _to_uk(q_assets),
                 "liabilities": _to_uk(q_liab),
                 "equity":      _to_uk(q_equity),
+                "cash":        _to_uk(d.cash),
                 "capital":     _to_uk(d.capital_stock),
                 "eps":         _calc_eps(d.eps, d.net_income, _shares_issued),
                 "bps": d.bps, "dps": d.dps,
+                "depreciation_amortization": _to_uk(d.depreciation_amortization),
+                "ebitda": _validated_ebitda(d.operating_profit, d.depreciation_amortization),
+                "payout_ratio": _payout_ratio(
+                    d.dps, d.total_shares, d.net_income,
+                    d.report_type, d.is_annual,
+                ),
             })
         result.reverse()
 
@@ -246,7 +447,7 @@ def get_financial_summary(db: Session, stock_code: str, data_type: str = "annual
         ]
 
         for year in sorted(years_missing_q4):
-            annual_rec = (
+            annual_candidates = (
                 db.query(models.FinancialData)
                 .filter(
                     models.FinancialData.stock_code == stock_code,
@@ -255,8 +456,11 @@ def get_financial_summary(db: Session, stock_code: str, data_type: str = "annual
                     _rt_filter,
                 )
                 .order_by(models.FinancialData.quarter.desc())
-                .first()
+                .all()
             )
+            _annual_pick = _pick_one_preferred_period_row(
+                annual_candidates, lambda r: r.year, report_type, _preferred_report_type)
+            annual_rec = _annual_pick[0] if _annual_pick else None
             if not annual_rec:
                 continue
 
@@ -267,6 +471,14 @@ def get_financial_summary(db: Session, stock_code: str, data_type: str = "annual
                 vals = [r[key] for r in q123 if r.get(key) is not None]
                 return sum(vals) if vals else None
 
+            flow_fields = (
+                "gross_profit", "cost_of_sales", "pretax_income",
+                "tax_expense", "interest_expense",
+            )
+            annual_values = {
+                field: _to_uk(getattr(annual_rec, field, None))
+                for field in flow_fields
+            }
             rev_a  = _to_uk(annual_rec.revenue)
             opf_a  = _to_uk(annual_rec.operating_profit)
             ni_a   = _to_uk(annual_rec.net_income)
@@ -277,6 +489,19 @@ def get_financial_summary(db: Session, stock_code: str, data_type: str = "annual
             q4_rev = (rev_a - rev123) if (rev_a is not None and rev123 is not None) else rev_a
             q4_opf = (opf_a - opf123) if (opf_a is not None and opf123 is not None) else opf_a
             q4_ni  = (ni_a  - ni123)  if (ni_a  is not None and ni123  is not None) else ni_a
+            da_a = _to_uk(getattr(annual_rec, "depreciation_amortization", None))
+            da123 = _saf("depreciation_amortization")
+            q4_da = (da_a - da123) if da_a is not None and da123 is not None else None
+            q4_flows = {}
+            for field in flow_fields:
+                values = [r.get(field) for r in q123]
+                cumulative = sum(values) if values and all(v is not None for v in values) else None
+                annual_value = annual_values[field]
+                q4_flows[field] = (
+                    annual_value - cumulative
+                    if annual_value is not None and cumulative is not None
+                    else annual_value
+                )
 
             opm = (q4_opf / q4_rev * 100) if (q4_rev and q4_rev != 0 and q4_opf is not None) else 0.0
             ann_a, ann_l, ann_e = _sanitize_balance_sheet(
@@ -289,24 +514,28 @@ def get_financial_summary(db: Session, stock_code: str, data_type: str = "annual
                 "period":      f"{year}.12",
                 "revenue":     q4_rev,
                 "op_profit":   q4_opf,
+                **q4_flows,
                 "net_income":  q4_ni,
-                "opm":         round(opm, 1),
+                "opm":         round(opm, 1) if math.isfinite(opm) else opm,
                 "assets":      _to_uk(ann_a),
                 "liabilities": _to_uk(ann_l),
                 "equity":      _to_uk(ann_e),
+                "cash":        _to_uk(annual_rec.cash),
                 "capital":     _to_uk(annual_rec.capital_stock),
                 "eps":         _calc_eps(annual_rec.eps, annual_rec.net_income, _shares_issued),
                 "bps":         annual_rec.bps,
                 "dps":         annual_rec.dps,
+                "depreciation_amortization": q4_da,
+                "ebitda": _validated_ebitda(q4_opf, q4_da),
+                "payout_ratio": None,
             })
 
         result.sort(key=lambda x: x['period'])
         for r in result:
             r['period'] = _fmt_q_period(r['period'])
-        return result
+        return _add_financial_ratios(result)
 
     # ── 연간 데이터 ──────────────────────────────────────────────
-    _DS_PRIORITY = {'dart': 0, 'fnguide': 1}  # DART 최우선 (EPS 정확성)
     annual_data_raw = (
         db.query(models.FinancialData)
         .filter(
@@ -317,6 +546,8 @@ def get_financial_summary(db: Session, stock_code: str, data_type: str = "annual
         .order_by(models.FinancialData.year.desc(), models.FinancialData.revenue.desc())
         .all()
     )
+    annual_data_raw = _filter_preferred_period_rows(
+        annual_data_raw, lambda r: r.year, report_type)
     # DART 우선 정렬 (EPS 정확성, FnGuide EPS 단위 오류 회피)
     annual_data_raw = sorted(
         annual_data_raw,
@@ -339,7 +570,8 @@ def get_financial_summary(db: Session, stock_code: str, data_type: str = "annual
             _base = _year_recs[_d.year]
             for _col in ('total_liabilities', 'capital_stock', 'eps', 'bps', 'dps',
                          'total_assets', 'total_equity', 'roe', 'operating_profit', 'net_income',
-                         'depreciation_amortization', 'revenue'):
+                         'gross_profit', 'cost_of_sales', 'pretax_income', 'tax_expense',
+                         'interest_expense', 'depreciation_amortization', 'revenue'):
                 if getattr(_base, _col, None) is None and getattr(_d, _col, None) is not None:
                     setattr(_base, _col, getattr(_d, _col))
 
@@ -360,6 +592,8 @@ def get_financial_summary(db: Session, stock_code: str, data_type: str = "annual
                 break
 
     annual_data = [_year_recs[y] for y in sorted(_year_recs.keys(), reverse=True)]
+    if basis_out is not None and annual_data:
+        basis_out["used"] = _basis_summary(annual_data, report_type)
 
     # is_annual=True 레코드가 없으면 분기 데이터로 대체 (OFS 명시 요청 시는 빈 배열 반환)
     if not annual_data:
@@ -370,15 +604,21 @@ def get_financial_summary(db: Session, stock_code: str, data_type: str = "annual
             .filter(models.FinancialData.stock_code == stock_code,
                     models.FinancialData.is_annual.is_(False))
             .order_by(models.FinancialData.year.desc(), models.FinancialData.quarter.desc())
-            .limit(8).all()
+            .limit(16).all()
         )
+        annual_data = _pick_one_preferred_period_row(
+            annual_data, lambda r: (r.year, r.quarter), report_type, _preferred_report_type)
+        annual_data.sort(key=lambda r: (r.year, r.quarter), reverse=True)
+        annual_data = annual_data[:8]
         result = []
+        _fb_bases = set()
         for d in annual_data:
             if not _is_valid_record(d):
                 continue
             q_label = f"{d.year}.{_QUARTER_TO_MONTH.get(d.quarter, 0):02d}"
             if ".00" in q_label:
                 continue
+            _fb_bases.add("OFS" if d.report_type == "OFS" else "CFS")
             opm = (d.operating_profit / d.revenue * 100) \
                 if (d.revenue and d.revenue != 0 and d.operating_profit is not None) else 0.0
             fb_assets, fb_liab, fb_equity = _sanitize_balance_sheet(
@@ -387,19 +627,35 @@ def get_financial_summary(db: Session, stock_code: str, data_type: str = "annual
                 "period":      q_label,
                 "revenue":     _to_uk(d.revenue),
                 "op_profit":   _to_uk(d.operating_profit),
+                "gross_profit": _to_uk(d.gross_profit),
+                "cost_of_sales": _to_uk(d.cost_of_sales),
+                "pretax_income": _to_uk(d.pretax_income),
+                "tax_expense": _to_uk(d.tax_expense),
+                "interest_expense": _to_uk(d.interest_expense),
                 "net_income":  _to_uk(d.net_income),
-                "opm":         round(opm, 1),
+                "opm":         round(opm, 1) if math.isfinite(opm) else opm,
                 "assets":      _to_uk(fb_assets),
                 "liabilities": _to_uk(fb_liab),
                 "equity":      _to_uk(fb_equity),
+                "cash":        _to_uk(d.cash),
                 "capital":     _to_uk(d.capital_stock),
                 "eps":         _calc_eps(d.eps, d.net_income, _shares_issued),
                 "bps": d.bps, "dps": d.dps,
+                "depreciation_amortization": _to_uk(d.depreciation_amortization),
+                "ebitda": _validated_ebitda(d.operating_profit, d.depreciation_amortization),
+                "payout_ratio": _payout_ratio(
+                    d.dps, d.total_shares, d.net_income,
+                    d.report_type, d.is_annual,
+                ),
             })
         result.reverse()
         for r in result:
             r['period'] = _fmt_q_period(r['period'])
-        return result
+        # 분기 대체 조회는 report_type 필터가 없다(7fc9185 이전부터의 동작, 값은 그대로 둔다).
+        # 반환 행의 실제 기준을 기록해 헤더가 요청 기준을 사실처럼 알리지 않게 한다: CFS|OFS|MIXED.
+        if basis_out is not None:
+            basis_out["used"] = _basis_summary(annual_data, report_type)
+        return _add_financial_ratios(result)
 
     # ── 연간 레코드의 정합성 검증: 연간값이 단일 분기 수준이면 분기합으로 보정 ──
     # DART 수집 버그 등으로 is_annual=True에 분기값이 저장되는 경우 대응
@@ -423,13 +679,16 @@ def get_financial_summary(db: Session, stock_code: str, data_type: str = "annual
             years_to_fix.add(d.year)
             continue
         # 같은 연도·같은 report_type 분기 레코드의 최대 revenue 확인
-        max_q_rev = db.query(models.FinancialData).filter(
+        _q_candidates = db.query(models.FinancialData).filter(
             models.FinancialData.stock_code == stock_code,
             models.FinancialData.year == d.year,
             models.FinancialData.is_annual.is_(False),
             models.FinancialData.revenue > 0,
             _rt_filter,
-        ).order_by(models.FinancialData.revenue.desc()).first()
+        ).order_by(models.FinancialData.revenue.desc()).all()
+        _q_candidates = _pick_one_preferred_period_row(
+            _q_candidates, lambda r: (r.year, r.quarter), report_type, _preferred_report_type)
+        max_q_rev = max(_q_candidates, key=lambda r: r.revenue) if _q_candidates else None
         if max_q_rev and d.revenue <= max_q_rev.revenue * 1.05:
             # 연간값이 분기 최대값과 거의 같으면(5% 이내)만 오류로 판단
             # 1.8배 기준은 삼천리·한국전력 등 계절성 기업을 오판함
@@ -444,6 +703,8 @@ def get_financial_summary(db: Session, stock_code: str, data_type: str = "annual
             models.FinancialData.is_annual.is_(False),
             _rt_filter,
         ).all()
+        q_rows = _filter_preferred_period_rows(
+            q_rows, lambda r: (r.year, r.quarter), report_type)
         for q in q_rows:
             q_by_year.setdefault(q.year, []).append(q)
 
@@ -458,6 +719,11 @@ def get_financial_summary(db: Session, stock_code: str, data_type: str = "annual
             rev  = sum((q.revenue           or 0) for q in qs)
             opf  = sum((q.operating_profit   or 0) for q in qs)
             ni   = sum((q.net_income         or 0) for q in qs)
+            flow_values = {
+                field: sum((getattr(q, field) or 0) for q in qs) or None
+                for field in ("gross_profit", "cost_of_sales", "pretax_income",
+                              "tax_expense", "interest_expense")
+            }
             # 재무상태표는 기말 잔액 (연간 레코드 우선, 없으면 분기 Q4→Q3 순으로 fallback)
             q_sorted = sorted(qs, key=lambda x: x.quarter, reverse=True)
             latest_q = q_sorted[0] if q_sorted else None
@@ -468,6 +734,7 @@ def get_financial_summary(db: Session, stock_code: str, data_type: str = "annual
             eps    = d.eps or (latest_q.eps if latest_q else None)
             bps    = d.bps or (latest_q.bps if latest_q else None)
             dps    = d.dps or (latest_q.dps if latest_q else None)
+            cash   = d.cash or (latest_q.cash if latest_q else None)
             use_rev, use_opf, use_ni = rev or None, opf or None, ni or None
         else:
             use_rev  = d.revenue
@@ -477,6 +744,12 @@ def get_financial_summary(db: Session, stock_code: str, data_type: str = "annual
             liab     = d.total_liabilities
             equity   = d.total_equity
             cap      = d.capital_stock
+            cash     = d.cash
+            flow_values = {
+                field: getattr(d, field, None)
+                for field in ("gross_profit", "cost_of_sales", "pretax_income",
+                              "tax_expense", "interest_expense")
+            }
             eps, bps, dps = d.eps, d.bps, d.dps
 
         # 재무상태표 이상값 보정 (부채/자본이 자산과 같은 경우 등)
@@ -484,23 +757,40 @@ def get_financial_summary(db: Session, stock_code: str, data_type: str = "annual
 
         opm = (use_opf / use_rev * 100) \
             if (use_rev and use_rev != 0 and use_opf is not None) else 0.0
+        da_value = getattr(d, "depreciation_amortization", None)
+        if da_value is None and d.year in years_to_fix and d.year in q_by_year:
+            q_da = [getattr(q, "depreciation_amortization", None) for q in q_by_year[d.year]]
+            if q_da and all(value is not None for value in q_da):
+                da_value = sum(q_da)
         result.append({
             "period":      f"{d.year}.12",
             "revenue":     _to_uk(use_rev),
             "op_profit":   _to_uk(use_opf),
+            "gross_profit": _to_uk(flow_values["gross_profit"]),
+            "cost_of_sales": _to_uk(flow_values["cost_of_sales"]),
+            "pretax_income": _to_uk(flow_values["pretax_income"]),
+            "tax_expense": _to_uk(flow_values["tax_expense"]),
+            "interest_expense": _to_uk(flow_values["interest_expense"]),
             "net_income":  _to_uk(use_ni),
-            "opm":         round(opm, 1),
+            "opm":         round(opm, 1) if math.isfinite(opm) else opm,
             "assets":      _to_uk(assets),
             "liabilities": _to_uk(liab),
             "equity":      _to_uk(equity),
+            "cash":        _to_uk(cash),
             "capital":     _to_uk(cap),
             "eps":         _calc_eps(eps, use_ni, _shares_issued),
             "bps": bps, "dps": dps,
+            "depreciation_amortization": _to_uk(da_value),
+            "ebitda": _validated_ebitda(use_opf, da_value),
+            "payout_ratio": _payout_ratio(
+                dps, d.total_shares, use_ni,
+                d.report_type, d.is_annual,
+            ),
         })
     result.reverse()
     for r in result:
         r['period'] = _fmt_annual_period(r['period'])
-    return result
+    return _add_financial_ratios(result)
 
 
 def get_sector_performance(db: Session):

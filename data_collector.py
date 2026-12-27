@@ -27,17 +27,24 @@ data_collector.py — 주식 데이터 수집기 (재설계 버전)
 import OpenDartReader
 import yfinance as yf
 import pandas as pd
+import os
 from financial_profiles import get_profile
 import httpx
 import time
 import argparse
 import logging
+import gzip
+import json
 from datetime import datetime, timedelta, date
 import config
+import fin_norm
+import fin_truth
+from weekend_write_guard import filter_price_rows
 from dart_key_manager import RotatingOpenDartReader
 from kis_client import kis_client
 
 logger = logging.getLogger(__name__)
+DAEMON_PID_PATH = "/Volumes/Realtek_NVME/stock_dashboard/runtime/logs/data_collector.pid"
 
 try:
     from api_rate_limiter import api_limiter as _rl
@@ -87,14 +94,14 @@ class DataCollector:
     def _init_dart(dart_api_key: str):
         """OpenDartReader 초기화. pkl 캐시 오류 시 자동 복구."""
         try:
-            return RotatingOpenDartReader()
+            return RotatingOpenDartReader(quota_keys=["KEY2"])
         except Exception:
             import glob, os
             for f in glob.glob("/tmp/**/*.pkl", recursive=True) + glob.glob(os.path.expanduser("~/**/*.pkl"), recursive=True):
                 try: os.remove(f)
                 except Exception: pass
             try:
-                return RotatingOpenDartReader()
+                return RotatingOpenDartReader(quota_keys=["KEY2"])
             except Exception as e:
                 logger.error(f"OpenDartReader 초기화 실패: {e}")
                 return None
@@ -112,6 +119,17 @@ class DataCollector:
             time.sleep(2)
         print("서버 대기 시간 초과.")
         return False
+
+    @staticmethod
+    def _record_collect_failure(stock_code, year, quarter, report_type, exc):
+        """Keep HTTP/API failures auditable even when called outside scheduler."""
+        path = fin_norm._ROOT / "research_outputs" / f"data_collector_failures_{date.today():%Y%m%d}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": datetime.now().isoformat(), "stock_code": str(stock_code),
+                                 "year": year, "quarter": quarter, "report_type": report_type,
+                                 "stage": "collect_failure", "exception_class": type(exc).__name__,
+                                 "error": str(exc)}, ensure_ascii=False) + "\n")
 
     # ──────────────────────────────────────────────────────────────────────
     # DB 조회 헬퍼
@@ -690,6 +708,7 @@ class DataCollector:
                     except Exception as e2:
                         logger.debug(f"[지수히스토리] {symbol} 행 파싱: {e2}")
 
+                prices = filter_price_rows(prices, symbol)
                 if not prices:
                     continue
 
@@ -748,6 +767,7 @@ class DataCollector:
                     "frn_net_buy":  0.0,
                 })
 
+            prices = filter_price_rows(prices, "^KQ150")
             if not prices:
                 print(f"  [지수히스토리] KOSDAQ150: 유효 데이터 없음")
                 return
@@ -901,6 +921,8 @@ class DataCollector:
                         })
                     except Exception as ep:
                         logger.debug(f"[Naver차트] {naver_sym} 항목 파싱: {ep}")
+
+            prices = filter_price_rows(prices, symbol)
 
             # 데이터 무결성: 차트 히스토리 없이 현재가 단독 저장 금지
             # (네이버 world 페이지 파싱 값이 지수 본값이 아닐 때 오염 가능)
@@ -1066,6 +1088,10 @@ class DataCollector:
                 return _prices
 
             prices = _download(period)
+            # yfinance rows are dicts ({"date": "YYYY-MM-DD", ...}); the shared
+            # filter reads mapping["date"] and object.date, so this path must
+            # never assume an attribute-only row.
+            prices = filter_price_rows(prices, symbol)
             if not prices:
                 print(f"  [Yahoo] {name}({symbol}): 데이터 없음 → 네이버 fallback 시도")
                 self._collect_macro_naver_world(symbol, name, today_iso)
@@ -1092,6 +1118,7 @@ class DataCollector:
                         f"[MacroGuard] {symbol}: 급변 감지 {diff_pct:.2f}% (prev={prev_close:.4f}, new={latest_close:.4f}) -> 재파싱"
                     )
                     prices_retry = _download("10d")
+                    prices_retry = filter_price_rows(prices_retry, symbol)
                     if prices_retry:
                         latest_retry = max(prices_retry, key=lambda x: x["date"])
                         retry_close = float(latest_retry.get("close") or 0.0)
@@ -1138,34 +1165,95 @@ class DataCollector:
                 print(f"  [Yahoo→Naver] {name}: Yahoo 예외 → 네이버 fallback")
                 self._collect_macro_naver_world(symbol, name, today_iso)
 
-    def collect_fundamentals(self, stock_code: str, latest_only: bool = False):
+    @staticmethod
+    def _save_dart_raw_response(stock_code, year, quarter, fs_div, rows):
+        """Save a raw DART response under a **fiscal key** (DB convention): converts to the DART key once."""
+        by, bq = fin_norm.dart_key_for_fiscal(str(stock_code), int(year), int(quarter))
+        return DataCollector._save_dart_raw_response_by_dart_key(stock_code, by, bq, fs_div, rows)
+
+    @staticmethod
+    def _save_dart_raw_response_by_dart_key(stock_code, bsns_year, report_q, fs_div, rows):
+        """Save a raw DART response under the **DART key** used for the API call
+        (bsns_year, report position 1/2/3/4) — no fiscal conversion. Raw files are
+        named by DART bsns_year (docs/FINANCIAL_STATEMENTS.md section 2-7)."""
+        path = fin_norm.RAW_DART / str(stock_code) / f"{int(bsns_year)}_{int(report_q)}_{fs_div}.json.gz"
+        if path.exists():
+            return False
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # pandas fills empty DART cells with NaN; store them as null so readers
+        # never see NaN as an amount (2026 Q3 raw batch -> cash_flow_data *_q NaN, 11-17).
+        rows = [{k: (None if isinstance(v, float) and v != v else v) for k, v in r.items()} for r in rows]
+        path.write_bytes(gzip.compress(json.dumps(rows, ensure_ascii=False).encode('utf-8')))
+        return True
+
+    def collect_fundamentals(self, stock_code: str, latest_only: bool = False, dry_run: bool = False,
+                             from_raw: bool = False, raw_year: int | None = None, raw_quarter: int | None = None,
+                             report_targets: list[tuple[int, str]] | None = None):
         """
         DART 재무제표 수집.
         latest_only=False: 2015년~현재 전체 (최초 등록 시)
         latest_only=True : 최근 2개 분기만 확인 (당일 공시 업데이트 시)
         """
-        if self.dart is None:
+        if self.dart is None and not from_raw:
             print(f"  [재무] DART 초기화 실패 — {stock_code} 스킵")
             return
         try:
             latest_y, latest_q = self._get_latest_disclosed_quarter()
             quarter_map = {"11013": 1, "11012": 2, "11014": 3, "11011": 4}
-            target_years = [latest_y, latest_y - 1] if latest_only else list(range(latest_y, 2014, -1))
+            explicit_targets = set(report_targets or [])
+            if from_raw:
+                if raw_year is None or raw_quarter is None:
+                    raise ValueError('from_raw requires raw_year/raw_quarter')
+                latest_y, latest_q = int(raw_year), int(raw_quarter)
+                quarter_map = {k:v for k,v in quarter_map.items() if v == latest_q}
+            target_years = [latest_y] if from_raw else ([latest_y, latest_y - 1] if latest_only else list(range(latest_y, 2014, -1)))
+            if explicit_targets:
+                target_years = sorted({int(y) for y, _ in explicit_targets}, reverse=True)
+                quarter_map = {code: q for code, q in quarter_map.items()
+                               if any(int(y) in target_years and code == report for y, report in explicit_targets)}
 
             total_new = total_skip = 0
+            plan = []
             for target_year in target_years:
                 for rprt_code, quarter_num in quarter_map.items():
-                    if target_year > latest_y or (target_year == latest_y and quarter_num > latest_q):
+                    if not explicit_targets and (target_year > latest_y or (target_year == latest_y and quarter_num > latest_q)):
+                        continue
+                    if explicit_targets and (target_year, rprt_code) not in explicit_targets:
                         continue
                     is_annual_flag = (rprt_code == "11011")
+                    # target_year/quarter_num are the DART key (bsns_year, report position): they drive
+                    # the API call and the raw file name as-is. financial_data rows are keyed by the
+                    # fiscal key, so DB reads/writes go through to_fiscal exactly once (non-December filers).
+                    fiscal_year, fiscal_q = fin_norm.to_fiscal(stock_code, target_year, quarter_num,
+                                                               is_annual=is_annual_flag)
                     if self._financial_exists(
                         stock_code,
-                        target_year,
-                        quarter_num,
+                        fiscal_year,
+                        fiscal_q,
                         is_annual=is_annual_flag,
                         data_source="dart",
                     ):
                         total_skip += 1
+                        continue
+
+                    if from_raw:
+                        fs_results = []
+                        for fs_div in ('CFS', 'OFS'):
+                            path = fin_norm._dart_key_raw_path(stock_code, target_year, quarter_num, fs_div)
+                            if path.exists():
+                                with gzip.open(path, 'rt', encoding='utf-8') as fh:
+                                    fs_results.append((fs_div, pd.DataFrame(json.load(fh))))
+                        if not fs_results:
+                            plan.append({'stock_code':stock_code,'year':fiscal_year,'quarter':fiscal_q,
+                                         'dart_year':target_year,'dart_quarter':quarter_num,
+                                         'status':'RAW_MISSING','report_type':'CFS/OFS'})
+                            continue
+                        for fs_div, fn_data in fs_results:
+                            plan.append({'stock_code':stock_code,'year':fiscal_year,'quarter':fiscal_q,
+                                         'dart_year':target_year,'dart_quarter':quarter_num,
+                                         'is_annual':is_annual_flag,'report_type':fs_div,
+                                         'source_rows':len(fn_data),'from_raw':True})
+                        total_new += len(fs_results)
                         continue
 
                     # ── Rate limiter: finstate 호출마다 쿼터 차감 ──
@@ -1173,40 +1261,44 @@ class DataCollector:
                         logger.warning(f"[재무] DART 일일 쿼터 소진 — {stock_code} 재무수집 중단")
                         return  # 오늘치 쿼터 소진 → 루프 전체 중단
 
-                    fn_data = None
+                    fs_results = []
                     for fs_div in ["CFS", "OFS"]:
                         try:
                             df = self.dart.finstate_all(stock_code, target_year, rprt_code, fs_div=fs_div)
                             if df is not None and not df.empty:
-                                fn_data = df; break
+                                rows = df.to_dict(orient='records')
+                                if not dry_run:
+                                    self._save_dart_raw_response_by_dart_key(stock_code, target_year, quarter_num, fs_div, rows)
+                                fs_results.append((fs_div, df))
                         except Exception:
                             pass
                         if _USE_RL:
                             _rl.wait("DART")  # CFS/OFS 각각 호출 차감
-                    if fn_data is None or fn_data.empty:
-                        if _USE_RL and not _rl.wait("DART"):
-                            return
-                        try:
-                            fn_data = self.dart.finstate(stock_code, target_year, rprt_code)
-                        except Exception:
-                            pass
-                    if fn_data is None or fn_data.empty:
+                    if not fs_results:
                         continue
-
-                    self._save_financial_data(
-                        stock_code, target_year, quarter_num, is_annual_flag, fn_data, report_type=fs_div
-                    )
-                    total_new += 1
+                    for fs_div, fn_data in fs_results:
+                        if dry_run:
+                            plan.append({'stock_code':stock_code,'year':fiscal_year,'quarter':fiscal_q,
+                                         'dart_year':target_year,'dart_quarter':quarter_num,
+                                         'is_annual':is_annual_flag,'report_type':fs_div,'source_rows':len(fn_data)})
+                        else:
+                            self._save_financial_data(stock_code, fiscal_year, fiscal_q, is_annual_flag,
+                                                      fn_data, report_type=fs_div)
+                        total_new += 1
 
                 if latest_only and total_new >= 2:
                     break  # 당일 공시 업데이트는 최근 2개 분기면 충분
 
+            if dry_run:
+                print(json.dumps({'mode':'dry-run','stock_code':stock_code,'plan':plan,'skipped':total_skip}, ensure_ascii=False))
+                return plan
             print(f"  [재무] {stock_code} — 신규 {total_new}건 / 스킵 {total_skip}건")
         except Exception as e:
             print(f"  [재무] {stock_code} 오류: {e}")
 
     def _save_financial_data(self, stock_code, year, quarter, is_annual, fn_data, report_type: str = "CFS"):
-        """파싱된 재무 데이터 API로 저장."""
+        """파싱된 재무 데이터 API로 저장. year/quarter는 **회계 키**(financial_data 규칙; DART 키 아님)."""
+        from scripts.review.dart_da_account_rules_20261106 import extract_da_value
         prof = get_profile(stock_code)
         extra_rev = prof.get("revenue_keywords", [])
         extra_ni = prof.get("net_income_keywords", [])
@@ -1214,11 +1306,18 @@ class DataCollector:
         extra_eps = prof.get("eps_keywords", [])
 
         m = {
-            "revenue": None, "operating_profit": None, "net_income": None,
+            "revenue": None, "operating_profit": None, "gross_profit": None,
+            "cost_of_sales": None, "pretax_income": None, "tax_expense": None,
+            "discontinued_ops_income": None,
+            "interest_expense": None, "net_income": None,
             "total_assets": None, "total_liabilities": None, "total_equity": None,
             "capital_stock": None, "eps": None, "bps": None, "dps": None,
             "cash": None, "total_shares": None, "depreciation_amortization": None,
         }
+        eps_zero_explicit = False
+        preferred_op = tuple(fin_norm.preferred_financial_account_ids("operating_profit", report_type))
+        preferred_ni = tuple(fin_norm.preferred_financial_account_ids("net_income", report_type))
+        canonical_hits = {"operating_profit": [], "net_income": []}
         for _, row in fn_data.iterrows():
             acc = str(row.get("account_nm", "")).replace(" ", "")
             val_col = "thstrm_amount"
@@ -1228,10 +1327,23 @@ class DataCollector:
                 val = float(str(row[val_col]).replace(",", ""))
             except ValueError:
                 continue
+            account_id = str(row.get("account_id") or "")
+            # The statement of changes in equity repeats ifrs-full_Equity /
+            # ifrs-full_ProfitLoss once per equity column (share capital, NCI, ...);
+            # the last column overwrote BS/IS totals (067630 equity, 054220 NI = NCI).
+            if str(row.get("sj_div") or "").upper() == "SCE":
+                continue
+            if account_id in preferred_op:
+                canonical_hits["operating_profit"].append((preferred_op.index(account_id), val))
+                continue
+            if account_id in preferred_ni:
+                canonical_hits["net_income"].append((preferred_ni.index(account_id), val))
+                continue
             _ni_kw = ("당기순이익" in acc or "분기순이익" in acc or "반기순이익" in acc or "당기순손익" in acc)
             if any(k in acc for k in (["매출액", "영업수익", "매출"] + extra_rev)):
                 if val != 0 or m["revenue"] is None: m["revenue"] = val
-            elif "영업이익" in acc:
+            elif "영업이익" in acc and not any(x in acc for x in ("계속", "중단", "영업외")):
+                # 계속영업이익/중단영업이익 are net-income lines (003580 2026Q1 took 중단영업이익).
                 if val != 0 or m["operating_profit"] is None: m["operating_profit"] = val
             elif (_ni_kw or any(k in acc for k in extra_ni)) and "주당" not in acc and "지배" not in acc and not any(x in acc for x in ni_excludes):
                 if val != 0 or m["net_income"] is None: m["net_income"] = val
@@ -1244,19 +1356,56 @@ class DataCollector:
                 if val != 0 or m["total_equity"] is None: m["total_equity"] = val
             elif "자본금" in acc:
                 if val != 0 or m["capital_stock"] is None: m["capital_stock"] = val
-            elif any(k in acc for k in ["기본주당순이익","주당순이익","기본EPS"] + extra_eps):
-                if val != 0 or m["eps"] is None: m["eps"] = val
+            elif any(k in acc for k in ["기본주당순이익","기본주당이익","주당순이익","기본EPS"] + extra_eps):
+                if val != 0: m["eps"] = val
+                else: eps_zero_explicit = True
             elif any(k in acc for k in ["주당순자산","1주당순자산가액"]):
                 if val != 0 or m["bps"] is None: m["bps"] = val
             elif any(k in acc for k in ["주당배당금","주당현금배당금"]):
                 if val != 0 or m["dps"] is None: m["dps"] = val
             elif any(k in acc for k in ["현금및현금성자산","현금성자산"]):
                 if val != 0 or m["cash"] is None: m["cash"] = val
-            elif any(k in acc for k in ["발행주식수","유통주식수"]):
-                if val != 0 or m["total_shares"] is None: m["total_shares"] = val
-            elif "감가상각비" in acc:
-                if val != 0 or m["depreciation_amortization"] is None: m["depreciation_amortization"] = val
+            elif ("발행주식수" in acc or "유통주식수" in acc) and not any(
+                token in acc for token in (
+                    "전환우선주행사시발행주식수", "전환사채전환청구시발행주식수",
+                    "신주인수권행사시발행주식수", "착오정정", "자본변동",
+                )
+            ):
+                if val != 0:
+                    m["total_shares"] = val
+        for field, hits in canonical_hits.items():
+            if hits:
+                m[field] = min(hits, key=lambda x: x[0])[1]
+        # Core totals come from the shared statement-aware parser (same values the
+        # KPI truth path reads); keyword matching above stays only as a fallback.
+        m.update(fin_norm.canonical_values_from_rows(fn_data.to_dict(orient="records"), report_type))
+        # Cash is a balance-sheet field.  Replace the keyword result at the final
+        # writer boundary so CF net-change/beginning-balance rows can never win.
+        canonical_cash = fin_norm._canonical_cash(fn_data.to_dict(orient="records"), "thstrm_amount")
+        if canonical_cash is not None:
+            m["cash"] = canonical_cash
+        m["depreciation_amortization"] = extract_da_value(fn_data.to_dict(orient="records"))
+        if m.get("eps") is None and eps_zero_explicit and abs(float(m.get("net_income") or 0)) < 1:
+            m["eps"] = 0.0
         try:
+            if fin_truth.source_currency(stock_code, year, quarter, report_type) not in (None, "KRW"):
+                from fx_daily_ingest import prepare_fx_payload, fx_advisory_lock
+                from db_compat import connect_primary_db
+                fx_conn = connect_primary_db(readonly=False, timeout=30)
+                fgv = {}
+                try:
+                    for field in m:
+                        if field in ("revenue", "operating_profit", "net_income", "total_assets", "total_liabilities", "total_equity"):
+                            z = fx_conn.execute("SELECT fnguide_value FROM financial_field_verification WHERE stock_code=%s AND year=%s AND quarter=%s AND report_type=%s AND field=%s ORDER BY verified_at DESC NULLS LAST LIMIT 1", (stock_code, year, quarter, report_type, field)).fetchone()
+                            if z and z[0] is not None: fgv[field] = z[0]
+                    with fx_advisory_lock(fx_conn):
+                        fx_payload, fx_hold = prepare_fx_payload(stock_code, year, quarter, report_type, m, fgv)
+                finally:
+                    fx_conn.close()
+                if fx_hold:
+                    logger.warning("[재무][FX] %s %sQ%s 보류: %s", stock_code, year, quarter, fx_hold)
+                    return
+                m = fx_payload
             resp = httpx.post(
                 f"{self.base_url}/api/ingest/fundamentals",
                 json={
@@ -1271,10 +1420,16 @@ class DataCollector:
                 timeout=10,
             )
             resp.raise_for_status()
+            # 일부 온디맨드/테스트 경로는 __init__ 없이 저장 메서드를 호출한다.
+            # 상태 집합이 없더라도 DB/API 저장 자체는 성공으로 처리한다.
+            if not hasattr(self, "_fn_collected"):
+                self._fn_collected = set()
             self._fn_collected.add((stock_code, year, quarter))
             print(f"  [재무] {stock_code} {year}Q{quarter} 저장({report_type})")
         except Exception as e:
+            self._record_collect_failure(stock_code, year, quarter, report_type, e)
             print(f"  [재무] {stock_code} {year}Q{quarter} 저장 오류: {e}")
+            raise
 
     # ──────────────────────────────────────────────────────────────────────
     # ★ 온디맨드 수집 — 화면 조회 시 즉시 호출
@@ -1422,10 +1577,10 @@ class DataCollector:
 # CLI 진입점
 # ──────────────────────────────────────────────────────────────────────────
 
-def _acquire_daemon_lock() -> None:
+def _acquire_daemon_lock(pid_path: str | None = None) -> None:
     """데몬 모드 중복 실행 방지. 이미 실행 중인 인스턴스가 있으면 즉시 종료."""
     import atexit
-    pid_path = "/Volumes/Realtek_NVME/stock_dashboard/runtime/logs/data_collector.pid"
+    pid_path = pid_path or DAEMON_PID_PATH
     os.makedirs(os.path.dirname(pid_path), exist_ok=True)
 
     if os.path.exists(pid_path):

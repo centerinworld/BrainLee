@@ -151,7 +151,7 @@ def run_backtest_patent_catalyst(
 
         dilution_map: Dict[str, list] = {}
         for r in conn.execute("""
-            SELECT stock_code, disclosed_at FROM dilution_events
+            SELECT stock_code, disclosed_at FROM dilution_events_current
             WHERE event_type IN ('CB','BW','EB','RIGHTS')
               AND (risk_event_bucket IS NULL OR risk_event_bucket != 'legacy_non_issuance_event')
               AND stock_code IN ({})

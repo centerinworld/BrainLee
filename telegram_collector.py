@@ -53,6 +53,24 @@ REPORT_DIR   = Path("/Volumes/Realtek_NVME/stock_dashboard/runtime/reports")
 REPORT_DIR.mkdir(exist_ok=True)
 
 
+def _is_closed_channel_error(exc: BaseException) -> bool:
+    """Recognize Telegram's permanent private/banned channel condition."""
+    text = f"{type(exc).__name__}: {exc}".lower()
+    return "channelprivateerror" in text or (
+        "channel" in text
+        and ("private" in text or "banned" in text or "lack permission" in text)
+    )
+
+
+def _mark_channel_closed(conn, channel_id: str, detail: str) -> None:
+    """Disable an inaccessible source and leave an auditable diagnostic."""
+    conn.execute(
+        "UPDATE telegram_channels SET is_active=0, last_sync=? WHERE channel_id=?",
+        (f"closed_ok: {detail[:400]}", channel_id),
+    )
+    conn.commit()
+
+
 # ══════════════════════════════════════════════════════════════════
 # 설정 로드
 # ══════════════════════════════════════════════════════════════════
@@ -451,7 +469,8 @@ async def _store_post(client, conn, channel_id: str, message, flags: dict) -> No
 
 # ══════════════════════════════════════════════════════════════════
 async def collect_channel(client, conn, channel_id: str, limit: int = 500,
-                          since_days: int = None, entity_hint: str = None, flags: dict = None) -> int:
+                          since_days: int = None, entity_hint: str = None,
+                          flags: dict = None, raise_on_error: bool = False) -> int:
     """채널에서 파일 메시지 수집.
 
     entity_hint: channel_id 문자열이 Telethon get_entity()로 바로 resolve 안 되는
@@ -618,47 +637,93 @@ async def collect_channel(client, conn, channel_id: str, limit: int = 500,
         conn.commit()
 
     except Exception as e:
-        logger.error(f"[{channel_id}] 오류: {e}")
+        detail = f"[{channel_id}] 수집 실패: {type(e).__name__}: {e}"
+        if _is_closed_channel_error(e):
+            closed_detail = (
+                f"Telegram channel unavailable (private/banned); disabled: {e}"
+            )
+            logger.warning("[%s] closed_ok: %s", channel_id, closed_detail)
+            _mark_channel_closed(conn, channel_id, closed_detail)
+            return 0
+        logger.error(detail)
+        if raise_on_error:
+            raise RuntimeError(detail) from e
 
     logger.info(f"[{channel_id}] 완료: 신규 {saved}건 / 스킵 {skipped}건")
     return saved
 
 
-async def run_collect(channels: list, limit: int = 500, since_days: int = None):
-    """전체 채널 수집 실행."""
+async def run_collect(channels: list, limit: int = 500, since_days: int = None,
+                      fail_on_channel_error: bool = False,
+                      allow_interactive_login: bool = False):
+    """전체 채널 수집 실행.
+
+    Scheduled callers are non-interactive: an absent or unauthorized session
+    is a configuration failure, never a reason to prompt for a phone/code.
+    Only the explicit ``--auth`` CLI path sets ``allow_interactive_login``.
+    ``fail_on_channel_error`` lets single-channel jobs surface inaccessible
+    private channels as a failed job instead of a misleading zero-result run.
+    """
     from telethon import TelegramClient
     cfg = get_config()
 
     if not cfg["api_id"] or not cfg["api_hash"]:
-        logger.error("TELEGRAM_API_ID / TELEGRAM_API_HASH 없음 — .env 확인")
-        return
+        raise RuntimeError("Telegram API 설정 누락: TELEGRAM_API_ID/TELEGRAM_API_HASH를 확인하세요")
+
+    try:
+        api_id = int(cfg["api_id"])
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("Telegram API 설정 오류: TELEGRAM_API_ID는 정수여야 합니다") from exc
 
     session_path = cfg.get("session") or "/Volumes/Realtek_NVME/stock_dashboard/runtime/telegram_session"
-    client = TelegramClient(session_path, int(cfg["api_id"]), cfg["api_hash"])
+    session_file = Path(session_path)
+    if not session_file.exists() and not Path(f"{session_path}.session").exists():
+        raise RuntimeError(
+            "Telegram 세션 파일 없음: "
+            f"{session_path} 또는 {session_path}.session; "
+            "비대화형 스케줄러는 로그인하지 않습니다"
+        )
 
-    await client.start(phone=cfg["phone"] or None)
-    logger.info("텔레그램 로그인 완료")
+    client = TelegramClient(session_path, api_id, cfg["api_hash"])
 
-    # entity_hint(numeric channel ID)로 채널을 찾으려면 세션의 entity 캐시에
-    # 해당 채널이 먼저 채워져 있어야 한다(그렇지 않으면 get_entity가
-    # "Cannot find any entity" 오류를 낸다) — dialog 목록을 한번 훑어 캐시를 채운다.
-    if any(ch.get("entity_hint") for ch in channels):
-        await client.get_dialogs()
+    conn = None
+    try:
+        if not allow_interactive_login:
+            await client.connect()
+            if not await client.is_user_authorized():
+                raise RuntimeError(
+                    f"Telegram 세션이 인증되지 않음: {session_path}; "
+                    "대화형 인증 없이 중단합니다"
+                )
+        else:
+            await client.start(phone=cfg["phone"] or None)
+        logger.info("텔레그램 세션 준비 완료")
 
-    conn = connect_primary_db(timeout=120)
-    conn.execute("PRAGMA busy_timeout=120000")
-    total = 0
-    for ch in channels:
-        n = await collect_channel(client, conn, ch["channel_id"],
-                                  limit=limit, since_days=since_days,
-                                  entity_hint=ch.get("entity_hint"), flags=flags_of(ch))
-        total += n
-        if len(channels) > 1:
-            await asyncio.sleep(2)  # 채널 간 딜레이
+        # entity_hint(numeric channel ID)로 채널을 찾으려면 세션의 entity
+        # 캐시에 해당 채널이 먼저 채워져 있어야 한다 — dialog 목록을 한번
+        # 훑어 캐시를 채운다.
+        if any(ch.get("entity_hint") for ch in channels):
+            await client.get_dialogs()
 
-    conn.close()
-    await client.disconnect()
-    logger.info(f"전체 완료: {total}건 신규 수집")
+        conn = connect_primary_db(timeout=120)
+        conn.execute("PRAGMA busy_timeout=120000")
+        total = 0
+        for ch in channels:
+            n = await collect_channel(
+                client, conn, ch["channel_id"],
+                limit=limit, since_days=since_days,
+                entity_hint=ch.get("entity_hint"), flags=flags_of(ch),
+                raise_on_error=fail_on_channel_error,
+            )
+            total += n
+            if len(channels) > 1:
+                await asyncio.sleep(2)  # 채널 간 딜레이
+        logger.info(f"전체 완료: {total}건 신규 수집")
+        return {"total": total}
+    finally:
+        if conn:
+            conn.close()
+        await client.disconnect()
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -754,7 +819,14 @@ def main():
     conn.close()
 
     try:
-        asyncio.run(run_collect(channels, limit=args.limit, since_days=args.days))
+        asyncio.run(
+            run_collect(
+                channels,
+                limit=args.limit,
+                since_days=args.days,
+                allow_interactive_login=args.auth,
+            )
+        )
     except KeyboardInterrupt:
         print("\n중단됨")
     except ImportError:

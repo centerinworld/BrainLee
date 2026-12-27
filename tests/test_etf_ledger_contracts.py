@@ -24,9 +24,11 @@ cron retry 스크립트로 돌기 때문이다. 즉 계약이 "잡 실행"을 �
 from __future__ import annotations
 
 import datetime
+import sqlite3
 import subprocess
 import threading
 import types
+from dataclasses import replace
 
 import pytest
 
@@ -38,11 +40,34 @@ class TestContractWiring:
     def test_job_is_mapped_to_etf_contract(self):
         assert collection_health.JOB_DATASET_KEYS["ETF수집점검"] == ("etf",)
 
-    def test_etf_contract_exists_and_reads_etf_check_db(self):
+    def test_etf_contract_reads_successful_direct_pdf_snapshots(self):
         contract = collection_health.CONTRACT_BY_KEY["etf"]
-        assert contract.table == "etf_inclusion_daily"
-        assert contract.source_date_col == "trade_date"
+        assert contract.table == "etf_pdf_full_snapshot"
+        assert contract.source_date_col == "base_date"
+        assert contract.source_filter == "status = 'success'"
+        assert contract.min_latest_coverage >= 1000
         assert str(contract.db_path).endswith("ETF_check/etf_check.db")
+
+    def test_etf_evaluation_uses_successful_snapshot_count(self, tmp_path):
+        db = tmp_path / "etf_check.db"
+        conn = sqlite3.connect(db)
+        conn.execute("CREATE TABLE etf_pdf_full_snapshot (base_date TEXT, status TEXT, collected_at TEXT)")
+        conn.executemany(
+            "INSERT INTO etf_pdf_full_snapshot VALUES (?, ?, ?)",
+            [("20261118", "success", "2026-11-18 20:00:00")] * 1190
+            + [("20261118", "error", "2026-11-18 20:00:01")],
+        )
+        conn.commit()
+        conn.close()
+
+        contract = replace(collection_health.CONTRACT_BY_KEY["etf"], db_path=db)
+        result = collection_health.evaluate_contract(
+            contract, datetime.datetime(2026, 11, 19, 20, 0)
+        )
+        assert result["status"] == "healthy"
+        assert result["source_as_of"] == "20261118"
+        assert result["latest_coverage"] == 1190
+        assert result["minimum_coverage"] == 1000
 
 
 TODAY = datetime.date.today().isoformat()

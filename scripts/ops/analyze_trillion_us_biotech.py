@@ -35,7 +35,7 @@ DEFAULT_CHANNEL = "Trillion_labs"
 DB_PATH = RUNTIME / "stock.db"
 POSTGRES_URL = os.getenv(
     "DATABASE_URL",
-    "postgresql://stock_dashboard:stock_dashboard_local@127.0.0.1:5432/stock_dashboard",
+    "postgresql://stock_dashboard:REDACTED_DB_PASSWORD@127.0.0.1:5432/stock_dashboard",
 ).replace("postgresql+psycopg://", "postgresql://")
 SEC_URL = "https://www.sec.gov/files/company_tickers.json"
 

@@ -13,6 +13,12 @@ class FinancialData(Base):
 
     revenue = Column(Float, nullable=True)
     operating_profit = Column(Float, nullable=True)
+    gross_profit = Column(Float, nullable=True)
+    cost_of_sales = Column(Float, nullable=True)
+    pretax_income = Column(Float, nullable=True)
+    tax_expense = Column(Float, nullable=True)
+    discontinued_ops_income = Column(Float, nullable=True)
+    interest_expense = Column(Float, nullable=True)
     net_income = Column(Float, nullable=True)
     total_assets = Column(Float, nullable=True)
     total_liabilities = Column(Float, nullable=True)
@@ -209,6 +215,37 @@ class CashFlowData(Base):
     __table_args__ = (
         UniqueConstraint("stock_code", "year", "quarter", "is_annual",
                          name="uq_cashflow_code_year_quarter_annual"),
+    )
+
+
+class CashFlowDetail(Base):
+    """Governed DART cash-flow statement detail; populated only by review."""
+    __tablename__ = "cash_flow_detail"
+
+    id = Column(Integer, primary_key=True, index=True)
+    stock_code = Column(String, index=True)
+    year = Column(Integer)
+    quarter = Column(Integer)  # 0 = annual report; 1~3 = quarterly report
+    report_type = Column(String, nullable=False)  # CFS or OFS
+    account_id = Column(String, nullable=False)
+    label = Column(String, nullable=False)
+    amount_ytd = Column(Float, nullable=True)
+    amount_3m = Column(Float, nullable=True)
+    rcept_no = Column(String, nullable=True)
+    source = Column(String, nullable=False, default="dart_cf_raw")
+    amount_raw = Column(Float, nullable=True)  # as filed; signed
+    amount_cash_effect = Column(Float, nullable=True)  # governed cash sign
+    amount_raw_3m = Column(Float, nullable=True)
+    amount_cash_effect_3m = Column(Float, nullable=True)
+    category = Column(String, nullable=True)
+    direction = Column(String, nullable=True)  # inflow|outflow|filed
+
+    __table_args__ = (
+        UniqueConstraint(
+            "stock_code", "year", "quarter", "report_type", "account_id", "label",
+            name="uq_cash_flow_detail_period_account",
+        ),
+        Index("idx_cash_flow_detail_code_period", "stock_code", "year", "quarter"),
     )
 
 

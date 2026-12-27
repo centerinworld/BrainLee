@@ -32,9 +32,16 @@ from pydantic import BaseModel, Field
 from database import get_db
 from db_utils import STOCK_DB_PATH, connect_stock_db
 from trading_calendar import is_kr_trading_day as _tc_is_kr_trading_day
+from endpoint_swr_cache import BoundedTTLMap
 
 # 단순 메모리 캐시 (key: (date_str, limit), value: (timestamp, data))
-_indicator_cache_v5 = {}
+# date/limit is request-derived. The result contains many enriched stock rows,
+# so cap both variants and aggregate retained payload size.
+_indicator_cache_v5 = BoundedTTLMap(
+    max_entries=128,
+    max_bytes=16 * 1024 * 1024,
+    max_entry_bytes=2 * 1024 * 1024,
+)
 CACHE_TTL = 3600  # 1시간
 _deposit_cache = {"ts": 0.0, "data": None}
 _deposit_cache_naver = {"ts": 0.0, "data": None}
@@ -221,6 +228,12 @@ def _materialize_channel_attention(conn, days: int = 7, limit: int = 100) -> int
     return len(rows)
 
 
+_TURNOVER_TABLES_READY = False
+import threading
+
+_TURNOVER_TABLES_READY_LOCK = threading.Lock()
+
+
 def _ensure_turnover_signal_tables(conn: _sl.Connection) -> None:
     conn.execute(
         """
@@ -248,6 +261,17 @@ def _ensure_turnover_signal_tables(conn: _sl.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tb_live_run_ts ON turnover_breakout_live_log(run_ts)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tb_live_code_date ON turnover_breakout_live_log(stock_code, trade_date)")
     conn.commit()
+
+
+def _ensure_turnover_signal_tables_once(conn: _sl.Connection) -> None:
+    global _TURNOVER_TABLES_READY
+    if _TURNOVER_TABLES_READY:
+        return
+    with _TURNOVER_TABLES_READY_LOCK:
+        if _TURNOVER_TABLES_READY:
+            return
+        _ensure_turnover_signal_tables(conn)
+        _TURNOVER_TABLES_READY = True
 
 
 def _to_num(s: str) -> float:
@@ -365,72 +389,69 @@ def _fetch_market_cash_3y() -> dict:
     return _fetch_market_cash_3y_naver()
 
 
+NAVER_TREND_DEPOSIT_URL = "https://stock.naver.com/api/domestic/market/trendDeposit"
+
+
+def _parse_naver_trend_deposit(content: list) -> list[dict]:
+    """JSON rows of stock.naver.com trendDeposit -> [{date, customer_deposit_100m, credit_balance_100m}] (억원)."""
+    out = []
+    for it in content or []:
+        biz = str(it.get("bizdate") or "")
+        if not re.fullmatch(r"\d{8}", biz):
+            continue
+        try:
+            dep = float(str(it.get("customerDeposit")).replace(",", ""))
+            cred = float(str(it.get("creditLoan")).replace(",", ""))
+        except (TypeError, ValueError):
+            continue
+        out.append({"date": f"{biz[:4]}-{biz[4:6]}-{biz[6:]}",
+                    "customer_deposit_100m": dep, "credit_balance_100m": cred})
+    return out
+
+
 def _fetch_market_cash_3y_naver() -> dict:
-    """네이버 증시자금동향 기준 일별 고객예탁금/신용잔고 3년치."""
+    """네이버 증시자금동향(stock.naver.com JSON API) 기준 일별 고객예탁금/신용잔고 3년치.
+
+    2026-11 네이버가 finance.naver.com/sise/sise_deposit 정적 HTML을 stock.naver.com 클라이언트 렌더링으로
+    바꿔 기존 HTML 파싱이 0행을 반환했고(그 빈 결과가 6시간 캐시돼 화면이 비었음), JSON API로 교체했다.
+    빈 결과·실패는 캐시하지 않는다.
+    """
     now_ts = time.time()
     if _deposit_cache_naver.get("data") and now_ts - float(_deposit_cache_naver.get("ts") or 0) < DEPOSIT_CACHE_TTL:
         return _deposit_cache_naver["data"]
 
     cutoff = (date.today() - timedelta(days=365 * 3 + 14)).strftime("%Y-%m-%d")
-    headers = {"User-Agent": "Mozilla/5.0"}
+    headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://stock.naver.com/market/stock/kr/deposit"}
     all_rows: list[dict] = []
+    page_size = 200  # API 상한 200
+    try:
+        for page in range(0, 12):
+            r = requests.get(NAVER_TREND_DEPOSIT_URL, params={"startIdx": page * page_size, "pageSize": page_size},
+                             headers=headers, timeout=15)
+            if r.status_code != 200:
+                logger.warning("[market-cash] naver trendDeposit HTTP %s", r.status_code)
+                break
+            page_rows = _parse_naver_trend_deposit((r.json() or {}).get("content"))
+            if not page_rows:
+                break
+            all_rows.extend(page_rows)
+            if min(x["date"] for x in page_rows) <= cutoff:
+                break
+    except Exception as e:  # noqa: BLE001 - network/JSON failure must not poison the cache
+        logger.warning("[market-cash] naver trendDeposit failed: %s", e)
 
-    # 1페이지당 20영업일. 3년(약 750영업일)+여유치까지 최대 80페이지 순회.
-    for page in range(1, 81):
-        url = f"https://finance.naver.com/sise/sise_deposit.naver?page={page}"
-        r = requests.get(url, headers=headers, timeout=10)
-        if r.status_code != 200:
-            break
-        soup = BeautifulSoup(r.text, "html.parser")
-        table = soup.select_one("table.type_1") or soup.select_one("table")
-        if not table:
-            break
-
-        page_rows = []
-        for tr in table.select("tr"):
-            tds = [td.get_text(strip=True) for td in tr.select("td")]
-            # 네이버 sise_deposit 테이블 컬럼 구조:
-            #   td[0]=날짜 / td[1]=고객예탁금(잔액) / td[2]=고객예탁금(증감)
-            #   td[3]=신용잔고(잔액) / td[4]=신용잔고(증감) / ...
-            # 고객예탁금·신용잔고 각각 colspan=2이므로 신용잔고는 index 3
-            if len(tds) < 4:
-                continue
-            d = _parse_yy_mm_dd(tds[0])
-            if not d:
-                continue
-            dep_krw_100m = _to_num(tds[1])
-            cred_krw_100m = _to_num(tds[3])  # index 2 → 3 (고객예탁금 증감 컬럼 skip)
-            page_rows.append(
-                {
-                    "date": d,
-                    "customer_deposit_100m": dep_krw_100m,
-                    "credit_balance_100m": cred_krw_100m,
-                }
-            )
-
-        if not page_rows:
-            break
-
-        all_rows.extend(page_rows)
-        oldest = page_rows[-1]["date"]
-        if oldest <= cutoff:
-            break
-
-    # 중복 제거 + 오름차순 정렬 + 컷오프 적용
-    uniq = {}
-    for r in all_rows:
-        uniq[r["date"]] = r
-    rows = [uniq[k] for k in sorted(uniq.keys()) if k >= cutoff]
-
+    uniq = {r["date"]: r for r in all_rows}
+    rows = [uniq[k] for k in sorted(uniq) if k >= cutoff]
     payload = {
-        "source": "naver_finance_sise_deposit",
+        "source": "naver_stock_trend_deposit",
         "unit": "억원",
         "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "latest_date": rows[-1]["date"] if rows else "",
         "rows": rows,
     }
-    _deposit_cache_naver["ts"] = now_ts
-    _deposit_cache_naver["data"] = payload
+    if rows:  # never cache an empty/failed result
+        _deposit_cache_naver["ts"] = now_ts
+        _deposit_cache_naver["data"] = payload
     return payload
 
 
@@ -785,12 +806,17 @@ def get_turnover_top(
             codes = [r["stock_code"] for r in rows]
             codes_ph = ','.join('?' * len(codes))
             prev_rows = conn.execute(
-                f"""SELECT DISTINCT ON (ph.stock_code) ph.stock_code, ph.close AS prev_close
-                    FROM price_history ph
-                    WHERE ph.stock_code IN ({codes_ph})
-                      AND ph.close > 0
-                      AND ph.date < ?
-                    ORDER BY ph.stock_code, ph.date DESC, ph.id DESC""",
+                f"""SELECT c.code AS stock_code, lp.close AS prev_close
+                    FROM (VALUES {",".join("(?)" for _ in codes)}) AS c(code)
+                    CROSS JOIN LATERAL (
+                        SELECT ph.close
+                        FROM price_history ph
+                        WHERE ph.stock_code = c.code
+                          AND ph.close > 0
+                          AND ph.date < ?
+                        ORDER BY ph.date DESC, ph.id DESC
+                        LIMIT 1
+                    ) lp""",
                 codes + [trade_date],
             ).fetchall()
             prev_map = {r["stock_code"]: r["prev_close"] for r in prev_rows}
@@ -1178,19 +1204,18 @@ def get_turnover_breakout_signals(
         # 2) 최근 20거래일 평균 거래량(당일 제외)
         vol_rows = conn.execute(
             f"""
-            WITH recent AS (
-              SELECT stock_code,
-                     volume,
-                     ROW_NUMBER() OVER (PARTITION BY stock_code ORDER BY date DESC) AS rn
-              FROM price_history
-              WHERE stock_code IN ({ph})
-                AND volume > 0
-                AND date < ?
-            )
-            SELECT stock_code, AVG(volume) AS avg20_volume
-            FROM recent
-            WHERE rn <= 20
-            GROUP BY stock_code
+            SELECT c.code AS stock_code, AVG(h.volume) AS avg20_volume
+            FROM (VALUES {",".join("(?)" for _ in codes)}) AS c(code)
+            CROSS JOIN LATERAL (
+              SELECT p.volume
+              FROM price_history p
+              WHERE p.stock_code = c.code
+                AND p.volume > 0
+                AND p.date < ?
+              ORDER BY p.date DESC
+              LIMIT 20
+            ) h
+            GROUP BY c.code
             """,
             codes + [trade_date],
         ).fetchall()
@@ -1341,8 +1366,9 @@ def get_turnover_breakout_live(
     """
     conn = _db()
     try:
-        _ensure_turnover_signal_tables(conn)
+        _ensure_turnover_signal_tables_once(conn)
         today = date_str if date_str else datetime.now().strftime("%Y-%m-%d")
+        day_start, day_end = _day_bounds(today)
         run_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
         mkt_filter = ""
@@ -1368,15 +1394,10 @@ def get_turnover_breakout_live(
         rows = conn.execute(
             f"""
             WITH su_latest AS (
-              SELECT stock_code, stock_name, market, shares_issued, stock_type, sector_large,
-                     ROW_NUMBER() OVER(PARTITION BY stock_code ORDER BY updated_at DESC) rn
+              SELECT DISTINCT ON (stock_code)
+                     stock_code, stock_name, market, shares_issued, stock_type, sector_large
               FROM stock_universe
-            ),
-            mq AS (
-              SELECT m.stock_code, m.minute_ts, m.open_price, m.close_price, m.sum_volume,
-                     ROW_NUMBER() OVER (PARTITION BY m.stock_code ORDER BY m.minute_ts DESC) rn
-              FROM kiwoom_minute_snapshot m
-              WHERE substr(m.minute_ts,1,10)=?
+              ORDER BY stock_code, updated_at DESC
             )
             SELECT
               q.stock_code,
@@ -1391,35 +1412,43 @@ def get_turnover_breakout_live(
               mq.sum_volume AS minute_volume,
               mq.minute_ts
             FROM kiwoom_realtime_quote q
-            JOIN su_latest su ON su.stock_code=q.stock_code AND su.rn=1
-            LEFT JOIN mq ON mq.stock_code=q.stock_code AND mq.rn=1
+            JOIN su_latest su ON su.stock_code=q.stock_code
+            LEFT JOIN LATERAL (
+              SELECT m.minute_ts, m.open_price, m.close_price, m.sum_volume
+              FROM kiwoom_minute_snapshot m
+              WHERE m.stock_code=q.stock_code
+                AND m.minute_ts >= ? AND m.minute_ts < ?
+              ORDER BY m.minute_ts DESC
+              LIMIT 1
+            ) mq ON TRUE
             WHERE su.shares_issued > 0
               AND COALESCE(su.stock_type,'보통주')='보통주'
               AND COALESCE(su.stock_name,'') NOT LIKE '%ETF%'
               AND COALESCE(su.stock_name,'') NOT LIKE '%ETN%'
               {mkt_filter}
             """,
-            (today,),
+            (day_start, day_end),
         ).fetchall()
 
         # tick 기반 fallback 집계 (실시간/분봉 필드가 비어 있을 때 사용)
         tick_rows = conn.execute(
             """
-            WITH tday AS (
+            WITH tday AS MATERIALIZED (
               SELECT stock_code, event_ts, last_price, trade_volume, substr(event_ts,1,16) AS mkey
               FROM kiwoom_tick_history
-              WHERE substr(event_ts,1,10)=?
+              WHERE event_ts >= ? AND event_ts < ?
                 AND stock_code IS NOT NULL
             ),
             day_vol AS (
-              SELECT stock_code, SUM(COALESCE(trade_volume,0)) AS day_vol, MAX(event_ts) AS max_ts
+              SELECT stock_code, SUM(COALESCE(trade_volume,0)) AS day_vol
               FROM tday
               GROUP BY stock_code
             ),
             day_last AS (
-              SELECT d.stock_code, d.day_vol, d.max_ts,
-                     (SELECT x.last_price FROM tday x WHERE x.stock_code=d.stock_code AND x.event_ts=d.max_ts LIMIT 1) AS day_last_price
-              FROM day_vol d
+              SELECT DISTINCT ON (stock_code)
+                     stock_code, event_ts AS max_ts, last_price AS day_last_price
+              FROM tday
+              ORDER BY stock_code, event_ts DESC, (COALESCE(last_price,0) > 0) DESC, last_price DESC NULLS LAST
             ),
             last_min AS (
               SELECT stock_code, MAX(mkey) AS mkey
@@ -1431,23 +1460,38 @@ def get_turnover_breakout_live(
               FROM tday t
               JOIN last_min l ON l.stock_code=t.stock_code AND l.mkey=t.mkey
             ),
-            minmax AS (
-              SELECT stock_code, MIN(event_ts) AS min_ts, MAX(event_ts) AS max_ts, SUM(COALESCE(trade_volume,0)) AS min_vol
+            m_first AS (
+              SELECT DISTINCT ON (stock_code)
+                     stock_code, event_ts AS min_ts, last_price AS m_open
+              FROM last_min_ticks
+              ORDER BY stock_code, event_ts ASC, (COALESCE(last_price,0) > 0) DESC, last_price DESC NULLS LAST
+            ),
+            m_last AS (
+              SELECT DISTINCT ON (stock_code)
+                     stock_code, last_price AS m_close
+              FROM last_min_ticks
+              ORDER BY stock_code, event_ts DESC, (COALESCE(last_price,0) > 0) DESC, last_price DESC NULLS LAST
+            ),
+            m_vol AS (
+              SELECT stock_code, SUM(COALESCE(trade_volume,0)) AS min_vol
               FROM last_min_ticks
               GROUP BY stock_code
             )
             SELECT
-              m.stock_code,
-              (SELECT x.last_price FROM last_min_ticks x WHERE x.stock_code=m.stock_code AND x.event_ts=m.min_ts LIMIT 1) AS m_open,
-              (SELECT x.last_price FROM last_min_ticks x WHERE x.stock_code=m.stock_code AND x.event_ts=m.max_ts LIMIT 1) AS m_close,
-              m.min_vol,
+              f.stock_code,
+              f.m_open,
+              l.m_close,
+              v.min_vol,
               d.day_vol,
-              d.day_last_price,
-              d.max_ts
-            FROM minmax m
-            LEFT JOIN day_last d ON d.stock_code=m.stock_code
+              dl.day_last_price,
+              dl.max_ts
+            FROM m_first f
+            JOIN m_last l ON l.stock_code=f.stock_code
+            JOIN m_vol v ON v.stock_code=f.stock_code
+            LEFT JOIN day_vol d ON d.stock_code=f.stock_code
+            LEFT JOIN day_last dl ON dl.stock_code=f.stock_code
             """,
-            (today,),
+            (day_start, day_end),
         ).fetchall()
         tick_map = {
             str(r["stock_code"]).zfill(6): {
@@ -1465,24 +1509,27 @@ def get_turnover_breakout_live(
         ph = ",".join("?" for _ in codes) if codes else "''"
         avg20_map = {}
         if codes:
-            vrows = conn.execute(
-                f"""
-                WITH recent AS (
-                  SELECT stock_code, volume,
-                         ROW_NUMBER() OVER (PARTITION BY stock_code ORDER BY date DESC) rn
-                  FROM price_history
-                  WHERE stock_code IN ({ph})
-                    AND volume > 0
-                    AND date < ?
-                )
-                SELECT stock_code, AVG(volume) avg20
-                FROM recent
-                WHERE rn<=20
-                GROUP BY stock_code
-                """,
-                codes + [today],
-            ).fetchall()
-            avg20_map = {r["stock_code"]: float(r["avg20"] or 0.0) for r in vrows}
+            # 종목별 최근 20개 거래량(>0, date<today) 평균. 전체 이력 ROW_NUMBER 윈도우 대신
+            # (stock_code,date) 인덱스를 쓰는 LATERAL로 종목당 20행만 읽는다(500종목 청크).
+            uniq_codes = list(dict.fromkeys(codes))
+            for k in range(0, len(uniq_codes), 500):
+                chunk = uniq_codes[k:k + 500]
+                vals = ",".join(["(?)"] * len(chunk))
+                vrows = conn.execute(
+                    f"""
+                    SELECT v.code AS stock_code, AVG(x.volume) AS avg20
+                    FROM (VALUES {vals}) AS v(code)
+                    CROSS JOIN LATERAL (
+                      SELECT volume FROM price_history
+                      WHERE stock_code = v.code AND volume > 0 AND date < ?
+                      ORDER BY date DESC LIMIT 20
+                    ) x
+                    GROUP BY v.code
+                    """,
+                    tuple(chunk) + (today,),
+                ).fetchall()
+                for r in vrows:
+                    avg20_map[r["stock_code"]] = float(r["avg20"] or 0.0)
 
         cands = []
         for r in rows:
@@ -1696,6 +1743,39 @@ def get_investor_trend(
 
 
 # ── GET /api/market-indicators/market-summary ──────────────────
+def _market_investor_totals(conn, market_aliases: tuple, day: str) -> Optional[dict]:
+    """해당 일자의 시장별 기관/외국인/개인 순매수(억원)를 종목별 price_history 합으로 구한다.
+
+    지수 행(^KS11/^KQ11)의 수급 컬럼은 수집되지 않아(0/NULL) 요약 카드의 '오늘 수급'이 0으로 나왔다.
+    investor-trend와 같은 집계(stock_universe.market 기준, 종목·일자 1행)를 단일 일자로 사용한다.
+    수급 데이터가 없는 날이면 None.
+    """
+    start, end = _day_bounds(day)
+    ph = ",".join("?" for _ in market_aliases)
+    row = conn.execute(
+        f"""WITH su_latest AS (
+              SELECT stock_code, market,
+                     ROW_NUMBER() OVER (PARTITION BY stock_code ORDER BY updated_at DESC) AS rn
+              FROM stock_universe
+            ),
+            ph_day AS (
+              SELECT stock_code, inst_net_buy_amt, frn_net_buy_amt, ind_net_buy_amt, inst_net_buy, frn_net_buy,
+                     ROW_NUMBER() OVER (PARTITION BY stock_code ORDER BY date DESC, id DESC) AS rn
+              FROM price_history WHERE date >= ? AND date < ?
+            )
+            SELECT SUM(COALESCE(p.inst_net_buy_amt,0))/100.0, SUM(COALESCE(p.frn_net_buy_amt,0))/100.0,
+                   SUM(COALESCE(p.ind_net_buy_amt,0))/100.0,
+                   SUM(CASE WHEN p.inst_net_buy_amt != 0 OR p.frn_net_buy_amt != 0
+                             OR p.inst_net_buy != 0 OR p.frn_net_buy != 0 THEN 1 ELSE 0 END)
+            FROM ph_day p JOIN su_latest su ON su.stock_code = p.stock_code AND su.rn = 1
+            WHERE p.rn = 1 AND su.market IN ({ph})""",
+        (start, end, *market_aliases),
+    ).fetchone()
+    if not row or not row[3]:
+        return None
+    return {"inst": round(row[0] or 0), "frn": round(row[1] or 0), "ind": round(row[2] or 0)}
+
+
 @router.get("/market-summary")
 def get_market_summary():
     """KOSPI / KOSDAQ 시장 요약 (최근 2일 기준)."""
@@ -1726,14 +1806,17 @@ def get_market_summary():
                 chg   = round(t[1] - p[1], 2)         if p and p[1] else 0
                 chg_r = round(chg / p[1] * 100, 2)    if p and p[1] else 0
                 # inst: prefer _amt column (index 4), fallback to qty (index 2)
+                aliases = ("KOSPI", "유가증권", "코스피") if mkt_label == "KOSPI" else ("KOSDAQ", "코스닥")
+                totals = _market_investor_totals(conn, aliases, str(t[0])[:10])
                 result[mkt_label] = {
                     "close":        t[1],
                     "change":       chg,
                     "change_rate":  chg_r,
                     "date":         str(t[0])[:10],
-                    "inst_net_amt": round(t[4] or t[2] or 0),
-                    "frn_net_amt":  round(t[5] or t[3] or 0),
-                    "ind_net_amt":  round(t[6] or 0),
+                    # 지수 행 수급은 비어 있어(0) 종목 합산을 우선, 없으면 기존 컬럼 폴백
+                    "inst_net_amt": totals["inst"] if totals else round(t[4] or t[2] or 0),
+                    "frn_net_amt":  totals["frn"] if totals else round(t[5] or t[3] or 0),
+                    "ind_net_amt":  totals["ind"] if totals else round(t[6] or 0),
                 }
             else:
                 result[mkt_label] = None
@@ -1839,12 +1922,19 @@ def get_volume_surge(
     market = (market or "ALL").upper()
     conn = _db()
     try:
+        # 전체 price_history를 GROUP BY하면 statement timeout이 나므로, 최신일 기준 7일 하한을 먼저 적용해 스캔 범위를 줄인다.
+        _mx = conn.execute("SELECT MAX(date) FROM price_history").fetchone()
+        _lower = (
+            (datetime.strptime(str(_mx[0])[:10], "%Y-%m-%d") - timedelta(days=7)).strftime("%Y-%m-%d")
+            if _mx and _mx[0] else "1900-01-01"
+        )
         rows = conn.execute(
             """
             WITH latest AS (
                 SELECT stock_code, MAX(date) AS trade_ts
                 FROM price_history
-                WHERE stock_code NOT LIKE '%^%'
+                WHERE date >= ?
+                  AND stock_code NOT LIKE '%^%'
                   AND stock_code NOT LIKE 'GC%'
                   AND stock_code NOT LIKE 'CL%'
                   AND stock_code NOT LIKE 'ES%'
@@ -1891,7 +1981,7 @@ def get_volume_surge(
             ORDER BY vr20 DESC
             LIMIT ?
             """,
-            (limit * 4,),
+            (_lower, limit * 4),
         ).fetchall()
 
         codes = [r[0] for r in rows]
@@ -2083,6 +2173,8 @@ def get_market_cash(days: int = Query(default=365 * 3, ge=30, le=365 * 5)):
     # 단기 구간(<=1년)은 일별 해상도 확보를 위해 네이버 우선 사용.
     # 장기 구간(>1년)은 ECOS(공식) 우선 사용.
     payload = _fetch_market_cash_3y_naver() if days <= 365 else _fetch_market_cash_3y()
+    if days <= 365 and not payload.get("rows"):
+        payload = _fetch_market_cash_3y()  # daily source down -> monthly ECOS instead of an empty chart
     rows = payload.get("rows", [])
     if not rows:
         return {**payload, "rows": []}

@@ -13,6 +13,7 @@ const CONF_COLOR = {
   HIGH:    { bg: 'rgba(22,163,74,0.15)',  border: '#15803d', text: '#15803d', label: '실측' },
   PENDING: { bg: 'rgba(217,119,6,0.15)', border: '#b45309', text: '#b45309', label: '설정/구현 대기' },
   BLOCKED: { bg: 'rgba(100,116,139,0.12)',border: '#1e293b', text: '#334155', label: '접속 차단' },
+  RESTRICTED: { bg: 'rgba(100,116,139,0.12)', border: '#64748b', text: '#475569', label: '공개 제한' },
 };
 
 const COUNTRY_LINE_COLOR = { KR: '#15803d', TW: '#334155', JP: '#dc2626', CN: '#b45309', IN: '#0284c7' };

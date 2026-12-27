@@ -1,6 +1,7 @@
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import './index.css'
+import './hub/hub.css' // 랜딩/Root가 App 지연 로드 전에도 스타일을 쓰므로 진입 청크에서 로드
 import Root from './hub/Root.jsx'
 import { installApiTokenFetch } from './apiToken.js'
 

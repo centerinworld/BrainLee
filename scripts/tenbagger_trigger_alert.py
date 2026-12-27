@@ -48,6 +48,8 @@ def check_inst_consecutive(conn, min_days=3, min_amt_억=5) -> list:
     """기관 N일 연속 순매수 종목 감지"""
     results = []
     ref_date = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+    # 전체 이력 윈도우 정렬은 statement timeout 을 넘긴다. 최근 5거래일이면 충분.
+    since = (datetime.now() - timedelta(days=31)).strftime("%Y-%m-%d")
 
     rows = conn.execute("""
         SELECT stock_code, COUNT(*) AS cnt,
@@ -57,7 +59,7 @@ def check_inst_consecutive(conn, min_days=3, min_amt_억=5) -> list:
                    inst_net_buy_amt,
                    ROW_NUMBER() OVER (PARTITION BY stock_code ORDER BY date DESC) AS rn
             FROM price_history
-            WHERE date <= ?
+            WHERE date >= ? AND date <= ?
               AND stock_code NOT LIKE '%^%'
               AND stock_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'
         ) t
@@ -65,7 +67,7 @@ def check_inst_consecutive(conn, min_days=3, min_amt_억=5) -> list:
         GROUP BY stock_code
         HAVING COUNT(*) >= ? AND SUM(inst_net_buy_amt/100.0) >= ?
         ORDER BY total_억 DESC LIMIT 30
-    """, (ref_date, min_days+2, min_days, min_amt_억 * min_days)).fetchall()
+    """, (since, ref_date, min_days+2, min_days, min_amt_억 * min_days)).fetchall()
 
     for r in rows:
         results.append({
@@ -103,17 +105,22 @@ def check_insider_new(conn, days_back=2) -> list:
 def check_credit_drop(conn, days_window=5, min_drop_pct=1.5) -> list:
     """신용잔고 급감 감지"""
     since = (datetime.now() - timedelta(days=days_window)).strftime("%Y-%m-%d")
+    # 종목별 상관 서브쿼리 대신 기간 내 처음/마지막 일자를 한 번에 집계
     rows = conn.execute("""
+        WITH w AS (
+            SELECT stock_code, MIN(dt) AS first_dt, MAX(dt) AS last_dt
+            FROM kiwoom_credit_balance
+            WHERE dt >= REPLACE(?, '-', '')
+            GROUP BY stock_code
+        )
         SELECT c1.stock_code, u.stock_name,
                c1.credit_ratio AS curr, c2.credit_ratio AS prev,
                c2.credit_ratio - c1.credit_ratio AS drop_pct
-        FROM kiwoom_credit_balance c1
-        JOIN kiwoom_credit_balance c2 ON c1.stock_code = c2.stock_code
-        JOIN stock_universe u ON u.stock_code = c1.stock_code
-        WHERE c1.dt = (SELECT MAX(dt) FROM kiwoom_credit_balance WHERE stock_code=c1.stock_code)
-          AND c2.dt = (SELECT MIN(dt) FROM kiwoom_credit_balance
-                                WHERE stock_code=c1.stock_code AND dt >= REPLACE(?, '-', ''))
-          AND c2.credit_ratio - c1.credit_ratio >= ?
+        FROM w
+        JOIN kiwoom_credit_balance c1 ON c1.stock_code = w.stock_code AND c1.dt = w.last_dt
+        JOIN kiwoom_credit_balance c2 ON c2.stock_code = w.stock_code AND c2.dt = w.first_dt
+        JOIN stock_universe u ON u.stock_code = w.stock_code
+        WHERE c2.credit_ratio - c1.credit_ratio >= ?
         ORDER BY drop_pct DESC LIMIT 20
     """, (since, min_drop_pct)).fetchall()
 

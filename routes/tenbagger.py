@@ -32,6 +32,9 @@ from db_compat import connect_primary_db
 from db_utils import STOCK_DB_PATH, connect_stock_db
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
 from env_utils import BASE_DIR
+from endpoint_swr_cache import BoundedTTLMap, endpoint_swr_cache
+from signal_data_gate import preferred_period_source
+from valuation_guards import guard_pbr, guard_per
 from services.gemini import generate_text, is_configured, model_name
 from services.gemini_openai_compat import OpenAI
 
@@ -103,6 +106,118 @@ def _get_conn():
     return connect_primary_db(timeout=30, row_factory=sqlite3.Row)
 
 
+def _row_collected_at(row: Any) -> str | None:
+    try:
+        value = row["collected_at"]
+    except (KeyError, IndexError):
+        return None
+    return str(value) if value is not None else None
+
+
+def _credit_history(conn: sqlite3.Connection, stock_code: str, limit: int = 60) -> list[sqlite3.Row]:
+    """Read the freshest Kiwoom credit series without mixing table definitions."""
+    legacy: list[sqlite3.Row] = []
+    margin: list[sqlite3.Row] = []
+    try:
+        legacy = conn.execute(
+            """SELECT dt, credit_balance_qty, credit_ratio, raw_json,
+                      'kiwoom_credit_balance' AS source_table,
+                      updated_at AS collected_at
+                 FROM kiwoom_credit_balance
+                WHERE stock_code=? ORDER BY dt DESC LIMIT ?""",
+            (stock_code, limit),
+        ).fetchall()
+    except Exception:
+        legacy = []
+    if not legacy:
+        try:
+            legacy = conn.execute(
+                """SELECT dt, credit_balance_qty, credit_ratio, raw_json,
+                          'kiwoom_credit_balance' AS source_table,
+                          NULL AS collected_at
+                     FROM kiwoom_credit_balance
+                    WHERE stock_code=? ORDER BY dt DESC LIMIT ?""",
+                (stock_code, limit),
+            ).fetchall()
+        except Exception:
+            legacy = []
+    if not legacy:
+        try:
+            legacy = conn.execute(
+                """SELECT dt, credit_balance_qty, credit_ratio, NULL AS raw_json,
+                          'kiwoom_credit_balance' AS source_table,
+                          NULL AS collected_at
+                     FROM kiwoom_credit_balance
+                    WHERE stock_code=? ORDER BY dt DESC LIMIT ?""",
+                (stock_code, limit),
+            ).fetchall()
+        except Exception:
+            pass
+    try:
+        margin = conn.execute(
+            """SELECT dt, credit_balance AS credit_balance_qty, credit_ratio, raw_json,
+                      'margin_balance_daily' AS source_table,
+                      NULL AS collected_at
+                 FROM margin_balance_daily
+                WHERE stock_code=? ORDER BY dt DESC LIMIT ?""",
+            (stock_code, limit),
+        ).fetchall()
+    except Exception:
+        try:
+            margin = conn.execute(
+                """SELECT dt, credit_balance AS credit_balance_qty, credit_ratio,
+                          NULL AS raw_json,
+                          'margin_balance_daily' AS source_table,
+                          NULL AS collected_at
+                     FROM margin_balance_daily
+                    WHERE stock_code=? ORDER BY dt DESC LIMIT ?""",
+                (stock_code, limit),
+            ).fetchall()
+        except Exception:
+            try:
+                margin = conn.execute(
+                    """SELECT base_date AS dt, credit_balance AS credit_balance_qty,
+                              credit_ratio, raw_json,
+                              'kiwoom_margin_daily' AS source_table
+                         FROM kiwoom_margin_daily
+                        WHERE stock_code=? ORDER BY base_date DESC LIMIT ?""",
+                    (stock_code, limit),
+                ).fetchall()
+            except Exception:
+                try:
+                    margin = conn.execute(
+                        """SELECT base_date AS dt, credit_balance AS credit_balance_qty,
+                                  credit_ratio, NULL AS raw_json,
+                                  'kiwoom_margin_daily' AS source_table
+                             FROM kiwoom_margin_daily
+                            WHERE stock_code=? ORDER BY base_date DESC LIMIT ?""",
+                        (stock_code, limit),
+                    ).fetchall()
+                except Exception:
+                    pass
+    if not legacy:
+        return margin
+    if not margin:
+        return legacy
+    return margin if str(margin[0]["dt"] or "") > str(legacy[0]["dt"] or "") else legacy
+
+
+def _credit_raw_ratios(raw_json: Any) -> tuple[float | None, float | None]:
+    """Return (remn_rt balance ratio, shr_rt raw field) from Kiwoom evidence."""
+    try:
+        obj = json.loads(raw_json) if isinstance(raw_json, str) and raw_json else {}
+    except (TypeError, ValueError, json.JSONDecodeError):
+        obj = {}
+
+    def number(value: Any) -> float | None:
+        try:
+            return float(str(value).replace(",", "").strip()) if value not in (None, "") else None
+        except (TypeError, ValueError):
+            return None
+
+    return number(obj.get("remn_rt")), number(obj.get("shr_rt"))
+
+
 def _cost_period_is_publicly_available(year: Any, quarter: Any) -> bool:
     """Do not expose a cost/inventory fiscal period before its filing window."""
     try:
@@ -116,13 +231,105 @@ def _cost_period_is_publicly_available(year: Any, quarter: Any) -> bool:
     return _date_cls.today() >= _date_cls(disclosure_year, earliest_month, 1)
 
 
-def _ro_conn(path: str):
+def _ro_conn(path: str, timeout: float = 30):
     resolved = str(Path(path).resolve())
     if resolved == str(STOCK_DB_PATH):
-        return connect_primary_db(timeout=30, row_factory=sqlite3.Row, readonly=True)
+        return connect_primary_db(timeout=timeout, row_factory=sqlite3.Row, readonly=True)
     conn = sqlite3.connect(f"file:{resolved}?mode=ro", uri=True, timeout=30)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def _quarter_end(year: int, quarter: int) -> str:
+    """Return a fiscal quarter end as an ISO date without database writes."""
+    month = int(quarter) * 3
+    if month == 12:
+        next_year, next_month = int(year) + 1, 1
+    else:
+        next_year, next_month = int(year), month + 1
+    return (datetime(next_year, next_month, 1) - timedelta(days=1)).strftime("%Y-%m-%d")
+
+
+def _derive_quarterly_valuation_points(
+    financial_rows: list[dict[str, Any]],
+    price_rows: list[dict[str, Any]],
+    existing_rows: list[dict[str, Any]] | None = None,
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    """Build comparable quarterly PBR/PER points from existing read-only data.
+
+    ``financial_rows`` must already have one preferred CFS/OFS row per quarter.
+    EPS is treated as quarterly EPS, so PER requires four consecutive EPS values
+    (TTM); BPS is the selected quarter's point-in-time BPS.  Missing inputs leave
+    that metric NULL, and quarters with neither metric are omitted.
+    """
+    def _num(value):
+        try:
+            return float(value) if value is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    prices = []
+    for row in price_rows:
+        dt = str(row.get("date") or row.get("period_end") or "")[:10]
+        close = _num(row.get("close", row.get("close_price")))
+        if dt and close is not None and close > 0:
+            prices.append((dt, close))
+    prices.sort()
+
+    quarters = {}
+    for row in financial_rows:
+        try:
+            year, quarter = int(row["year"]), int(row["quarter"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if quarter not in (1, 2, 3, 4):
+            continue
+        quarters[(year, quarter)] = row
+    ordered = sorted(quarters)
+    eps_by_q = {key: _num(row.get("eps")) for key, row in quarters.items()}
+    derived = []
+    for idx, (year, quarter) in enumerate(ordered):
+        end = _quarter_end(year, quarter)
+        close = next((value for dt, value in reversed(prices) if dt <= end), None)
+        bps = _num(quarters[(year, quarter)].get("bps"))
+        pbr = close / bps if close is not None and bps is not None and bps > 0 else None
+
+        # Consecutive fiscal quarters only; do not silently sum across gaps.
+        ttm_eps = None
+        if idx >= 3:
+            window = ordered[idx - 3:idx + 1]
+            if all(window[n][0] * 4 + window[n][1] == window[0][0] * 4 + window[0][1] + n
+                   for n in range(4)) and all(eps_by_q[key] is not None for key in window):
+                ttm_eps = sum(eps_by_q[key] for key in window)
+        per = close / ttm_eps if close is not None and ttm_eps is not None and ttm_eps > 0 else None
+        if pbr is None and per is None:
+            continue
+        derived.append({
+            "year": year,
+            "quarter": quarter,
+            "close_price": round(close, 4) if close is not None else None,
+            "eps": round(ttm_eps, 4) if ttm_eps is not None else None,
+            "bps": round(bps, 4) if bps is not None else None,
+            "per": round(per, 2) if per is not None else None,
+            "pbr": round(pbr, 4) if pbr is not None else None,
+            "market_cap_억": None,
+            "is_derived": True,
+            "valuation_source": "financial_data_quarterly_eps_bps_price_history",
+        })
+
+    # Preserve the old response shape and any historical point that cannot be
+    # reconstructed from the currently available quarterly inputs.
+    by_period = {(r["year"], r["quarter"]): r for r in derived}
+    for row in existing_rows or []:
+        try:
+            key = (int(row.get("year")), int(row.get("quarter")))
+        except (TypeError, ValueError):
+            continue
+        if key not in by_period:
+            by_period[key] = {**row, "is_derived": False,
+                              "valuation_source": "valuation_history"}
+    return [by_period[key] for key in sorted(by_period)][-limit:]
 
 
 def _latest_full_price_date(conn: sqlite3.Connection, min_coverage: int = 2000) -> str | None:
@@ -305,12 +512,11 @@ def _load_quarterly_rows_for_codes(conn: sqlite3.Connection, codes: list[str]) -
             SELECT stock_code, year, quarter, revenue, operating_profit, net_income,
                    ROW_NUMBER() OVER (
                        PARTITION BY stock_code, year, quarter
-                       ORDER BY CASE WHEN report_type = 'CFS' THEN 0 ELSE 1 END,
-                                CASE WHEN LOWER(data_source) >= 'fnguide' AND LOWER(data_source) < 'fnguidf' THEN 0
+                       ORDER BY CASE WHEN LOWER(data_source) >= 'fnguide' AND LOWER(data_source) < 'fnguidf' THEN 0
                                      WHEN LOWER(data_source) >= 'dart' AND LOWER(data_source) < 'daru' THEN 1 ELSE 2 END,
                                 id DESC
                    ) AS rn
-            FROM financial_data
+            FROM {preferred_period_source('financial_data', 'f')} f
             WHERE is_annual = 0
               AND quarter BETWEEN 1 AND 4
               AND stock_code IN ({ph})
@@ -507,7 +713,21 @@ def triple_winners_by_year(
     if max_multiple < min_multiple:
         max_multiple = min_multiple
 
-    with _ro_conn(DB_PATH) as conn:
+    key = ("triple-winners-by-year", start_year, end_year, limit_per_year,
+           min_multiple, max_multiple, min_price)
+    return endpoint_swr_cache.get(
+        key,
+        lambda: _triple_winners_by_year(start_year, end_year, limit_per_year,
+                                        min_multiple, max_multiple, min_price),
+        1800,
+    )
+
+
+def _triple_winners_by_year(start_year, end_year, limit_per_year, min_multiple,
+                            max_multiple, min_price):
+
+    # 무거운 연간 집계라 30초 statement timeout에 걸리므로 이 계산만 180초로 늘린다(읽기 전용, SWR로 백그라운드 사전계산).
+    with _ro_conn(DB_PATH, timeout=180) as conn:
         summary_rows = conn.execute(
             """
             WITH su AS (
@@ -853,8 +1073,8 @@ def historical_tenbaggers(
                 "heuristic_score": round(float(row.get("heuristic_score") or 0), 1),
                 "model_score_12m": round(float(row.get("model_score_12m") or 0), 4),
                 "market_cap_억": round(float(row.get("market_cap_억") or 0), 1),
-                "pbr": round(float(row["pbr"]), 2) if row.get("pbr") is not None else None,
-                "per": round(float(row["per"]), 2) if row.get("per") is not None else None,
+                "pbr": round(float(guard_pbr(row.get("pbr"), row.get("bps"))), 2) if guard_pbr(row.get("pbr"), row.get("bps")) is not None else None,
+                "per": round(float(guard_per(row.get("per"), row.get("eps"))), 2) if guard_per(row.get("per"), row.get("eps")) is not None else None,
                 "ret_20d_pct": round(float(row["ret_20d"]) * 100.0, 1) if row.get("ret_20d") is not None else None,
                 "ret_60d_pct": round(float(row["ret_60d"]) * 100.0, 1) if row.get("ret_60d") is not None else None,
                 "ret_120d_pct": round(float(row["ret_120d"]) * 100.0, 1) if row.get("ret_120d") is not None else None,
@@ -984,8 +1204,8 @@ def historical_tenbagger_audit(
                 "heuristic_score": float(row.get("heuristic_score") or 0),
                 "model_score_12m": float(row.get("model_score_12m") or 0),
                 "market_cap_억": float(row.get("market_cap_억") or 0),
-                "pbr": float(row["pbr"]) if row.get("pbr") is not None else None,
-                "per": float(row["per"]) if row.get("per") is not None else None,
+                "pbr": guard_pbr(row.get("pbr"), row.get("bps")),
+                "per": guard_per(row.get("per"), row.get("eps")),
                 "ret_20d_pct": float(row["ret_20d"]) * 100.0 if row.get("ret_20d") is not None else None,
                 "ret_60d_pct": float(row["ret_60d"]) * 100.0 if row.get("ret_60d") is not None else None,
                 "ret_120d_pct": float(row["ret_120d"]) * 100.0 if row.get("ret_120d") is not None else None,
@@ -1430,7 +1650,7 @@ def _quarterly_rows(conn: sqlite3.Connection) -> dict[str, list[dict]]:
     # 두 행으로 들어와 _consecutive_qoq/_consecutive_yoy의 위치 기반 비교·(year,quarter)
     # 조회가 같은 분기를 서로 다른 분기로 착각하거나 중복 계상한다 — se_momentum.py에서
     # 발견된 것과 동일 부류의 버그. (stock_code, year, quarter)당 CFS우선 1행만 남긴다.
-    rows = conn.execute("""
+    rows = conn.execute(f"""
         SELECT stock_code, year, quarter, revenue, operating_profit,
                depreciation_amortization
         FROM (
@@ -1440,7 +1660,7 @@ def _quarterly_rows(conn: sqlite3.Connection) -> dict[str, list[dict]]:
                        PARTITION BY stock_code, year, quarter
                        ORDER BY CASE report_type WHEN 'CFS' THEN 0 ELSE 1 END
                    ) AS rt_rn
-            FROM financial_data
+            FROM {preferred_period_source('financial_data', 'f')} f
             WHERE is_annual = 0
               AND quarter > 0
               AND revenue IS NOT NULL
@@ -1735,39 +1955,37 @@ def _sector_where_clause(keywords: list[str]) -> tuple[str, list[str]]:
 def _local_leaders_for_keywords(conn: sqlite3.Connection, keywords: list[str], limit: int = 8) -> list[dict]:
     where, params = _sector_where_clause(keywords)
     rows = conn.execute(f"""
-        WITH latest AS (
-            SELECT stock_code, MAX(date) AS max_date
-            FROM price_history
-            WHERE close > 0
-            GROUP BY stock_code
-        ),
-        p0 AS (
-            SELECT p.stock_code, p.close AS latest_close
-            FROM price_history p
-            JOIN latest l ON l.stock_code=p.stock_code AND l.max_date=p.date
-        ),
-        p20 AS (
-            SELECT stock_code, close AS old_close
-            FROM (
-                SELECT stock_code, close, date,
-                       ROW_NUMBER() OVER (PARTITION BY stock_code ORDER BY date DESC) AS rn
-                FROM price_history
-                WHERE close > 0
-            )
-            WHERE rn=20
+        WITH candidates AS (
+            SELECT u.stock_code, u.stock_name, u.market, u.sector_large, u.sector_mid,
+                   u.market_cap, u.per, u.pbr, u.roe
+            FROM stock_universe u
+            WHERE length(u.stock_code)=6
+              AND (u.stock_type IS NULL OR u.stock_type != 'ETF')
+              AND {where}
+              AND u.market_cap IS NOT NULL
+            ORDER BY u.market_cap DESC
+            LIMIT 150
         )
-        SELECT u.stock_code, u.stock_name, u.market, u.sector_large, u.sector_mid,
-               u.market_cap, u.per, u.pbr, u.roe, p0.latest_close,
-               CASE WHEN p20.old_close > 0 THEN (p0.latest_close - p20.old_close) / p20.old_close * 100 END AS ret_20d
-        FROM stock_universe u
-        JOIN p0 ON p0.stock_code = u.stock_code
-        LEFT JOIN p20 ON p20.stock_code = u.stock_code
-        WHERE length(u.stock_code)=6
-          AND (u.stock_type IS NULL OR u.stock_type != 'ETF')
-          AND {where}
-          AND u.market_cap IS NOT NULL
-        ORDER BY u.market_cap DESC
-        LIMIT 150
+        SELECT c.stock_code, c.stock_name, c.market, c.sector_large, c.sector_mid,
+               c.market_cap, c.per, c.pbr, c.roe, latest.latest_close,
+               CASE WHEN old.old_close > 0
+                    THEN (latest.latest_close - old.old_close) / old.old_close * 100 END AS ret_20d
+        FROM candidates c
+        CROSS JOIN LATERAL (
+            SELECT p.close AS latest_close
+            FROM price_history p
+            WHERE p.stock_code = c.stock_code AND p.close > 0
+            ORDER BY p.date DESC
+            LIMIT 1
+        ) latest
+        LEFT JOIN LATERAL (
+            SELECT p.close AS old_close
+            FROM price_history p
+            WHERE p.stock_code = c.stock_code AND p.close > 0
+            ORDER BY p.date DESC
+            LIMIT 1 OFFSET 19
+        ) old ON TRUE
+        ORDER BY c.market_cap DESC
     """, params).fetchall()
     # 대차잔고 조회 (최근 1건)
     borrow_map: dict = {}
@@ -2047,7 +2265,7 @@ def get_custom_filter(
         # CFS우선 선택을 하나의 ROW_NUMBER로 통합해 종목당 정확히 1행만 남긴다.
         fin = {
             r["stock_code"]: dict(r)
-            for r in stock_conn.execute("""
+            for r in stock_conn.execute(f"""
                 SELECT stock_code, year, quarter, revenue,
                        operating_profit, depreciation_amortization
                 FROM (
@@ -2058,7 +2276,7 @@ def get_custom_filter(
                                ORDER BY year DESC, quarter DESC,
                                         CASE report_type WHEN 'CFS' THEN 0 ELSE 1 END
                            ) AS rn
-                    FROM financial_data
+                    FROM {preferred_period_source('financial_data', 'f')} f
                     WHERE is_annual = 0 AND quarter > 0
                 ) ranked
                 WHERE rn = 1
@@ -2066,7 +2284,7 @@ def get_custom_filter(
         }
         cash = {
             r["stock_code"]: dict(r)
-            for r in stock_conn.execute("""
+            for r in stock_conn.execute(f"""
                 SELECT stock_code, year, quarter, depreciation
                 FROM (
                     SELECT stock_code, year, quarter, depreciation,
@@ -2075,7 +2293,7 @@ def get_custom_filter(
                                ORDER BY year DESC, quarter DESC,
                                         CASE report_type WHEN 'CFS' THEN 0 ELSE 1 END
                            ) AS rn
-                    FROM cash_flow_data
+                    FROM {preferred_period_source('cash_flow_data', 'c')} c
                     WHERE is_annual = 0 AND quarter > 0
                 ) ranked
                 WHERE rn = 1
@@ -2211,8 +2429,8 @@ def get_custom_filter(
                 "sector": stock["sector_mid"] or stock["sector_large"],
                 "current_price": _num(stock["close"], 2),
                 "market_cap_억": _num(market_cap_억, 0),
-                "per": _num(stock["per"], 2),
-                "pbr": _num(stock["pbr"], 2),
+                "per": _num(guard_per(stock["per"], stock.get("eps")), 2),
+                "pbr": _num(guard_pbr(stock["pbr"], stock.get("bps")), 2),
                 "roe": _num(stock["roe"], 2),
                 "score": state["score"],
                 "matched_indicators": state["matched"],
@@ -2298,8 +2516,8 @@ def get_undervalued_filter(
             rows = fins.get(code) or []
             if len(rows) < 2:
                 continue
-            pbr = _num(s["pbr"])
-            per = _num(s["per"])
+            pbr = guard_pbr(_num(s["pbr"]))
+            per = guard_per(_num(s["per"]))
             qoq = _consecutive_qoq(rows, "revenue")
             yoy = _consecutive_yoy(rows, "revenue")
             latest_rev = _num(rows[0].get("revenue"))
@@ -2327,8 +2545,8 @@ def get_undervalued_filter(
                 "sector": s["sector_mid"] or s["sector_large"],
                 "current_price": _num(s["close"], 2),
                 "market_cap_억": _num((_num(s["market_cap"]) or 0) / 100_000_000, 0),
-                "per": _num(per, 2),
-                "pbr": _num(pbr, 2),
+                "per": _num(guard_per(per), 2),
+                "pbr": _num(guard_pbr(pbr), 2),
                 "roe": _num(s["roe"], 2),
                 "qoq_streak": qoq,
                 "yoy_streak": yoy,
@@ -2362,6 +2580,21 @@ def get_turnaround_filter(
     min_score: int = Query(3, ge=0, le=8),
     limit: int = Query(100, ge=1, le=500),
 ):
+    key = ("turnaround-filter", depr_threshold, revenue_qoq_streak,
+           revenue_yoy_streak, loss_improve_threshold, min_score, limit)
+    return endpoint_swr_cache.get(
+        key,
+        lambda: _get_turnaround_filter(depr_threshold, revenue_qoq_streak,
+                                       revenue_yoy_streak, loss_improve_threshold,
+                                       min_score, limit),
+        300,
+    )
+
+
+def _get_turnaround_filter(
+    depr_threshold: float, revenue_qoq_streak: int, revenue_yoy_streak: int,
+    loss_improve_threshold: float, min_score: int, limit: int,
+):
     """현재 적자지만 흑자전환 가능성이 높은 후보 발굴."""
     conn = _ro_conn(DB_PATH)
     trade_conn = _ro_conn(TRADE_DB_PATH)
@@ -2370,12 +2603,12 @@ def get_turnaround_filter(
         fins = _quarterly_rows(conn)
         cash = {
             r["stock_code"]: dict(r)
-            for r in conn.execute("""
+            for r in conn.execute(f"""
                 SELECT c.stock_code, c.year, c.quarter, c.depreciation
-                FROM cash_flow_data c
+                FROM {preferred_period_source('cash_flow_data', 'c')} c
                 JOIN (
                     SELECT stock_code, MAX(year * 10 + quarter) AS yq
-                    FROM cash_flow_data
+                    FROM {preferred_period_source('cash_flow_data', 'c2')} c2
                     WHERE is_annual = 0 AND quarter > 0
                     GROUP BY stock_code
                 ) x ON x.stock_code = c.stock_code AND x.yq = c.year * 10 + c.quarter
@@ -2703,12 +2936,11 @@ def get_recovery_candidates(
                 SELECT f.*,
                        ROW_NUMBER() OVER (
                            PARTITION BY f.stock_code, f.year
-                           ORDER BY (CASE WHEN f.report_type='CFS' THEN 0 ELSE 1 END),
-                                    (CASE WHEN f.quarter=4 THEN 0 WHEN f.quarter=0 THEN 1 ELSE 2 END),
+                           ORDER BY (CASE WHEN f.quarter=4 THEN 0 WHEN f.quarter=0 THEN 1 ELSE 2 END),
                                     (CASE WHEN f.data_source='dart' THEN 0 ELSE 1 END),
                                     f.id DESC
                        ) AS rn
-                FROM financial_data f
+                FROM {preferred_period_source('financial_data', 'f')} f
                 WHERE f.stock_code IN ({ph}) AND f.is_annual = 1
             ),
             dedup AS (
@@ -2916,8 +3148,8 @@ def get_recovery_candidates(
                 "op_growth":     _num(op_growth, 1),
                 "opm":           _num(opm, 1),
                 "roe":           _num(roe_val, 1),
-                "per":           _num(per, 1),
-                "pbr":           _num(pbr, 2),
+                "per":           _num(guard_per(per, locals().get("eps")), 1),
+                "pbr":           _num(guard_pbr(pbr, locals().get("bps")), 2),
                 "inst_億":       _num(inst, 1),
                 "frn_億":        _num(frn, 1),
                 "pct_above_low": _num(pct_above_low, 1),
@@ -2949,7 +3181,11 @@ def get_recovery_candidates(
 
 # ── BigQuery Week2 복합 신호 API ─────────────────────────────────────────────
 
-_BQ_CACHE: dict = {}
+_BQ_CACHE = BoundedTTLMap(
+    max_entries=64,
+    max_bytes=16 * 1024 * 1024,
+    max_entry_bytes=2 * 1024 * 1024,
+)
 _BQ_CACHE_TTL = 3600
 
 
@@ -2973,6 +3209,14 @@ def _bq_query_cached(key: str, sql: str, ttl: int = _BQ_CACHE_TTL):
 
 @router.get("/bq-composite")
 def get_bq_composite(limit: int = Query(50, ge=1, le=200)):
+    return endpoint_swr_cache.get(
+        ("bq-composite", limit),
+        lambda: _get_bq_composite(limit),
+        1800,
+    )
+
+
+def _get_bq_composite(limit: int):
     """BigQuery Week2 composite signal."""
     P = "project-d8a62269-8156-4f96-870"
     D = "stock_dashboard"
@@ -3055,34 +3299,31 @@ def _build_tenbagger_context(stock_code: str) -> dict:
     ).fetchone()
 
     # 최근 5개 분기 재무
-    fin_rows = conn.execute("""
+    fin_rows = conn.execute(f"""
         SELECT year, quarter, revenue, operating_profit, net_income, total_assets, total_equity
-        FROM financial_data
+        FROM {preferred_period_source('financial_data', 'f')} f
         WHERE stock_code=? AND is_annual=0
-          AND report_type = (SELECT b.report_type FROM financial_data b WHERE b.stock_code=? AND b.is_annual=0  ORDER BY b.year DESC, b.quarter DESC, CASE b.report_type WHEN 'CFS' THEN 0 ELSE 1 END LIMIT 1)  -- 2026-09-24: CFS/OFS 혼재 방지
         ORDER BY year DESC, quarter DESC LIMIT 5
-    """, (stock_code, stock_code)).fetchall()
+    """, (stock_code,)).fetchall()
 
     # 연간 재무 2년
-    ann_rows = conn.execute("""
+    ann_rows = conn.execute(f"""
         SELECT DISTINCT ON (year) year, revenue, operating_profit, net_income, total_assets, total_equity
-        FROM financial_data
+        FROM {preferred_period_source('financial_data', 'f')} f
         WHERE stock_code=? AND is_annual=1
-          AND report_type = (SELECT b.report_type FROM financial_data b WHERE b.stock_code=? AND b.is_annual=1 ORDER BY b.year DESC, CASE b.report_type WHEN 'CFS' THEN 0 ELSE 1 END LIMIT 1)
         -- 연간행은 quarter=0(FnGuide)/4(DART)로 중복 저장됨 → 연도당 1행, DART(quarter=4) 우선
         ORDER BY year DESC, CASE WHEN quarter=4 THEN 0 ELSE 1 END
         LIMIT 2
-    """, (stock_code, stock_code)).fetchall()
+    """, (stock_code,)).fetchall()
 
     # 최근 현금흐름
-    cf_rows = conn.execute("""
+    cf_rows = conn.execute(f"""
         SELECT year, quarter, operating_cf, investing_cf, capex,
                (COALESCE(operating_cf_q,operating_cf,0) - ABS(COALESCE(capex_q,capex,0))) AS free_cf
-        FROM cash_flow_data
+        FROM {preferred_period_source('cash_flow_data', 'c')} c
         WHERE stock_code=? AND is_annual=0
-          AND report_type = (SELECT b.report_type FROM cash_flow_data b WHERE b.stock_code=? AND b.is_annual=0  ORDER BY b.year DESC, b.quarter DESC, CASE b.report_type WHEN 'CFS' THEN 0 ELSE 1 END LIMIT 1)
         ORDER BY year DESC, quarter DESC LIMIT 4
-    """, (stock_code, stock_code)).fetchall()
+    """, (stock_code,)).fetchall()
 
     # 수급 (최근 60일)
     supply = conn.execute("""
@@ -3818,13 +4059,13 @@ def screener_v3(
     # 수주잔고 보너스 데이터 (최신 연도)
     backlog_map: dict = {}
     try:
-        bl_rows = conn.execute("""
+        bl_rows = conn.execute(f"""
             SELECT ob.stock_code, ob.backlog_amount, fd.revenue
             FROM order_backlog ob
             JOIN (
                 SELECT stock_code, MAX(year) AS yr FROM order_backlog GROUP BY stock_code
             ) latest ON latest.stock_code=ob.stock_code AND ob.year=latest.yr
-            LEFT JOIN financial_data fd ON fd.stock_code=ob.stock_code
+            LEFT JOIN {preferred_period_source('financial_data', 'fd')} fd ON fd.stock_code=ob.stock_code
                 AND fd.year=ob.year AND fd.is_annual=1 AND fd.revenue IS NOT NULL
             ORDER BY ob.stock_code, ob.quarter DESC
         """).fetchall()
@@ -4156,13 +4397,71 @@ def get_data_status():
 
 
 # ── 자사주 취득/처분 이력 API ────────────────────────────────────────────────
+_TREASURY_CURRENT_CTE = """
+WITH treasury_raw AS (
+    SELECT tb.*,
+           LTRIM(COALESCE(tb.report_nm, '')) AS report_text
+    FROM treasury_buyback tb
+), treasury_normalized AS (
+    SELECT tr.*,
+           TRIM(CASE
+             WHEN SUBSTR(CASE WHEN SUBSTR(tr.report_text, 1, 6) = '[기재정정]' THEN LTRIM(SUBSTR(tr.report_text, 7)) WHEN SUBSTR(tr.report_text, 1, 4) = '[정정]' THEN LTRIM(SUBSTR(tr.report_text, 5)) WHEN SUBSTR(tr.report_text, 1, 2) = '정정' THEN LTRIM(SUBSTR(tr.report_text, 3)) ELSE tr.report_text END, 1, 6) = '[기재정정]' THEN LTRIM(SUBSTR(CASE WHEN SUBSTR(tr.report_text, 1, 6) = '[기재정정]' THEN LTRIM(SUBSTR(tr.report_text, 7)) WHEN SUBSTR(tr.report_text, 1, 4) = '[정정]' THEN LTRIM(SUBSTR(tr.report_text, 5)) WHEN SUBSTR(tr.report_text, 1, 2) = '정정' THEN LTRIM(SUBSTR(tr.report_text, 3)) ELSE tr.report_text END, 7))
+             WHEN SUBSTR(CASE WHEN SUBSTR(tr.report_text, 1, 6) = '[기재정정]' THEN LTRIM(SUBSTR(tr.report_text, 7)) WHEN SUBSTR(tr.report_text, 1, 4) = '[정정]' THEN LTRIM(SUBSTR(tr.report_text, 5)) WHEN SUBSTR(tr.report_text, 1, 2) = '정정' THEN LTRIM(SUBSTR(tr.report_text, 3)) ELSE tr.report_text END, 1, 4) = '[정정]' THEN LTRIM(SUBSTR(CASE WHEN SUBSTR(tr.report_text, 1, 6) = '[기재정정]' THEN LTRIM(SUBSTR(tr.report_text, 7)) WHEN SUBSTR(tr.report_text, 1, 4) = '[정정]' THEN LTRIM(SUBSTR(tr.report_text, 5)) WHEN SUBSTR(tr.report_text, 1, 2) = '정정' THEN LTRIM(SUBSTR(tr.report_text, 3)) ELSE tr.report_text END, 5))
+             WHEN SUBSTR(CASE WHEN SUBSTR(tr.report_text, 1, 6) = '[기재정정]' THEN LTRIM(SUBSTR(tr.report_text, 7)) WHEN SUBSTR(tr.report_text, 1, 4) = '[정정]' THEN LTRIM(SUBSTR(tr.report_text, 5)) WHEN SUBSTR(tr.report_text, 1, 2) = '정정' THEN LTRIM(SUBSTR(tr.report_text, 3)) ELSE tr.report_text END, 1, 2) = '정정' THEN LTRIM(SUBSTR(CASE WHEN SUBSTR(tr.report_text, 1, 6) = '[기재정정]' THEN LTRIM(SUBSTR(tr.report_text, 7)) WHEN SUBSTR(tr.report_text, 1, 4) = '[정정]' THEN LTRIM(SUBSTR(tr.report_text, 5)) WHEN SUBSTR(tr.report_text, 1, 2) = '정정' THEN LTRIM(SUBSTR(tr.report_text, 3)) ELSE tr.report_text END, 3))
+             ELSE CASE WHEN SUBSTR(tr.report_text, 1, 6) = '[기재정정]' THEN LTRIM(SUBSTR(tr.report_text, 7)) WHEN SUBSTR(tr.report_text, 1, 4) = '[정정]' THEN LTRIM(SUBSTR(tr.report_text, 5)) WHEN SUBSTR(tr.report_text, 1, 2) = '정정' THEN LTRIM(SUBSTR(tr.report_text, 3)) ELSE tr.report_text END
+           END) AS disclosure_key,
+           CASE WHEN COALESCE(tr.report_nm, '') LIKE '%철회%'
+                     OR COALESCE(tr.report_nm, '') LIKE '%취소%'
+                THEN 1 ELSE 0 END AS is_withdrawn,
+           CASE WHEN SUBSTR(tr.report_text, 1, 6) = '[기재정정]'
+                       OR SUBSTR(tr.report_text, 1, 4) = '[정정]'
+                       OR SUBSTR(tr.report_text, 1, 2) = '정정'
+                THEN 1 ELSE 0 END AS is_correction
+    FROM treasury_raw tr
+), treasury_originals AS (
+    SELECT * FROM treasury_normalized
+    WHERE is_correction = 0 AND is_withdrawn = 0
+), treasury_corrections AS (
+    SELECT c.*, o.rcept_no AS original_rcept_no
+    FROM treasury_normalized c
+    LEFT JOIN treasury_originals o
+      ON o.stock_code = c.stock_code
+     AND o.event_type = c.event_type
+     AND o.disclosure_key = c.disclosure_key
+     AND (o.rcept_dt < c.rcept_dt OR (o.rcept_dt = c.rcept_dt AND o.rcept_no <= c.rcept_no))
+    WHERE c.is_correction = 1 AND c.is_withdrawn = 0
+      AND (o.rcept_no IS NULL OR NOT EXISTS (
+          SELECT 1 FROM treasury_originals newer
+          WHERE newer.stock_code = o.stock_code
+            AND newer.event_type = o.event_type
+            AND newer.disclosure_key = o.disclosure_key
+            AND (newer.rcept_dt < c.rcept_dt OR (newer.rcept_dt = c.rcept_dt AND newer.rcept_no <= c.rcept_no))
+            AND (newer.rcept_dt > o.rcept_dt OR (newer.rcept_dt = o.rcept_dt AND newer.rcept_no > o.rcept_no))
+      ))
+), treasury_candidates AS (
+    SELECT o.*, o.rcept_no AS original_rcept_no, o.rcept_no AS event_anchor
+    FROM treasury_originals o
+    UNION ALL
+    SELECT c.*, COALESCE(c.original_rcept_no, c.rcept_no) AS event_anchor
+    FROM treasury_corrections c
+), treasury_ranked AS (
+    SELECT tc.*, ROW_NUMBER() OVER (
+        PARTITION BY tc.event_anchor
+        ORDER BY tc.rcept_dt DESC, tc.rcept_no DESC
+    ) AS correction_rank
+    FROM treasury_candidates tc
+), treasury_current AS (
+    SELECT * FROM treasury_ranked WHERE correction_rank = 1
+)
+"""
+
 @router.get("/treasury-buyback/{stock_code}")
 def get_treasury_buyback(stock_code: str):
     conn = _get_conn()
     try:
-        rows = conn.execute("""
+        rows = conn.execute(_TREASURY_CURRENT_CTE + """
             SELECT rcept_dt, event_type, report_nm, rcept_no
-            FROM treasury_buyback
+            FROM treasury_current
             WHERE stock_code=?
             ORDER BY rcept_dt DESC
             LIMIT 50
@@ -4195,13 +4494,13 @@ def get_treasury_buyback_top(days: int = Query(365, ge=30, le=3650), limit: int 
     try:
         from datetime import datetime, timedelta
         cutoff = (datetime.now() - timedelta(days=days)).strftime('%Y-%m-%d')
-        rows = conn.execute("""
+        rows = conn.execute(_TREASURY_CURRENT_CTE + """
             SELECT tb.stock_code, MAX(su.stock_name) AS stock_name, MAX(su.market) AS market,
                    COUNT(*) as total_events,
                    SUM(CASE WHEN tb.event_class IN ('취득결정','취득결과','신탁체결') THEN 1 ELSE 0 END) as acquisitions,
                    SUM(CASE WHEN tb.event_class='소각' THEN 1 ELSE 0 END) as cancellations,
                    MAX(tb.rcept_dt) as last_event
-            FROM treasury_buyback tb
+            FROM treasury_current tb
             JOIN stock_universe su ON su.stock_code=tb.stock_code
             WHERE tb.rcept_dt >= ? AND su.market IN ('유가증권','코스닥','KOSPI','KOSDAQ')
             GROUP BY tb.stock_code
@@ -4423,6 +4722,14 @@ def get_empirical_scoreboard(
     min_score: float = Query(55.0),
     limit: int = Query(250000, ge=1000, le=400000),
 ):
+    return endpoint_swr_cache.get(
+        ("empirical-scoreboard", min_score, limit),
+        lambda: _get_empirical_scoreboard(min_score, limit),
+        1800,
+    )
+
+
+def _get_empirical_scoreboard(min_score: float, limit: int):
     """
     과거 전체 월말 스냅샷(strategy_feature_snapshot)을 기준으로
     "어떤 필터 조합이 실제 3배/10배 종목을 잘 포착했는지" 비교하는 실증 스코어보드.
@@ -4494,8 +4801,8 @@ def get_empirical_scoreboard(
                 "heuristic_score": float(r["heuristic_score"] or 0),
                 "model_score_12m": float(r["model_score_12m"] or 0),
                 "market_cap": float(r["market_cap_억"] or 0),
-                "per": float(r["per"] or 0) if r["per"] is not None else None,
-                "pbr": float(r["pbr"] or 0) if r["pbr"] is not None else None,
+                "per": guard_per(float(r["per"] or 0) if r["per"] is not None else None, r["eps"] if "eps" in r.keys() else None),
+                "pbr": guard_pbr(float(r["pbr"] or 0) if r["pbr"] is not None else None, r["bps"] if "bps" in r.keys() else None),
                 "ret_20d": float(r["ret_20d"] or 0) if r["ret_20d"] is not None else None,
                 "ret_60d": float(r["ret_60d"] or 0) if r["ret_60d"] is not None else None,
                 "ret_120d": float(r["ret_120d"] or 0) if r["ret_120d"] is not None else None,
@@ -4735,8 +5042,8 @@ def get_daily_alerts(date: str = "", limit: int = 30, new_only: bool = False):
                 "sector_large": r["sector_large"],
                 "market": r["market"],
                 "market_cap": r["market_cap"],
-                "per": r["per"],
-                "pbr": r["pbr"],
+                "per": guard_per(r["per"], r["eps"] if "eps" in r.keys() else None),
+                "pbr": guard_pbr(r["pbr"], r["bps"] if "bps" in r.keys() else None),
                 "roe": r["roe"],
             })
 
@@ -4811,10 +5118,13 @@ def get_stock_extra_data(stock_code: str):
 
         cost_data = []
         for r in cost_rows:
+            is_q4 = r["fiscal_quarter"] == 4
+            basis = "unavailable" if is_q4 else "quarterly"
             cost_data.append({
                 "year": r["fiscal_year"],
                 "quarter": r["fiscal_quarter"],
-                "material_cost": _fmt_krw(r["material_cost_krw"]),  # 억원
+                "material_cost": _fmt_krw(r["material_cost_krw"]) if basis == "quarterly" else None,
+                "material_cost_basis": basis,
                 "inventory": _fmt_krw(r["inventory_assets_krw"]),    # 억원
                 "report_type": r["report_type"],
             })
@@ -5062,13 +5372,28 @@ def get_stock_insight(stock_code: str):
     """개별종목 심층 인사이트: 역사적밸류/투자자수급/임원매매/CB-BW/신용잔고"""
     conn = _get_conn()
     try:
-        # 1) 역사적 PBR/PER (최근 16분기)
+        # 1) 역사적 PBR/PER.  valuation_history is retained as a compatibility
+        # fallback, but the chart is primarily rebuilt from the existing
+        # quarterly financial_data + quarter-end price history rows.
         valuation_rows = conn.execute("""
-            SELECT year, quarter, close_price, per, pbr, market_cap_억
+            SELECT year, quarter, close_price, eps, bps, per, pbr, market_cap_억
             FROM valuation_history
-            WHERE stock_code=? AND per IS NOT NULL AND pbr IS NOT NULL
+            WHERE stock_code=?
             ORDER BY year DESC, quarter DESC
-            LIMIT 16
+            LIMIT 40
+        """, (stock_code,)).fetchall()
+        financial_rows = conn.execute(f"""
+            SELECT f.year, f.quarter, f.eps, f.bps
+            FROM {preferred_period_source('financial_data', 'f')} f
+            WHERE f.stock_code=? AND f.is_annual = FALSE
+              AND f.quarter BETWEEN 1 AND 4
+            ORDER BY f.year, f.quarter
+        """, (stock_code,)).fetchall()
+        price_rows = conn.execute("""
+            SELECT date, close
+            FROM price_history
+            WHERE stock_code=? AND close > 0
+            ORDER BY date
         """, (stock_code,)).fetchall()
 
         all_pbr = conn.execute("""
@@ -5082,9 +5407,16 @@ def get_stock_insight(stock_code: str):
             below = sum(1 for v in pbr_vals if v <= cur_pbr)
             pbr_percentile = round(below / len(pbr_vals) * 100, 1)
 
-        valuation_data = []
-        for r in reversed(valuation_rows):
-            valuation_data.append({"year": r[0], "quarter": r[1], "close_price": r[2], "per": r[3], "pbr": r[4], "market_cap_억": r[5]})
+        valuation_data = _derive_quarterly_valuation_points(
+            [dict(r) for r in financial_rows],
+            [dict(r) for r in price_rows],
+            [dict(r) for r in valuation_rows],
+            limit=20,
+        )
+        for row in valuation_data:
+            # Keep the existing guarded output contract for legacy consumers.
+            row["per"] = guard_per(row.get("per"), row.get("eps"))
+            row["pbr"] = guard_pbr(row.get("pbr"), row.get("bps"))
 
         # 2) 분기별 투자자 수급 (최근 8분기, 백만원→억원)
         inv_flow_rows = conn.execute("""
@@ -5117,16 +5449,16 @@ def get_stock_insight(stock_code: str):
         # 희석 종목(예: 젬백스 082270, 3년 24건)의 절반 이상이 안 보였음. LIMIT을 30으로 올리고,
         # 표시 개수와 무관하게 실제 총 건수(1년/3년)를 별도로 반환해 "몇 건이 더 있는지" 항상 알 수 있게 함.
         dilution_count_1y = conn.execute(
-            "SELECT COUNT(*) FROM dilution_events WHERE stock_code=? AND disclosed_at >= date('now','-365 days')",
+            "SELECT COUNT(*) FROM dilution_events_current WHERE stock_code=? AND disclosed_at >= date('now','-365 days')",
             (stock_code,),
         ).fetchone()[0]
         dilution_count_3y = conn.execute(
-            "SELECT COUNT(*) FROM dilution_events WHERE stock_code=? AND disclosed_at >= date('now','-1095 days')",
+            "SELECT COUNT(*) FROM dilution_events_current WHERE stock_code=? AND disclosed_at >= date('now','-1095 days')",
             (stock_code,),
         ).fetchone()[0]
         dilution_risk_count_1y = conn.execute(
             """
-            SELECT COUNT(*) FROM dilution_events
+            SELECT COUNT(*) FROM dilution_events_current
             WHERE stock_code=? AND disclosed_at >= date('now','-365 days')
               AND event_type IN ('CB','BW','EB','RIGHTS','RIGHTS_BONUS')
               AND COALESCE(risk_amount_status, 'amount_confirmed') != 'not_amount_applicable'
@@ -5135,7 +5467,7 @@ def get_stock_insight(stock_code: str):
         ).fetchone()[0]
         dilution_risk_count_3y = conn.execute(
             """
-            SELECT COUNT(*) FROM dilution_events
+            SELECT COUNT(*) FROM dilution_events_current
             WHERE stock_code=? AND disclosed_at >= date('now','-1095 days')
               AND event_type IN ('CB','BW','EB','RIGHTS','RIGHTS_BONUS')
               AND COALESCE(risk_amount_status, 'amount_confirmed') != 'not_amount_applicable'
@@ -5146,7 +5478,7 @@ def get_stock_insight(stock_code: str):
             SELECT event_type, issue_amount, dilution_pct, conversion_price, shares_to_issue,
                    current_shares, disclosed_at, report_nm, put_option_date,
                    risk_amount_status, risk_event_bucket, risk_use_note
-            FROM dilution_events
+            FROM dilution_events_current
             WHERE stock_code=? AND disclosed_at >= date('now','-1095 days')
             ORDER BY disclosed_at DESC
             LIMIT 30
@@ -5198,10 +5530,10 @@ def get_stock_insight(stock_code: str):
         # CB 200억, 풋옵션 개시 2026.12.13 vs 보유현금 77.5억). 다가오는 풋옵션 대비 회사가
         # 실제로 상환할 현금이 있는지 계산. put_option_date는 자동파서가 아직 대부분 미채움 —
         # 채워진 종목에 한해서만 계산되고, 없으면 has_liquidity_risk=False로 조용히 생략.
-        cash_row = conn.execute("""
-            SELECT cash_end FROM cash_flow_data
+        cash_row = conn.execute(f"""
+            SELECT cash_end FROM {preferred_period_source('cash_flow_data', 'c')} c
             WHERE stock_code=? AND cash_end IS NOT NULL
-            ORDER BY year DESC, quarter DESC, (report_type='CFS') DESC LIMIT 1
+            ORDER BY year DESC, quarter DESC LIMIT 1
         """, (stock_code,)).fetchone()
         latest_cash = cash_row[0] if cash_row else None
         liquidity_risk = None
@@ -5227,11 +5559,43 @@ def get_stock_insight(stock_code: str):
         buyback_data = [{"type": r[0], "report": r[1], "date": r[2]} for r in buyback_rows]
 
         # 5) 신용잔고 추이 (최근 60일)
-        credit_rows = conn.execute("""
-            SELECT dt, credit_balance_qty, credit_ratio FROM kiwoom_credit_balance
-            WHERE stock_code=? ORDER BY dt DESC LIMIT 60
-        """, (stock_code,)).fetchall()
-        credit_data = [{"date": r[0], "qty": r[1], "ratio": r[2]} for r in reversed(credit_rows)]
+        credit_rows = _credit_history(conn, stock_code, 60)
+        credit_data = []
+        credit_source = None
+        for r in reversed(credit_rows):
+            qty = r["credit_balance_qty"]
+            # Legacy credit_ratio is the Kiwoom shr_rt field (change/share rate),
+            # not the balance ratio.  remn_rt is available only in raw_json on
+            # rows collected from ka10013; preserve it as a separate field.
+            source_ratio = r["credit_ratio"]
+            raw_balance_ratio, raw_change_ratio = _credit_raw_ratios(r["raw_json"])
+            derived_ratio = None
+            if qty is not None and current_outstanding_shares:
+                derived_ratio = round(float(qty) / float(current_outstanding_shares) * 100.0, 4)
+            credit_source = r["source_table"]
+            credit_data.append({
+                "date": r["dt"],
+                "as_of": r["dt"],
+                "qty": qty,
+                # remn_rt is retained as raw evidence, but its semantics are
+                # not a verified balance/share ratio.  Use the reproducible
+                # quantity ÷ shares calculation as the displayed ratio.
+                "ratio": derived_ratio,
+                "ratio_pct": derived_ratio,
+                "derived_ratio_pct": derived_ratio,
+                "kiwoom_balance_ratio_pct": raw_balance_ratio,
+                "kiwoom_balance_ratio_label": "Kiwoom remn_rt (balance ratio, raw)",
+                "kiwoom_raw_ratio_pct": raw_change_ratio if raw_change_ratio is not None else source_ratio,
+                "kiwoom_raw_ratio_label": "Kiwoom shr_rt (raw change/share rate)",
+                "source": "키움 ka10013 신용거래동향" if r["source_table"] == "kiwoom_credit_balance" else "키움 신용잔고 일별수집",
+                "source_table": r["source_table"],
+                "definition": "신용잔고 수량(주) + 파생 신용잔고비율(%) = 수량/주식수×100; Kiwoom remn_rt는 원천 잔고비율, credit_ratio/shr_rt는 원천 변동·점유율 필드",
+                "denominator_shares": current_outstanding_shares,
+                # ka10013 returns only days with credit activity; a stock whose
+                # balance went to 0 has no newer rows.  collected_at tells the
+                # UI/audit when the series was last refreshed.
+                "collected_at": _row_collected_at(r),
+            })
 
         # 외국인 지분율 추이 (최근 60개)
         foreign_rows = conn.execute("""
@@ -5264,6 +5628,16 @@ def get_stock_insight(stock_code: str):
             "liquidity_risk": liquidity_risk,
             "buyback": buyback_data,
             "credit_balance": credit_data,
+            "credit_balance_meta": {
+                "source": "키움",
+                "source_table": credit_source,
+                "definition": "primary ratio=derived_ratio_pct (신용잔고 수량/주식수×100); kiwoom_balance_ratio_pct=remn_rt 원천 잔고비율; kiwoom_raw_ratio_pct=credit_ratio/shr_rt 원천 필드",
+                "denominator_shares": current_outstanding_shares,
+                "primary_ratio": "derived_ratio_pct",
+                "raw_ratio_field": "kiwoom_balance_ratio_pct",
+                "raw_change_ratio_field": "kiwoom_raw_ratio_pct",
+                "note": "화면의 ratio/ratio_pct는 수량÷현재 기준 주식수로 파생한 값을 primary로 사용합니다. remn_rt는 Kiwoom 잔고비율 원천값, credit_ratio는 shr_rt 원천값으로 각각 별도 노출합니다.",
+            },
             "foreign_ownership": foreign_data,
             "has_valuation": len(valuation_data) > 0,
             "has_investor_flow": len(investor_flow) > 0,
@@ -5292,7 +5666,7 @@ def get_liquidity_risk_scan(months_ahead: int = Query(default=18)):
         rows = conn.execute("""
             SELECT stock_code, stock_name, event_type, issue_amount, conversion_price,
                    put_option_date, disclosed_at, report_nm
-            FROM dilution_events
+            FROM dilution_events_current
             WHERE put_option_date IS NOT NULL AND put_option_date BETWEEN ? AND ?
               AND issue_amount IS NOT NULL
             ORDER BY put_option_date ASC
@@ -5304,10 +5678,10 @@ def get_liquidity_risk_scan(months_ahead: int = Query(default=18)):
         results = []
         for r in rows:
             code = r["stock_code"]
-            cash_row = conn.execute("""
-                SELECT cash_end FROM cash_flow_data
+            cash_row = conn.execute(f"""
+                SELECT cash_end FROM {preferred_period_source('cash_flow_data', 'c')} c
                 WHERE stock_code=? AND cash_end IS NOT NULL
-                ORDER BY year DESC, quarter DESC, (report_type='CFS') DESC LIMIT 1
+                ORDER BY year DESC, quarter DESC LIMIT 1
             """, (code,)).fetchone()
             cash = cash_row[0] if cash_row else None
             shortfall = (r["issue_amount"] - cash) if cash is not None else None
@@ -5519,6 +5893,14 @@ def get_rd_patent_signals(stock_code: str):
 
 @router.get("/action-signals")
 def get_action_signals_api(limit: int = 30):
+    return endpoint_swr_cache.get(
+        ("action-signals", limit),
+        lambda: _get_action_signals_api(limit),
+        300,
+    )
+
+
+def _get_action_signals_api(limit: int):
     """백테스트 검증 매수/매도 신호 (2019-2024, +105%, KOSPI 5.43x)
 
     매수 조건:
@@ -5656,6 +6038,14 @@ def _ta_avail_date(year: int, quarter: int) -> str:
     return f"{year+1}-03-31" # 4분기 단독값=연간−(1~3Q) → 사업보고서 법정기한(Stock_Strategy S16)
 
 
+def _preferred_variant(variants: dict, pref: str):
+    """Pick the configured basis; OFS never borrows a CFS row."""
+    pref = str(pref or "CFS").upper()
+    if pref == "OFS":
+        return variants.get("OFS")
+    return variants.get("CFS") or variants.get(None) or variants.get("OFS")
+
+
 def _compute_turnaround_watch(min_mktcap: float = 300.0) -> dict:
     """턴어라운드 추적 — 확정된 흑자전환(A) + 단일분기 흑자전환/TTM적자지속(C, 강한 리딩시그널)
     + 약한 리딩시그널 적자후보(B) + 재도전 턴어라운드(D, 2026-07-19 신규, 최강 리딩시그널).
@@ -5693,9 +6083,12 @@ def _compute_turnaround_watch(min_mktcap: float = 300.0) -> dict:
             by_quarter.setdefault(key, {})[r["report_type"]] = r
         panel: dict[str, list] = {}
         for (code, y, q), variants in by_quarter.items():
-            pref = overrides.get(code, "CFS")
-            r_ni = variants.get(pref) or next(iter(variants.values()))
-            r_rev = variants.get("CFS") or r_ni
+            pref = str(overrides.get(code) or "CFS").upper()
+            r_ni = _preferred_variant(variants, pref)
+            if r_ni is None:
+                continue
+            # Revenue is intentionally CFS-first; OFS only when CFS is absent.
+            r_rev = variants.get("CFS") or variants.get(None) or r_ni
             panel.setdefault(code, []).append((y, q, r_ni["net_income"], r_rev["revenue"]))
         for code in panel:
             panel[code].sort(key=lambda x: (x[0], x[1]))
@@ -5743,10 +6136,10 @@ def _compute_turnaround_watch(min_mktcap: float = 300.0) -> dict:
         # walk-forward 검증: 감가상각주도(NI+분기Dep>0) 단독 lift 1.31x(학습)/1.43x(검증),
         # 영업현금흐름>0 단독 1.25x/1.38x, **둘다 충족 시 1.40x(학습)/1.67x(검증, 세션 최강)**.
         cf_map: dict[tuple, dict] = {}
-        for r in conn.execute("""
+        for r in conn.execute(f"""
             SELECT stock_code, year, quarter, report_type, depreciation_q, operating_cf_q,
                    financing_cf_q, capex_q
-            FROM cash_flow_data WHERE is_annual=0
+            FROM {preferred_period_source('cash_flow_data', 'c')} c WHERE is_annual=0
         """):
             key = (r["stock_code"], r["year"], r["quarter"])
             cf_map.setdefault(key, {})[r["report_type"]] = r
@@ -5809,7 +6202,7 @@ def _compute_turnaround_watch(min_mktcap: float = 300.0) -> dict:
         # 나쁨 — 발굴 랭킹에서 반드시 별도 경고로 노출해야 함(점수에 섞지 않고 분리 표시).
         dilution_map: dict[str, list[str]] = {}
         for r in conn.execute("""
-            SELECT stock_code, disclosed_at FROM dilution_events
+            SELECT stock_code, disclosed_at FROM dilution_events_current
             WHERE event_type IN ('CB','BW','EB','RIGHTS')
               AND COALESCE(risk_amount_status, 'amount_confirmed') != 'not_amount_applicable'
         """):
@@ -6308,13 +6701,15 @@ def get_turnaround_watch_detail(stock_code: str):
         quarterly = []
         for (y, q) in quarters:
             variants = by_q[(y, q)]
-            r_ni = variants.get(pref) or next(iter(variants.values()))
-            r_rev = variants.get("CFS") or r_ni
+            r_ni = _preferred_variant(variants, pref)
+            if r_ni is None:
+                continue
+            r_rev = variants.get("CFS") or variants.get(None) or r_ni
             prev = by_q.get((y - 1, q))
             rev_1y = None
             if prev:
-                r_rev_prev = prev.get("CFS") or next(iter(prev.values()))
-                rev_1y = r_rev_prev["revenue"]
+                r_rev_prev = prev.get("CFS") or prev.get(None) or _preferred_variant(prev, pref)
+                rev_1y = r_rev_prev["revenue"] if r_rev_prev else None
             rev_yoy = round((r_rev["revenue"] / rev_1y - 1) * 100, 1) if (rev_1y and rev_1y > 0 and r_rev["revenue"]) else None
             quarterly.append({
                 "year": y, "quarter": q,
@@ -6337,9 +6732,9 @@ def get_turnaround_watch_detail(stock_code: str):
             cf = cf_by_q.get((y, q))
             if not cf:
                 continue
-            r_cf = cf.get(pref) or next(iter(cf.values()))
+            r_cf = _preferred_variant(cf, pref)
             ni_row = by_q.get((y, q), {})
-            r_ni = ni_row.get(pref) or (next(iter(ni_row.values())) if ni_row else None)
+            r_ni = _preferred_variant(ni_row, pref) if ni_row else None
             ni = r_ni["net_income"] if r_ni else None
             dep = r_cf["depreciation_q"]
             ocf = r_cf["operating_cf_q"]
@@ -6387,7 +6782,7 @@ def get_turnaround_watch_detail(stock_code: str):
         cutoff3y = (datetime.now() - timedelta(days=1095)).strftime("%Y-%m-%d")
         dilution_rows = conn.execute("""
             SELECT event_type, issue_amount, dilution_pct, conversion_price, disclosed_at, report_nm, put_option_date
-            FROM dilution_events
+            FROM dilution_events_current
             WHERE stock_code=? AND event_type IN ('CB','BW','EB','RIGHTS','RIGHTS_BONUS') AND disclosed_at >= ?
             ORDER BY disclosed_at DESC
         """, (stock_code, cutoff3y)).fetchall()

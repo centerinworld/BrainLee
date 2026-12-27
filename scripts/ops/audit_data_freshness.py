@@ -20,6 +20,14 @@ SKIP = re.compile(r"(backup|_bak|fix_log|_log$|archive|legacy|tmp|_stage|staging
 TODAY = date.today()
 
 
+def display_output_path(out: Path) -> str:
+    """Render an output path without failing for paths outside the runtime root."""
+    try:
+        return str(out.relative_to(ROOT))
+    except ValueError:
+        return str(out)
+
+
 def norm(v):
     """'2026-09-23T15:00', '20260923', datetime → date | None"""
     if v is None:
@@ -83,7 +91,7 @@ def main() -> int:
     L += ["", f"## 행은 있으나 날짜를 해석하지 못한 테이블 {len(unknown)}개", "", ", ".join(f"`{r[0]}`" for r in unknown) or "없음",
           "", f"## 비어 있는 테이블 {len(empty)}개", "", ", ".join(f"`{t}`" for t in empty) or "없음", ""]
     out.write_text("\n".join(L), encoding="utf-8")
-    print(f"{out.relative_to(ROOT)} 저장 — 대상 {len(rows)}, 뒤처짐 {len(stale)}, 해석불가 {len(unknown)}, 빈 테이블 {len(empty)}, 오류 {len(errors)}")
+    print(f"{display_output_path(out)} 저장 — 대상 {len(rows)}, 뒤처짐 {len(stale)}, 해석불가 {len(unknown)}, 빈 테이블 {len(empty)}, 오류 {len(errors)}")
     for t, c, d, n, lag, mx in stale[:60]:
         print(f"{lag:4d}일  {t:42s} {c:14s} {mx}  rows={n:,}")
     return 0

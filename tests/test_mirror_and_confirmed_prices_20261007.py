@@ -100,7 +100,7 @@ class MirrorExcludedFromResearchTest(unittest.TestCase):
     def test_adoption_inputs_exclude_mirror(self):
         from pathlib import Path
         src = (Path(__file__).resolve().parents[1] / "research" / "extract_adoption_inputs_20260925.py").read_text()
-        self.assertIn("strategy NOT IN ('peak_mirror','momentum_mirror','value_mirror')", src)
+        self.assertIn("strategy NOT IN ('peak_mirror','momentum_mirror','value_mirror','momentum_v2_mirror')", src)
 
 
 class MirrorNeverLiveTest(unittest.TestCase):
@@ -126,12 +126,12 @@ class MirrorExcludedFromGuardsTest(unittest.TestCase):
     def test_guard_and_hardstop_queries_exclude_mirror(self):
         import virtual_trade_guards
         from routes import trend
-        mirror_list = "'peak_mirror','momentum_mirror','value_mirror'"
+        mirror_list = "'peak_mirror','momentum_mirror','value_mirror','momentum_v2_mirror'"
         g = inspect.getsource(virtual_trade_guards.check_entry)
         self.assertGreaterEqual(g.count(mirror_list), 3)  # 종목당 전략 수·섹터 비중·재진입 쿨다운
         h = inspect.getsource(trend._auto_hardstop_all_strategies)
         self.assertIn(mirror_list, h)
-        self.assertEqual(trend.MIRROR_STRATEGIES, {"peak_mirror", "momentum_mirror", "value_mirror"})
+        self.assertEqual(trend.MIRROR_STRATEGIES, {"peak_mirror", "momentum_mirror", "value_mirror", "momentum_v2_mirror"})
         b = inspect.getsource(trend.trend_buy)
         self.assertIn('bool(payload.get("mirror")) and strategy in MIRROR_STRATEGIES', b)
 

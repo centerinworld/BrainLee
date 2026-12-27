@@ -12,6 +12,69 @@ STATUS_RANK = {
     "forward_validated": 4,
 }
 
+# Explicit allow-list for forward paper execution. Historical returns alone
+# never grant an execution adapter.
+PAPER_EXECUTION_ADAPTERS = frozenset({
+    "golden_cross", "sector_focus", "v5", "v10", "v8", "v2",
+    "contract_momentum", "v11", "earnings_conviction", "se_momentum",
+    "v1_value", "minervini",
+})
+
+# Do not promote results produced without the shared integer-share,
+# cash-ledger, and transaction-cost contract.
+COST_MODEL_INCOMPLETE_STRATEGIES = frozenset({"high_profit_compound"})
+
+
+def compare_reproducibility(first: dict, second: dict, tolerance: float = 1e-9) -> dict:
+    """Compare two completed run summaries without silently rounding away drift."""
+    fields = ("total_return_pct", "max_drawdown_pct", "win_rate", "total_trades")
+    differences = {}
+    for field in fields:
+        a, b = first.get(field), second.get(field)
+        if field == "total_trades":
+            equal = a == b
+        elif a is None or b is None:
+            equal = a is b
+        else:
+            equal = abs(float(a) - float(b)) <= tolerance
+        if not equal:
+            differences[field] = {"first": a, "second": b}
+    return {"passed": not differences, "differences": differences, "tolerance": tolerance}
+
+
+def attach_readiness(strategy_key: str, governance: dict, periods: dict) -> dict:
+    """Separate research quality from promotion readiness, fail-closed."""
+    out = dict(governance or {})
+    rows = [row for row in (periods or {}).values() if row.get("total_return_pct") is not None]
+    blockers = []
+    if strategy_key in COST_MODEL_INCOMPLETE_STRATEGIES:
+        blockers.append("common_cost_model_incomplete")
+    if len(rows) < 6:
+        blockers.append("period_results_incomplete")
+    if out.get("verification_status") in {"legacy", "point_in_time_approx"}:
+        blockers.append("pit_verification_incomplete")
+    if strategy_key not in PAPER_EXECUTION_ADAPTERS:
+        blockers.append("paper_execution_adapter_missing")
+    if not out.get("metrics", {}).get("risk_metrics_complete"):
+        blockers.append("risk_metrics_incomplete")
+    if out.get("reproducibility_status") != "passed":
+        blockers.append("reproducibility_unverified")
+
+    tier = out.get("tier")
+    if blockers:
+        state = "research"
+    elif tier in {"live_eligible", "paper_core", "offensive_satellite", "validation_queue"}:
+        state = "paper"
+    else:
+        state = "research"
+    out.update({
+        "readiness_state": state,
+        "execution_adapter": "strategy_center_paper" if strategy_key in PAPER_EXECUTION_ADAPTERS else "unsupported",
+        "promotion_blockers": blockers,
+        "auto_trading_allowed": False,
+    })
+    return out
+
 
 def classify_strategy(periods: dict) -> dict:
     rows = [row for row in periods.values() if row.get("total_return_pct") is not None]

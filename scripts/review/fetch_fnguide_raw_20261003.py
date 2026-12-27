@@ -15,6 +15,7 @@ import argparse
 import gzip
 import json
 import sys
+import re
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -26,6 +27,8 @@ from db_compat import connect_primary_db  # noqa: E402
 
 RAW = Path("/Volumes/Realtek_NVME/stock_dashboard/data_raw/fnguide_wcomp")
 ENDPOINTS = ("getFinIncome", "getFinBalance", "getFinCashFlow")
+VALUATION_BASE = "https://comp.fnguide.com/SVO2/ASP/SVD_Main.asp?pGB=1&gicode=A&cID=&MenuYn=Y&ReportGB=&NewMenuID=101&stkGb=701"
+VALUATION_RAW = Path("/Volumes/Realtek_NVME/stock_dashboard/data_raw/fnguide_valuation")
 
 
 def last_fetch(code):
@@ -36,12 +39,63 @@ def last_fetch(code):
     return datetime.strptime(days[-1], "%Y%m%d") if days else None
 
 
+def _valid_valuation_html(content: bytes) -> bool:
+    text = content.decode("euc-kr", errors="ignore")
+    if "페이지가 없습니다" in text or re.search(r"<title>\s*FnGuide,?Your Best Financial Guide\s*</title>", text, re.I):
+        return False
+    return bool(re.search(r"EPS|BPS|PER|PBR|ROE", text, re.I))
+
+
+def _write_invalid_valuation_manifest() -> None:
+    manifest = []
+    for p in sorted(VALUATION_RAW.glob("*/*.html.gz")):
+        try:
+            if not _valid_valuation_html(gzip.decompress(p.read_bytes())):
+                manifest.append({"path": str(p), "valid": False, "reason": "error_page_or_no_valuation_rows"})
+        except Exception as exc:
+            manifest.append({"path": str(p), "valid": False, "reason": f"read_error:{type(exc).__name__}"})
+    out = ROOT / "research_outputs" / "fnguide_valuation_invalid_manifest_20261031.json"
+    out.write_text(json.dumps({"generated_at": datetime.now().isoformat(), "files": manifest}, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--max-calls", type=int, default=1000)
     ap.add_argument("--stale-days", type=int, default=30)
     ap.add_argument("--codes", default="", help="쉼표 구분 종목코드(지정 시 그 종목만)")
+    ap.add_argument("--valuation", action="store_true", help="Snapshot valuation HTML만 수집")
+    ap.add_argument("--codes-file", default="", help="valuation 대상 코드 JSON(목록 또는 codes 키)")
     a = ap.parse_args()
+    if a.valuation:
+        if a.codes_file:
+            payload = json.loads(Path(a.codes_file).read_text(encoding="utf-8"))
+            targets = payload.get("codes", payload) if isinstance(payload, dict) else payload
+        else:
+            targets = a.codes.split(",") if a.codes else []
+        today = datetime.now().strftime("%Y%m%d"); calls = done = 0
+        VALUATION_RAW.mkdir(parents=True, exist_ok=True)
+        for code in targets:
+            out = VALUATION_RAW / str(code); out.mkdir(parents=True, exist_ok=True)
+            f = out / f"{today}.html.gz"
+            if f.exists(): continue
+            resp = api_limiter.get("FNGUIDE", f"{VALUATION_BASE}{code}", timeout=30,
+                                   headers={**FNGUIDE_HEADERS, "Referer": f"{WCOMP_BASE}/CompanyInfo/Finance?cmp_cd={code}"})
+            calls += 1
+            if resp is None:
+                failure = getattr(api_limiter, "last_failure", None) or {
+                    "kind": "unknown", "status_code": None,
+                    "message": "api_limiter returned None without diagnostics",
+                    "url": f"{VALUATION_BASE}{code}",
+                }
+                print(f"valuation 실패 code={code} failure={json.dumps(failure, ensure_ascii=False)}", flush=True)
+                break
+            if resp.status_code == 200 and _valid_valuation_html(resp.content):
+                f.write_bytes(gzip.compress(resp.content)); done += 1
+            elif resp.status_code == 200:
+                print(f"valuation invalid response code={code}: not saved", flush=True)
+        print(f"valuation 완료 — 호출 {calls}, 저장 {done}, 대상 {len(targets)}", flush=True)
+        _write_invalid_valuation_manifest()
+        return
     conn = connect_primary_db(timeout=60, readonly=True)
     universe = [r[0] for r in conn.execute("""SELECT DISTINCT stock_code FROM financial_data
                  WHERE year>=2024 AND stock_code ~ '^[0-9]{6}$' ORDER BY 1""").fetchall()]

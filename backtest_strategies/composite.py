@@ -29,6 +29,9 @@ from backtest_common import (
     _load_material_cost_events,
     _ma,
     _net_profit,
+    common_execute_order,
+    common_net_profit,
+    universe_allows_day,
     _record_run_spec,
     _register_execution_artifacts,
     _final_liquidation_quote_for_code,
@@ -77,6 +80,9 @@ def run_backtest_composite(
     conviction_sizing_gate: bool = False,  # 2026-09-09 신규(opt-in, 기각) — 아래 참조
     conviction_sizing_low: float = 0.7,
     conviction_sizing_high: float = 1.3,
+    realism_off: bool = False,
+    price_limit: bool = True, halt: bool = True, participation: bool = True,
+    costs: bool = True,
 ) -> str:
     """
     복합 스코어링 전략 (V10 선택적 복합 시그널).
@@ -422,7 +428,7 @@ def run_backtest_composite(
         if use_event_bonus and stock_codes:
             ph = ",".join("?" * len(stock_codes))
             for r in conn.execute(f"""
-                SELECT stock_code, disclosed_at FROM dilution_events
+                SELECT stock_code, disclosed_at FROM dilution_events_current
                 WHERE event_type IN ('CB','BW','EB','RIGHTS')
                   AND (risk_event_bucket IS NULL OR risk_event_bucket != 'legacy_non_issuance_event')
                   AND stock_code IN ({ph})
@@ -521,6 +527,21 @@ def run_backtest_composite(
             }
             date_idx[sc] = {d: j for j, d in enumerate(dts)}
 
+        master_intervals = {}
+        if stock_data:
+            ph = ",".join("?" for _ in stock_data)
+            for code, eff_from, eff_to in conn.execute(
+                f"SELECT stock_code,effective_from,effective_to FROM security_master_history WHERE stock_code IN ({ph}) ORDER BY stock_code,effective_from",
+                list(stock_data),
+            ).fetchall():
+                master_intervals.setdefault(code, []).append((eff_from, eff_to))
+
+        def _univ(code, day):
+            return bool(master_intervals.get(code)) and any(
+                universe_allows_day(code, day, security_interval=item)
+                for item in master_intervals[code]
+            )
+
         # ── 밸류트랩 가드레일 사전계산 (2026-09-06, value_trap_gate=True일 때만) ──
         # 저유동성+대주주 지분집중 조합 종목을 신규매수 후보에서 제외.
         # 근거: 흑자+저PBR(<1.2) 24,218건 walk-forward — "60일 평균거래대금<3억 AND
@@ -581,6 +602,8 @@ def run_backtest_composite(
         cash = per_stock * max_positions  # 2026-07-16: 실현손익 누산(capital) → 현금원장 전환
         positions: Dict[str, dict] = {}
         trades: List[dict] = []
+        execution_stats = {"blocked": {}, "deferred": 0, "costs": 0.0,
+                           "fees": 0.0, "tax": 0.0, "slippage": 0.0}
         daily_pnl: List[Tuple[str, float]] = []
         _pb: Dict[str, dict] = {}   # pending buys  (D+1 집행)
         _ps: Dict[str, dict] = {}   # pending sells (D+1 집행)
@@ -649,13 +672,18 @@ def run_backtest_composite(
                 if day not in im:
                     continue
                 i   = im[day]
-                op  = sd['opens'][i] if i < len(sd['opens']) else 0.0
-                curr = op if op > 0 else sd['prices'][i]
+                if not _univ(sc, day):
+                    continue
+                order = common_execute_order(sd, i, "sell", sd['prices'][i - 1] if i > 0 else None, realism_off,
+                                             price_limit=price_limit, halt=halt, participation=participation, costs=costs, execution_stats=execution_stats)
+                if not order["filled"]:
+                    continue
+                curr = order["price"]
                 ep   = pos['entry_price']
                 qty  = pos['qty']
                 _cmp_ep_adj = _corp_action_adjusted_entry(
                     _corp_action_factors, sc, pos['entry_date'], day, ep)
-                _cmp_amt, _cmp_pct = _net_profit(_cmp_ep_adj, curr, qty, pos.get('mkt_cap_억', 500))
+                _cmp_amt, _cmp_pct = common_net_profit(_cmp_ep_adj, curr, qty, pos.get('mkt_cap_억', 500), day, costs and not realism_off, execution_stats)
                 cash += qty * _cmp_ep_adj + _cmp_amt
                 held = pos.get('hold_days', 0)
                 trades.append({
@@ -680,8 +708,13 @@ def run_backtest_composite(
                 if day not in im:
                     continue
                 i   = im[day]
-                op  = sd['opens'][i] if i < len(sd['opens']) else 0.0
-                curr = op if op > 0 else sd['prices'][i]
+                if not _univ(sc, day):
+                    continue
+                order = common_execute_order(sd, i, "buy", sd['prices'][i - 1] if i > 0 else None, realism_off,
+                                             price_limit=price_limit, halt=halt, participation=participation, costs=costs, execution_stats=execution_stats)
+                if not order["filled"]:
+                    continue
+                curr = order["price"]
                 if curr <= 0:
                     continue
                 s = meta.get('score', 60)
@@ -690,7 +723,7 @@ def run_backtest_composite(
                 if conviction_sizing_gate:
                     _conv_mult = conviction_sizing_high if s >= 80 else (1.0 if s >= 70 else conviction_sizing_low)
                     _eff_per_stock *= _conv_mult
-                budget = min(_eff_per_stock, cash * 0.99)
+                budget = min(_eff_per_stock, cash * 0.99, order.get("max_notional") or _eff_per_stock)
                 qty = int(budget / curr)
                 if qty < 1 or qty * curr > cash:
                     continue
@@ -819,7 +852,7 @@ def run_backtest_composite(
             qty  = pos['qty']
             _cmpf_ep_adj = _corp_action_adjusted_entry(
                 _corp_action_factors, sc, pos['entry_date'], last_day, ep)
-            _cmpf_amt, _cmpf_pct = _net_profit(_cmpf_ep_adj, curr, qty, pos.get('mkt_cap_억', 500))
+            _cmpf_amt, _cmpf_pct = common_net_profit(_cmpf_ep_adj, curr, qty, pos.get('mkt_cap_억', 500), last_day, costs and not realism_off, execution_stats)
             cash += qty * _cmpf_ep_adj + _cmpf_amt
             trades.append({
                 'sc': sc, 'entry': pos['entry_date'], 'exit': last_day,
@@ -863,6 +896,7 @@ def run_backtest_composite(
             f"★ 복합 스코어링 전략 (threshold={score_threshold}점)\n"
             f"스코어 분포: 60-69점={score_dist['60-69']}건 / 70-79점={score_dist['70-79']}건 / 80+점={score_dist['80+']}건\n"
             f"총 거래: {total_trades}건  승률: {win_rate:.1f}%  Profit Factor: {pf:.2f}\n"
+            f"execution_stats={json.dumps(execution_stats, ensure_ascii=False)}\n"
             f"avg 수익: {avg_win:+.1f}%  avg 손실: {avg_loss:+.1f}%\n"
             f"CAGR: {cagr:.2f}%  총수익: {total_ret_pct:+.1f}%\n"
         )
@@ -875,6 +909,11 @@ def run_backtest_composite(
             WHERE run_id=?
         """, (total_ret_pct, cagr, win_rate, total_trades,
               summary, json.dumps(trades, ensure_ascii=False), strategy, run_id))
+        conn2.commit()
+        import backtest_equity
+        backtest_equity.save_run_curve(
+            conn2, run_id, {"trades": trades}, start_date, end_date, per_stock, max_positions
+        )
         conn2.commit()
         conn2.close()
         conn.close()

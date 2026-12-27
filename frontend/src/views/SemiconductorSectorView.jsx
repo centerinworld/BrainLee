@@ -134,8 +134,8 @@ const SemiconductorSectorView = () => {
     Promise.allSettled([
       fetch(API(`/api/semiconductor/stocks?ref_dates=${encodeURIComponent(refParam)}`)).then(r => r.ok ? r.json() : []).catch(() => []),
       fetch(API('/semiconductor-lab/api/stocks')).then(r => r.ok ? r.json() : { items: [] }).catch(() => ({ items: [] })),
-      fetch(API('/api/semiconductor/financials?type=annual')).then(r => r.ok ? r.json() : []).catch(() => []),
-      fetch(API('/api/semiconductor/financials?type=quarterly')).then(r => r.ok ? r.json() : []).catch(() => []),
+      fetch(API('/api/market-radar/semiconductor/financials?type=annual')).then(r => r.ok ? r.json() : []).catch(() => []),
+      fetch(API('/api/market-radar/semiconductor/financials?type=quarterly')).then(r => r.ok ? r.json() : []).catch(() => []),
       fetch(API(`/api/semiconductor/benchmarks?ref_dates=${encodeURIComponent(refParam)}`)).then(r => r.ok ? r.json() : []).catch(() => []),
     ]).then((results) => {
       if (cancelled) return;

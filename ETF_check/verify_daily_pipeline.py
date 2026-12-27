@@ -13,6 +13,22 @@ from issuer_pdf_fallback import validated_domestic_exceptions
 
 
 AUDIT_ROOT = Path(__file__).with_name("audits")
+MIN_PARTIAL_COVERAGE = 0.99
+KNOWN_PARTIAL_STATUSES = {"empty", "error"}
+
+
+def _partial_allowed(*, universe: int, successful: int, scale: int,
+                     failed_tickers: list[dict], failures: list[str]) -> bool:
+    """Allow only a recorded, high-coverage PDF partial; all other gates stay closed."""
+    coverage = successful / max(universe, 1)
+    return bool(
+        failed_tickers
+        and len({item["etf_ticker"] for item in failed_tickers}) == len(failed_tickers)
+        and all(item.get("status") in KNOWN_PARTIAL_STATUSES for item in failed_tickers)
+        and coverage >= MIN_PARTIAL_COVERAGE
+        and scale == universe
+        and set(failures).issubset({"pdf_success_coverage", "pdf_empty_or_error"})
+    )
 
 
 def _excluded_delisted_tickers(conn: sqlite3.Connection) -> set[str]:
@@ -80,6 +96,11 @@ def verify(day: str, db_path: Path = DB_PATH) -> dict:
             """
         ).fetchone()
         issuer_exceptions = validated_domestic_exceptions(conn, day)
+        failed_pdf_rows = conn.execute(
+            f"SELECT etf_ticker,status FROM etf_pdf_full_snapshot "
+            f"WHERE base_date=? AND status <> 'success' AND etf_ticker NOT IN ({excl_ph}) "
+            "ORDER BY etf_ticker", [day, *excl_params]
+        ).fetchall()
     finally:
         conn.close()
 
@@ -106,9 +127,24 @@ def verify(day: str, db_path: Path = DB_PATH) -> dict:
     elif not control or control["mode"] != "krx_primary" or int(control["consecutive_pass_days"] or 0) < 5:
         failures.append("direct_source_not_certified")
 
+    # Keep the exact per-ETF reason in the postcondition receipt. This is not
+    # inferred from a count, so partial publication is auditable.
+    failed_tickers = [{"etf_ticker": row[0], "status": row[1]} for row in failed_pdf_rows]
+    partial = _partial_allowed(
+        universe=int(pdf_universe),
+        successful=effective_successes,
+        # scale 은 상장폐지 제외 전 전체 universe 로 센다(위 scale_coverage 와 같은 기준).
+        # pdf_universe 와 직접 비교하면 제외 종목이 있는 날은 부분 게시가 항상 거부된다.
+        scale=int(scale or 0) - int(excluded_in_universe),
+        failed_tickers=failed_tickers,
+        failures=failures,
+    )
+
     return {
         "base_date": day,
-        "ok": not failures,
+        # A permitted partial is a successful postcondition: its complete
+        # failed-PDF list is persisted in this receipt.
+        "ok": not failures or partial,
         "universe": int(universe or 0),
         "excluded_delisted_count": len(excluded),
         "excluded_delisted_tickers": sorted(excluded) if excluded else [],
@@ -123,6 +159,11 @@ def verify(day: str, db_path: Path = DB_PATH) -> dict:
         "source_control_mode": control["mode"] if control else None,
         "source_control_pass_days": int(control["consecutive_pass_days"] or 0) if control else 0,
         "failures": failures,
+        "partial": partial,
+        "quality": "partial" if partial else ("complete" if not failures else "blocked"),
+        "coverage_ratio": round(effective_successes / max(int(pdf_universe), 1), 4),
+        "failure_recorded": bool(failed_pdf_count),
+        "failed_etfs": failed_tickers,
     }
 
 

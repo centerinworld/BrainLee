@@ -5,7 +5,7 @@
 후보 정의(원문 = data_raw/dart_fnltt 현금흐름 행, 다음 해 사업보고서 전기 칸 우선·없으면 당기 칸):
   single_row   이름이 '감가상각비'·'유형자산감가상각비'인 행 하나
   xbrl_tag     추출기(financial_rereview.extract)의 depreciation 값 = 태그 행 우선, 없으면 이름 행
-  sum_rows     이름에 '감가상각'이 들어가는 현금흐름 행들의 합(무형·대손·상각후원가 제외)  ← 10-13 채택 정의
+  sum_rows     C14 공통 계정 규칙에 맞는 현금흐름 행들의 합(자산군 상각 포함, 무형·대손·상각후원가 등 제외)  ← 10-13 채택 정의
   doc_table    사업보고서 본문 현금흐름 조정 표를 같은 합 규칙으로 읽고, 다음 해 보고서 전기 열과 일치한 값만
 일치 기준: |후보 − FnGuide| ≤ max(2e6, FnGuide의 0.1%) (D-7). 후보가 없는 칸은 분모에서 뺀다(후보 있는 칸 대비 일치율).
 출력: research_outputs/financial_rereview_20261002/dep_definition_vs_fnguide_<연도범위>_20261013.{json,csv}
@@ -23,10 +23,14 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
+# The workspace root has a legacy config.py; force runtime imports so this
+# read-only verification always uses the PostgreSQL primary regardless of cwd.
+if not sys.path or sys.path[0] != str(ROOT):
+    sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts" / "review"))
 from db_compat import connect_primary_db  # noqa: E402
 import fin_norm as fn  # noqa: E402
+from depreciation_rules import is_depreciation_account  # noqa: E402
 
 OUT = ROOT / "research_outputs" / "financial_rereview_20261002"
 
@@ -56,7 +60,7 @@ def candidates(code, y, fs, doc, cache):
     out = {}
     if rows:
         dep = [(re.sub(r"\s", "", r.get("account_nm") or ""), abs(val(r, col) or 0)) for r in rows
-               if "감가상각" in (r.get("account_nm") or "") and not re.search(r"무형|대손|상각후원가", r.get("account_nm") or "")]
+               if is_depreciation_account(r.get("account_nm") or "")]
         single = [v for n, v in dep if n in ("감가상각비", "유형자산감가상각비")]
         out["single_row"] = single[0] if single else None
         out["sum_rows"] = sum(v for _, v in dep) if dep else None

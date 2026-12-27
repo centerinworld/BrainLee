@@ -1,9 +1,13 @@
 import React, { useEffect } from 'react';
-import App from '../App.jsx';
 import AdminGate, { useAdminSession } from './AdminGate.jsx';
 import Landing from './Landing.jsx';
 import { LOCKED_TABS, MODULES, moduleOfTab, tabPath } from './modules';
 import { navigate, parsePath, useLocation } from './router';
+
+// App.jsx contains the legacy dashboard view implementations and their chart
+// imports. Keep that route payload out of the entry chunk; the visible route
+// and props remain unchanged once the module resolves.
+const App = React.lazy(() => import('../App.jsx'));
 
 const LAST_KEY = (m) => `sd_last_tab_${m}`;
 const lastTab = (m) => { try { const v = localStorage.getItem(LAST_KEY(m)); return LOCKED_TABS.includes(v) ? null : v; } catch { return null; } };   // 잠긴 탭(내 투자)은 접속 시 복원하지 않는다
@@ -55,6 +59,13 @@ export default function Root() {
   // 정규화 이동 중(예: Lab → Stock Info 로 `/info` 만 열린 순간)에도 화면을 없애지 않고 기본 탭으로 그대로 그린다.
   // 예전에는 여기서 null 을 돌려줘 App 이 통째로 사라졌다 다시 만들어졌고, 그 바람에 「내 투자」 잠금 해제 상태 등 화면 상태가 초기화됐다.
   const shownTab = tab && moduleOfTab(tab) === module ? tab : (lastTab(module) || mod.defaultTab);
-  const app = <App module={module} tab={shownTab} isAdmin={session.authenticated} onLogout={session.logout} onLogin={session.refresh} />;
-  return (module === 'admin' || module === 'stock-llm') ? <AdminGate session={session}>{app}</AdminGate> : app;
+  const app = (
+    <React.Suspense fallback={<div style={{ padding: '2rem', textAlign: 'center', color: 'var(--text-secondary)' }}>불러오는 중…</div>}>
+      <App module={module} tab={shownTab} isAdmin={session.authenticated} onLogout={session.logout} onLogin={session.refresh} />
+    </React.Suspense>
+  );
+  // 2026-11-22: 보기에는 로그인이 필요 없다. 내 투자 탭은 App 쪽에서 잠그고,
+  // Stock LLM 전체만 이 셸에서 로그인으로 보호한다. 변경 작업은 각 API가 별도로 보호한다.
+  const gated = module === 'stock-llm';
+  return gated ? <AdminGate session={session}>{app}</AdminGate> : app;
 }

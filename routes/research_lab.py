@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 
 from fastapi import APIRouter
+from endpoint_swr_cache import endpoint_swr_cache
 
 router = APIRouter()
 OUT = Path(__file__).resolve().parents[1] / "research_outputs"
@@ -121,6 +122,10 @@ _CLASS_LABEL = {
 
 @router.get("/price-integrity")
 def price_integrity():
+    return endpoint_swr_cache.get("price-integrity", _price_integrity, 1800)
+
+
+def _price_integrity():
     from db_compat import connect_primary_db
     conn = connect_primary_db(readonly=True)
     try:

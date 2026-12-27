@@ -17,15 +17,32 @@ _PROBES = {
 }
 _CACHE: dict = {"at": 0.0, "data": None}
 TTL = 15.0
+STALE_GRACE = 120.0
+_LAST_SUCCESS: dict[str, float] = {}
 
 
 async def _probe(client: httpx.AsyncClient, url: str) -> dict:
     t0 = time.perf_counter()
-    try:
-        r = await client.get(url)
-        return {"up": r.status_code < 500, "ms": round((time.perf_counter() - t0) * 1000)}
-    except httpx.HTTPError:
-        return {"up": False, "ms": None}
+    for attempt in range(2):
+        try:
+            r = await client.get(url)
+            if r.status_code < 500:
+                return {"up": True, "ms": round((time.perf_counter() - t0) * 1000)}
+        except httpx.HTTPError:
+            pass
+        if attempt == 1:
+            return {"up": False, "ms": None}
+    return {"up": False, "ms": None}
+
+
+def _with_flap_suppression(key: str, result: dict, now: float) -> dict:
+    if result.get("up"):
+        _LAST_SUCCESS[key] = now
+        return result
+    last_success = _LAST_SUCCESS.get(key)
+    if last_success is not None and now - last_success <= STALE_GRACE:
+        return {**result, "up": True, "stale": True}
+    return result
 
 
 @router.get("/status")
@@ -33,10 +50,10 @@ async def hub_status():
     now = time.time()
     if _CACHE["data"] is not None and now - _CACHE["at"] < TTL:
         return _CACHE["data"]
-    async with httpx.AsyncClient(timeout=1.5) as client:
+    async with httpx.AsyncClient(timeout=4.0) as client:
         keys = list(_PROBES)
         res = await asyncio.gather(*[_probe(client, _PROBES[k]) for k in keys])
-    modules = dict(zip(keys, res))
+    modules = {key: _with_flap_suppression(key, result, now) for key, result in zip(keys, res)}
     modules["info"] = {"up": True, "ms": 0}      # 이 응답을 만든 서버 자신
     modules["lab"] = {"up": True, "ms": 0}
     data = {"modules": modules, "checked_at": int(now)}

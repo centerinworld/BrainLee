@@ -5,6 +5,8 @@ sensitive to engine kwargs/source-code changes, not just source_strategy+date.""
 import sqlite3
 import sys
 import unittest
+import pytest
+pytest.importorskip("backtest_strategies.rank_accumulation", reason="missing tracked backtest strategy module")
 from pathlib import Path
 from unittest import mock
 

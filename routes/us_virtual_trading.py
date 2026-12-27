@@ -9,6 +9,7 @@ import config
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field, model_validator
 from db_utils import connect_stock_db
+from endpoint_swr_cache import endpoint_swr_cache
 
 
 router = APIRouter(prefix="/api/us-virtual", tags=["us-virtual-trading"])
@@ -301,7 +302,11 @@ def _signal_snapshot(c: sqlite3.Connection, ticker: str) -> dict:
 def _risk_check(c: sqlite3.Connection, ticker: str, side: str, price_as_of: str | None, px: float) -> list[str]:
     reasons: list[str] = []
     broad = _latest_broad_us_date(c)
-    if broad and price_as_of and price_as_of < broad:
+    if not broad:
+        reasons.append("기준 거래일(broad) 미확정: 주문 거부")
+    elif not price_as_of:
+        reasons.append(f"가격 날짜 없음: {ticker}")
+    elif price_as_of < broad:
         reasons.append(f"가격 데이터 지연: {ticker} {price_as_of} < broad {broad}")
     if not px or px <= 0:
         reasons.append("현재가 없음")
@@ -411,6 +416,7 @@ def us_paper_positions():
     c = _conn()
     try:
         rows = c.execute("SELECT * FROM us_paper_positions ORDER BY ticker").fetchall()
+        broad_date = _latest_broad_us_date(c)
         out = []
         total_eval = 0.0
         total_cost = 0.0
@@ -436,6 +442,8 @@ def us_paper_positions():
                 "unrealized_pnl_usd": round(eval_ - cost, 2),
                 "unrealized_pct": round(((cur - avg) / avg * 100.0), 2) if avg else 0.0,
                 "price_as_of": as_of,
+                # stale (e.g. integrity-blocked ticker): valued at its last stored close, flagged for the UI
+                "price_stale": bool(broad_date and (not as_of or as_of < broad_date)),
                 "strategy_key": r["strategy_key"],
                 "sector": snap.get("sector"),
                 "system_action": snap.get("system_action"),
@@ -463,6 +471,14 @@ def us_paper_positions():
 
 @router.get("/combined-summary")
 def combined_virtual_summary():
+    return endpoint_swr_cache.get(
+        ("us-virtual-combined-summary",),
+        _compute_combined_virtual_summary,
+        ttl=60,
+    )
+
+
+def _compute_combined_virtual_summary():
     """KRW-converted summary across Korean virtual holdings and US paper ledger."""
     c = _conn()
     try:
@@ -578,6 +594,14 @@ def us_paper_orders(limit: int = Query(100, ge=1, le=1000)):
 
 @router.get("/candidates")
 def us_virtual_candidates(limit: int = Query(50, ge=1, le=200)):
+    return endpoint_swr_cache.get(
+        ("us_virtual_candidates", limit),
+        lambda: _compute_us_virtual_candidates(limit),
+        ttl=1800,
+    )
+
+
+def _compute_us_virtual_candidates(limit: int):
     c = _conn()
     try:
         broad = _latest_broad_us_date(c)
@@ -783,12 +807,16 @@ def run_us_virtual_daily_rebalance(
         "position_count_after": len(held),
         "forced": bool(force),
     }
+    # A stale (e.g. integrity-blocked) holding that could not be sold must not look like a clean run.
+    stale_sells = [x for x in skipped if x.get("side") == "sell"]  # any unsellable holding (stale or no price)
+    result["stale_sell_blocked"] = [x["ticker"] for x in stale_sells]
+    run_status = "partial" if stale_sells else "success"
     c = _conn()
     try:
         import json
         c.execute(
             "UPDATE us_paper_run_log SET completed_at=?, status=?, result_json=? WHERE market_date=?",
-            (_now(), "success", json.dumps(result, ensure_ascii=False), market_date),
+            (_now(), run_status, json.dumps(result, ensure_ascii=False), market_date),
         )
         c.commit()
     finally:

@@ -239,6 +239,7 @@ def parse_dom_exp(x):
         if any("내수" in " ".join(r) or "국내" in " ".join(r) for r in grid) and any(re.sub(r"\s", "", r[0]) in ("계", "합계", "총계") for r in grid):
             d = t = None
             others = 0.0
+            _DOM_ADJ = r"조정|제거|elimination|연결조정"
             for r in grid[1:]:
                 head = re.sub(r"\s+", "", "".join(dict.fromkeys(r[:cc])))  # 병합 셀 복제 제거('계계'→'계')
                 v, _ = first_num(r, cc)
@@ -248,10 +249,14 @@ def parse_dom_exp(x):
                     t = v * u
                 elif "내수" in head or "국내" in head:
                     d = (d or 0) + v * u
+                elif re.search(_DOM_ADJ, head):
+                    pass  # 연결조정/내부거래제거 행 무시
                 else:
                     others += v * u
             if d is not None and t:
-                res.append(("지역별매출표", d, t - d, t))
+                # exp: 수출 행 직접 합산값 우선, 없으면 t-d (음수 방지)
+                exp_val = others if others > 0.0 else max(t - d, 0.0)
+                res.append(("지역별매출표", d, exp_val, t))
                 break
     return res
 
@@ -343,6 +348,17 @@ def parse_segments(x):
                     if hdr:
                         op_i = next((i for i, l in enumerate(lab) if re.search(SEG_OP, l)), None)
                         segs, total = [], None
+                        # 상위 헤더 행(rev_i 위)에서 "제거/조정" 그룹에 속한 열 인덱스 수집
+                        _ADJ_HDR = r"제거|조정|elimination|adjustment"
+                        adj_cols: set[int] = set()
+                        for hr in grid[:rev_i]:
+                            grp_adj = False
+                            for jj, cell in enumerate(hr):
+                                if re.search(_ADJ_HDR, re.sub(r"\s+", "", cell or ""), re.I):
+                                    grp_adj = True
+                                if grp_adj and jj > 0:
+                                    adj_cols.add(jj)
+                        seen_seg_names: set[str] = set()
                         for j in range(1, min(len(hdr), len(grid[rev_i]))):
                             name = re.sub(r"\s+", " ", hdr[j]).strip()
                             if not name or name == hdr[j - 1] and j > 1 and name == re.sub(r"\s+", " ", hdr[j - 1]).strip():
@@ -351,14 +367,18 @@ def parse_segments(x):
                             if v is None:
                                 continue
                             opv = num(grid[op_i][j]) if op_i is not None and j < len(grid[op_i]) else None
-                            if re.match(SEG_SUB, re.sub(r"\s+", "", name)):
+                            key = re.sub(r"\s+", "", name)
+                            if re.match(SEG_SUB, key):
                                 continue
-                            if re.search(SEG_TOTAL, re.sub(r"\s+", "", name)) or re.match(SEG_SKIP, re.sub(r"\s+", "", name)):
-                                if re.search(SEG_TOTAL, re.sub(r"\s+", "", name)):
+                            # 이미 나온 부문명이 재등장하거나, 상위 헤더에서 조정 그룹으로 분류된 열
+                            is_adj_col = j in adj_cols or name in seen_seg_names
+                            if re.search(SEG_TOTAL, key) or re.match(SEG_SKIP, key) or is_adj_col:
+                                if re.search(SEG_TOTAL, key):
                                     total = v * u
                                 else:
                                     segs.append(("[조정] " + name, v * u, opv * u if opv is not None else None))
                                 continue
+                            seen_seg_names.add(name)
                             segs.append((name, v * u, opv * u if opv is not None else None))
                         real = [s_ for s_ in segs if not s_[0].startswith("[조정]")]
                         if len(real) >= 2 and not any(re.search(SEG_BAD, re.sub(r"\s+", "", s_[0])) for s_ in real):

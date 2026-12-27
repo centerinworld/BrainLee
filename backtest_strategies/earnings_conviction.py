@@ -13,6 +13,7 @@ from datetime import datetime, timedelta
 from typing import Optional, Dict, List, Tuple
 
 import backtest_common as _bc
+from signal_data_gate import preferred_period_source
 from price_integrity import research_price_issues
 from backtest_common import (
     DELISTING_CONFIRM_DAYS,
@@ -263,11 +264,13 @@ def run_backtest_earnings_conviction(
             del pos[code]
             pending_sells = [(c_, r_) for c_, r_ in pending_sells if c_ != code]
 
-        # 분기 실적 이벤트: (avail_date, op_yoy_growth) 리스트. report_type='CFS' 우선(개별종목
-        # override는 여기서는 무시 — 매출·영업이익 대표성은 항상 CFS가 낫다는 2026-07-19 확립 원칙 재사용).
+        # 분기 실적 이벤트: (avail_date, op_yoy_growth) 리스트. A6 계약에 따라
+        # 기간 단위 CFS→OFS 폴백을 쓰고(CFS 행이 있는 기간은 CFS, 없는 기간만 OFS),
+        # 선정된 실제 기준은 _basis_used 로 감사 기록한다.
         earn_events: Dict[str, list] = {}
         if sd:
-            for r in conn.execute("""
+            _ph = ",".join("?" * len(sd))
+            for r in conn.execute(f"""
                 SELECT f.stock_code, f.revenue, f.operating_profit, f.year, f.quarter,
                        COALESCE(d.avail_date,
                          CASE WHEN f.quarter=1 THEN printf('%d-05-15', f.year)
@@ -275,17 +278,18 @@ def run_backtest_earnings_conviction(
                               WHEN f.quarter=3 THEN printf('%d-11-15', f.year)
                               ELSE COALESCE((SELECT a.avail_date FROM fin_disclosure_dates a WHERE a.stock_code=f.stock_code AND a.year=f.year AND a.quarter=4 AND a.is_annual=1), printf('%d-03-31', f.year+1)) END) as avail_date,
                        f.id, CASE WHEN d.avail_date IS NULL THEN 0 ELSE 1 END AS actual_disclosure,
-                       f.created_at, f.updated_at
-                FROM financial_data f
+                       f.created_at, f.updated_at, f._basis_used
+                FROM {preferred_period_source('financial_data', 'f')} f
                 LEFT JOIN fin_disclosure_dates d ON
                     d.stock_code=f.stock_code AND d.year=f.year AND d.quarter=f.quarter AND d.is_annual<1
-                WHERE NOT EXISTS (SELECT 1 FROM stock_collection_config q WHERE q.stock_code=f.stock_code AND q.config_key='fs_quirk:dart_unit_error' AND q.config_value LIKE '%' || (CASE WHEN f.is_annual=1 THEN CAST(f.year AS TEXT) || 'Y' ELSE CAST(f.year AS TEXT) || 'Q' || CAST(f.quarter AS TEXT) END) || f.report_type || '%') AND f.is_annual=0 AND f.quarter BETWEEN 1 AND 4 AND f.report_type='CFS'
-                  AND f.stock_code IN ({})
+                WHERE NOT EXISTS (SELECT 1 FROM stock_collection_config q WHERE q.stock_code=f.stock_code AND q.config_key='fs_quirk:dart_unit_error' AND q.config_value LIKE '%' || (CASE WHEN f.is_annual=1 THEN CAST(f.year AS TEXT) || 'Y' ELSE CAST(f.year AS TEXT) || 'Q' || CAST(f.quarter AS TEXT) END) || f.report_type || '%') AND f.is_annual=0 AND f.quarter BETWEEN 1 AND 4
+                  AND f.stock_code IN ({_ph})
                 ORDER BY f.stock_code, f.year, f.quarter
-            """.format(",".join("?" * len(sd))), list(sd.keys())).fetchall():
+            """, list(sd.keys())).fetchall():
                 earn_events.setdefault(r[0], []).append(
                     {"avail": r[5], "rev": r[1], "op": r[2], "id": r[6], "year": r[3], "quarter": r[4],
                      "basis": "actual_disclosure" if r[7] else "statutory_estimate",
+                     "report_basis": r[10] or "CFS",
                      "created_at": r[8], "updated_at": r[9]})
 
         def _earn_pair(code: str, day: str):
@@ -310,7 +314,7 @@ def run_backtest_earnings_conviction(
             for role, ev in zip(("current", "year_ago"), pair or ()):
                 items.append(evidence_item(
                     "financial_data", ev["id"], ev["avail"], basis=ev["basis"],
-                    source_key=f"{ev['year']}Q{ev['quarter']}:CFS:{role}",
+                    source_key=f"{ev['year']}Q{ev['quarter']}:{ev.get('report_basis', 'CFS')}:{role}",
                     value={"revenue": ev["rev"], "operating_profit": ev["op"]},
                     collected_at=ev["created_at"], modified_at=ev["updated_at"],
                 ))

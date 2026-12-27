@@ -8,6 +8,7 @@
 import React from 'react';
 import { ComposedChart, Bar, Cell, Line, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend, ReferenceLine } from 'recharts';
 import { API } from '../utils.js';
+import usePageVisiblePolling from '../hooks/usePageVisiblePolling.js';
 
 const MarketIndicatorsView = React.memo(({ onChangeStock, onChangeTab }) => {
   const [miTab, setMiTab]             = React.useState('investor');
@@ -139,24 +140,10 @@ const MarketIndicatorsView = React.memo(({ onChangeStock, onChangeTab }) => {
   }, [miTab, loadShortForeign, loadShortMonthly]);
 
   // 탭 활성화 중 주기 갱신 + 창 복귀 시 재조회
-  React.useEffect(() => {
-    if (miTab !== 'short_forg') return;
-    const timer = setInterval(() => {
-      loadShortForeign();
-      loadShortMonthly();
-    }, 60000);
-    const onVisible = () => {
-      if (document.visibilityState === 'visible') {
-        loadShortForeign();
-        loadShortMonthly();
-      }
-    };
-    document.addEventListener('visibilitychange', onVisible);
-    return () => {
-      clearInterval(timer);
-      document.removeEventListener('visibilitychange', onVisible);
-    };
-  }, [miTab, loadShortForeign, loadShortMonthly]);
+  usePageVisiblePolling(() => {
+    loadShortForeign();
+    loadShortMonthly();
+  }, 60000, miTab === 'short_forg');
 
   // 대차종목순위 — 날짜/정렬 변경 시
   React.useEffect(() => {

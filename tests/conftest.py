@@ -34,11 +34,19 @@ conftest 는 어떤 테스트 모듈보다 먼저 import 되므로 여기서 런
 from __future__ import annotations
 
 import sys
+import os
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+os.environ.setdefault("POSTGRES_DATABASE_URL", "postgresql+psycopg://collection-only")
+for _key in (
+    "DART_API_KEY", "KIS_APP_KEY", "KIS_APP_SECRET", "KIS_ACCOUNT_NO",
+    "TELEGRAM_API_ID", "TELEGRAM_API_HASH", "TELEGRAM_PHONE", "PUBLIC_DATA_API_KEY",
+):
+    os.environ.setdefault(_key, "collection-only")
 
 import scheduler  # noqa: E402  (선점 캐시 — 수집 순서와 무관하게 런타임 모듈 고정)
 

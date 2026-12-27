@@ -7,11 +7,15 @@ FnGuide → financial_data 무결성 동기화 + stock_collection_config 구축
   python3 scripts/fnguide_integrity_sync.py --all      # large_discrepancy 포함 전체
 """
 from db_compat import connect_primary_db
+from write_protection import safe_update
 import sqlite3
 import json
+from write_protection import safe_collector_update
 import sys
 import argparse
+import data_write_gate
 from datetime import datetime
+from basis_policy import holding_company_preferred_report_type
 
 DRY_RUN = "--dry-run" in sys.argv
 ALL_MODE = "--all" in sys.argv
@@ -149,10 +153,19 @@ for a in unit_errors:
                 if snap[field] is not None and field in affected_fields:
                     updates[field] = snap[field]
             if updates:
-                set_clause = ", ".join(f"{k}=?" for k in updates)
-                vals = list(updates.values()) + [db_row["id"]]
-                if not DRY_RUN:
-                    conn.execute(f"UPDATE financial_data SET {set_clause} WHERE id=?", vals)
+                if data_write_gate.fnguide_gate_enabled():
+                    for field, value in list(updates.items()):
+                        ok, _, reason = data_write_gate.gate_financial_row(conn, {
+                            "stock_code": code, "year": year, "quarter": 0, "is_annual": 1,
+                            "report_type": db_row["report_type"] or "CFS", "data_source": "fnguide",
+                            field: value}, enforce_fnguide=True)
+                        if not ok:
+                            data_write_gate.record_fnguide_reject("scripts/fnguide_integrity_sync.py", {"stock_code": code, "year": year, "quarter": 0, "report_type": db_row["report_type"] or "CFS", field: value}, field, None, reason)
+                            print(f"  [{code}] {year} {field} gate reject: {reason}")
+                            updates.pop(field, None)
+                if updates:
+                    if not DRY_RUN:
+                        safe_update(conn, "financial_data", db_row["id"], updates)
                 print(f"  [{code}] {year} FnGuide 값으로 수정: {updates}")
                 unit_fixed += 1
         else:
@@ -163,10 +176,8 @@ for a in unit_errors:
                 if v is not None and abs(v) > 0:
                     updates[field] = v * multiplier
             if updates:
-                set_clause = ", ".join(f"{k}=?" for k in updates)
-                vals = list(updates.values()) + [db_row["id"]]
                 if not DRY_RUN:
-                    conn.execute(f"UPDATE financial_data SET {set_clause} WHERE id=?", vals)
+                    safe_update(conn, "financial_data", db_row["id"], updates)
                 print(f"  [{code}] {year} ×{multiplier} 수정: {updates}")
                 unit_fixed += 1
 
@@ -233,10 +244,7 @@ for a in mislabeled:
 
         if correct_snap and correct_type != db_row["report_type"]:
             if not DRY_RUN:
-                conn.execute(
-                    "UPDATE financial_data SET report_type=? WHERE id=?",
-                    (correct_type, db_row["id"])
-                )
+                safe_collector_update(conn, "financial_data", db_row["id"], {"report_type": correct_type})
             print(f"  [{code}] {year} report_type {db_row['report_type']} → {correct_type}")
             cfs_fixed += 1
 
@@ -296,10 +304,8 @@ if ALL_MODE:
                 updates[field] = snap[col_map[field]]
 
         if updates:
-            set_clause = ", ".join(f"{k}=?" for k in updates)
-            vals = list(updates.values()) + [db_row["id"]]
             if not DRY_RUN:
-                conn.execute(f"UPDATE financial_data SET {set_clause} WHERE id=?", vals)
+                safe_collector_update(conn, "financial_data", db_row["id"], updates)
             print(f"  [{code}] {year} FnGuide 덮어쓰기: {list(updates.keys())}")
             disc_fixed += 1
             if not DRY_RUN:
@@ -321,11 +327,17 @@ holding_cos = conn.execute("""
     WHERE anomaly_type='holding_company' AND is_resolved=0
 """).fetchall()
 
-print(f"\n[HOLDING_CO] {len(holding_cos)}건 → OFS 우선 config 등록")
+print(f"\n[HOLDING_CO] {len(holding_cos)}건 → filing-level basis confirmation required")
 if not DRY_RUN:
     for row in holding_cos:
-        upsert_config(row["stock_code"], "preferred_report_type", "OFS",
-                      "지주사: 연결보다 별도재무제표가 실체 반영")
+        # A holding-company anomaly is not proof that this period is separate-only.
+        # Do not write OFS until a DART filing check explicitly confirms it.
+        basis = holding_company_preferred_report_type(
+            cfs_confirmed=False, separate_only_confirmed=False
+        )
+        if basis:
+            upsert_config(row["stock_code"], "preferred_report_type", basis,
+                          "DART filing-level separate-only confirmation")
     conn.commit()
 
 

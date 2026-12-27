@@ -160,7 +160,7 @@ def followup_dilution(conn, dart, limit: int = 30) -> dict:
     cur = conn.cursor()
     cur.execute("""
         SELECT id, stock_code, current_shares, shares_to_issue, issue_amount, conversion_price, dilution_pct, disclosed_at
-        FROM dilution_events
+        FROM dilution_events_current
         WHERE dilution_pct > 1000 OR current_shares BETWEEN 1900 AND 2100 OR shares_to_issue BETWEEN 1900 AND 2100
         LIMIT %s
     """, (limit,))

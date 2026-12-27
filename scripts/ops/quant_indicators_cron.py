@@ -161,12 +161,43 @@ def _upsert_dict(conn: sqlite3.Connection, S, mapping: dict) -> dict:
     return counts
 
 
+def _upsert_fresh_batch(S, key_rows: dict[str, list[dict]], counts: dict) -> None:
+    """Upsert one post-network batch using a fresh connection."""
+    conn = _open_db()
+    try:
+        for key, rows in key_rows.items():
+            counts[key] = _upsert(conn, S, key, rows)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _upsert_fresh_series(S, key: str, rows, counts: dict) -> None:
+    """Upsert one post-network series using a fresh connection."""
+    conn = _open_db()
+    try:
+        counts[key] = _upsert(conn, S, key, rows)
+        conn.commit()
+    finally:
+        conn.close()
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 # DAILY — 매일 19:30, ~2분
 # ═══════════════════════════════════════════════════════════════════════════
 def run_daily():
     log.info("=== DAILY 수집 시작 ===")
     conn = _open_db()
+    try:
+        _run_daily_body(conn)
+    finally:
+        try:
+            conn.close()                # 본문이 이미 닫았을 수 있다(중복 close 무해)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _run_daily_body(conn):
     S = _import_sync()
     S.init_tables(conn)
     S.seed_catalog(conn)
@@ -207,19 +238,31 @@ def run_daily():
         for key, rows in global_macro_rows.items():
             counts[key] = _upsert(conn, S, key, rows)
 
-    # 4. DART 카지노 공시 (최신 공시만 갱신)
-    casino_rows = _safe("DART 카지노", S.collect_dart_casino_monthly, conn)
+    # 여기까지는 DB 파생 단계. 아래 네트워크 수집(수 분)이 끝나면 이 연결은 서버가 끊을 수 있으므로,
+    # global_macro 결과 유무와 관계없이 항상 커밋 후 닫는다(2026-11-21: 11-20 19:35 실행이 닫힌/끊긴 연결에 commit 해서 실패).
+    conn.commit()
+    conn.close()
+
+    # 4. DART 카지노 공시 (최신 공시만 갱신) — 네트워크 수집은 자체 연결을 쓰고, 저장은 새 연결로
+    casino_conn = _open_db()
+    try:
+        casino_rows = _safe("DART 카지노", S.collect_dart_casino_monthly, casino_conn)
+    finally:
+        casino_conn.close()
     if casino_rows:
-        for k in ["epic:9:18", "epic:9:20", "epic:9:21", "epic:9:22",
-                  "epic:9:23", "epic:9:25", "epic:9:35", "epic:9:36", "epic:9:38"]:
-            counts[k] = _upsert(conn, S, k, casino_rows.get(k, []))
+        _upsert_fresh_batch(
+            S,
+            {k: casino_rows.get(k, []) for k in [
+                "epic:9:18", "epic:9:20", "epic:9:21", "epic:9:22",
+                "epic:9:23", "epic:9:25", "epic:9:35", "epic:9:36", "epic:9:38"
+            ]},
+            counts,
+        )
 
     # 5. 파라다이스 Monthly IR Pack — 세그먼트별 월별 드롭액
     paradise_segment_rows = _safe("파라다이스 세그먼트 드롭액", S.collect_paradise_segment_drop_from_ir_excel)
-    counts["epic:9:24"] = _upsert(conn, S, "epic:9:24", paradise_segment_rows)
+    _upsert_fresh_series(S, "epic:9:24", paradise_segment_rows, counts)
 
-    conn.commit()
-    conn.close()
     log.info(f"=== DAILY 완료 === {counts}")
 
 

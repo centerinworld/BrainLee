@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 from datetime import datetime
 from pathlib import Path
@@ -148,6 +149,21 @@ def register_artifact(
     details: dict,
     db_path: Path | str = DB_PATH,
 ) -> dict:
+    sink = os.environ.get("BT_FILE_SINK_DIR")
+    if sink:
+        target = Path(sink)
+        target.mkdir(parents=True, exist_ok=True)
+        details_json = json.dumps(details, sort_keys=True, ensure_ascii=False, default=str)
+        artifact_hash = hashlib.sha256(details_json.encode()).hexdigest()[:16]
+        safe_type = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in artifact_type)
+        (target / f"artifact_{run_hash}_{safe_type}.json").write_text(
+            json.dumps({
+                "run_hash": run_hash, "artifact_type": artifact_type,
+                "passed": bool(passed), "details": details,
+                "artifact_hash": artifact_hash, "file_sink_only": True,
+            }, ensure_ascii=False, indent=2, default=str) + "\n"
+        )
+        return {"artifact_type": artifact_type, "passed": bool(passed), "artifact_hash": artifact_hash}
     conn = (
         connect_primary_db(timeout=60)
         if IS_POSTGRES and Path(db_path) == DB_PATH

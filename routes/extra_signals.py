@@ -11,12 +11,22 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from fastapi import APIRouter
 from pathlib import Path
+from endpoint_swr_cache import (
+    BoundedTTLMap,
+    SWR_CACHE_MAX_BYTES,
+    SWR_CACHE_MAX_ENTRIES,
+    SWR_CACHE_MAX_ENTRY_BYTES,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
 # 종목별 extra_signals 3분 TTL 캐시
-_EXTRA_SIGNALS_CACHE: dict[str, tuple[float, dict]] = {}
+_EXTRA_SIGNALS_CACHE = BoundedTTLMap(
+    max_entries=SWR_CACHE_MAX_ENTRIES,
+    max_bytes=SWR_CACHE_MAX_BYTES,
+    max_entry_bytes=SWR_CACHE_MAX_ENTRY_BYTES,
+)
 _EXTRA_SIGNALS_TTL = 180
 
 MAIN_DB = str(Path(__file__).resolve().parent.parent / "stock.db")

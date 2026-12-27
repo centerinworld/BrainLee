@@ -22,6 +22,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from db_utils import connect_stock_db
+from scripts.dilution_event_relation import ensure_current_view
 from collectors.dart_backlog_collector import _fetch_document_with_key_rotation
 
 logger = logging.getLogger(__name__)
@@ -73,7 +74,12 @@ def _ensure_table() -> None:
                 dilution_pct REAL,
                 report_nm TEXT,
                 data_source TEXT DEFAULT 'dart_dilution',
-                collected_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                collected_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                issue_key TEXT,
+                original_rcept_no TEXT,
+                superseded_by TEXT,
+                is_current INTEGER NOT NULL DEFAULT 1,
+                supersede_reason TEXT
             )
             """
         )
@@ -82,6 +88,18 @@ def _ensure_table() -> None:
             conn.execute("ALTER TABLE dilution_events ADD COLUMN put_option_date TEXT")
         except Exception:
             pass
+        for ddl in (
+            "ALTER TABLE dilution_events ADD COLUMN issue_key TEXT",
+            "ALTER TABLE dilution_events ADD COLUMN original_rcept_no TEXT",
+            "ALTER TABLE dilution_events ADD COLUMN superseded_by TEXT",
+            "ALTER TABLE dilution_events ADD COLUMN is_current INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE dilution_events ADD COLUMN supersede_reason TEXT",
+        ):
+            try:
+                conn.execute(ddl)
+            except Exception:
+                pass
+        ensure_current_view(conn)
 
         conn.execute(
             """

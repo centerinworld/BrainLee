@@ -141,6 +141,8 @@ export function installApiTokenFetch() {
     const sent = readToken();
     const res = await original(...withToken(input, init, sent));
     if (!(await needsToken(res))) return res;
+    // 2026-10-17: 화면 뒤에서 도는 보조 요청(예: 미국 종목 데이터 보완)은 관리자 토큰이 없으면 조용히 실패한다 — 일반 방문자에게 토큰 창 금지.
+    if (init && init.silentAuth) return res;
     if (sent) writeToken('');
     const token = await askToken(Boolean(sent));
     if (!token) return res;

@@ -15,6 +15,8 @@ from typing import Optional, Dict, List, Tuple
 from backtest_common import (
     _load_jump_aligned_corp_factors,
     _rebase_positions_for_corp_actions,
+    _tx_cost,
+    common_net_profit,
     SignalEvidenceLedger,
     evidence_aggregate,
     DB_PATH,
@@ -24,6 +26,69 @@ from backtest_common import (
     logger,
     sqlite3,
 )
+
+
+def _buy_quantity(price: float, budget: float, buy_cost_rate: float) -> Tuple[int, float]:
+    """Return integer shares and the cash outflow (price + buy fee/slippage).
+
+    The strategy's fixed slot is a *budget*, not a share count.  Sizing from
+    the all-in unit cost keeps every entry inside the slot and leaves the cash
+    ledger non-negative even after the shared buy-side cost is charged.
+    """
+    if price <= 0 or budget <= 0:
+        return 0, 0.0
+    unit_cost = float(price) * (1.0 + max(float(buy_cost_rate or 0.0), 0.0))
+    if unit_cost <= 0:
+        return 0, 0.0
+    qty = int(math.floor((float(budget) + 1e-9) / unit_cost))
+    while qty > 0 and qty * unit_cost > float(budget) + 1e-6:
+        qty -= 1
+    return qty, round(qty * unit_cost, 2)
+
+
+def _integer_rebased_qty(qty, code: str, day: str) -> int:
+    """Normalise a corporate-action rebased quantity or refuse fractional shares."""
+    qty_float = float(qty)
+    qty_int = int(round(qty_float))
+    if abs(qty_float - qty_int) > 1e-9:
+        raise RuntimeError(
+            "high_profit_compound corporate-action rebase produced a fractional "
+            f"share quantity for {code} on {day}: {qty!r}"
+        )
+    return qty_int
+
+
+def _settle_exit(entry_price: float, exit_price: float, qty: float,
+                 mkt_cap_억: float, trade_date: str,
+                 invested: float | None = None,
+                 sell_qty: float | None = None,
+                 execution_stats: dict | None = None) -> Tuple[float, int, float]:
+    """Settle a full or partial exit through the shared cost model.
+
+    Returns ``(cash_return, net_pnl, net_pct)``.  ``cash_return`` is the amount
+    added back to the ledger; for a full exit it is exactly ``invested +
+    net_pnl`` so the final cash reconciliation stays exact.  HPC currently has
+    no partial-exit signal; ``sell_qty`` exists so the shared accounting can be
+    exercised without inventing a new strategy rule.
+    """
+    qty = float(qty)
+    if qty <= 0:
+        return 0.0, 0, 0.0
+    sell_qty = qty if sell_qty is None else max(0.0, min(float(sell_qty), qty))
+    if sell_qty <= 0:
+        return 0.0, 0, 0.0
+    stats = {} if execution_stats is None else execution_stats
+    net, net_pct = common_net_profit(
+        float(entry_price), float(exit_price), sell_qty,
+        float(mkt_cap_억), trade_date, True, stats,
+    )
+    if invested is None:
+        buy_rate = _tx_cost(float(mkt_cap_억), trade_date)[0]
+        invested_portion = float(entry_price) * sell_qty * (1.0 + buy_rate)
+    else:
+        invested_portion = float(invested) * (sell_qty / qty)
+    return round(invested_portion + net, 2), int(net), float(net_pct)
+
 
 def run_backtest_high_profit_compound(
     start_date: str,
@@ -46,23 +111,32 @@ def run_backtest_high_profit_compound(
     진입: ①임원매수(180일) ②IT·의료·경기소비재·산업재 ③MA20 위(반등 확인) ④거래대금20억+ ⑤계약or수주잔고
     매도(데이터 기반): Trail-35%(이익10%+후)/이익100%+시Trail-40% / 손절-15% / 만료400일
     ※ 익절라인 없음 — 실제 3배 종목은 25배까지 가므로 Trail로만 청산
+
+    Execution/cost contract (2026-11-17): integer shares, a non-negative cash
+    ledger, next-open fills, and ``backtest_common.common_net_profit`` on every
+    realised exit.  Market cap is still the current ``stock_universe`` value,
+    not as-of/PIT, so this remains a research/legacy strategy until a separate
+    PIT-market-cap migration and risk-metric run are approved.
     """
     import uuid as _uuid
     rid = run_id or str(_uuid.uuid4())[:8]
     run_name = run_name or f"[V13] {start_date[:7]}~{end_date[:7]}"
 
-    # 2026-07-18: 이 엔진도 V4와 동일하게 run_spec 기록이 전혀 없어(_record_run_spec 미호출)
-    # trg_backtest_done_requires_spec 트리거에 항상 막혀 완료되지 못하던 버그 — 연속운영
-    # 실측 시도 중 발견. 실제로는 정수주식이 아닌 금액모델(per_stock 고정배분)이라
-    # "레거시" 등급으로 정직하게 기록.
+    # 2026-07-18: run_spec 누락으로 done 전이가 막히던 버그를 고친 기록.
+    # 2026-11-17: 금액모델(per_stock 고정손익)에서 정수주식·현금원장·공통비용
+    # 엔진으로 바뀌었으므로 engine_version을 새로 발급한다. 과거 run은 다른
+    # 방법론이므로 덮어쓰거나 재해석하지 않는다.
     _record_run_spec(
-        rid, "high_profit_compound", "v13_legacy_money_model",
+        rid, "high_profit_compound", "v13_int_qty_cost_v1",
         {"per_stock": per_stock, "max_positions": max_positions, "stop": stop,
          "trail": trail, "trail_big": trail_big, "tp": tp, "max_hold": max_hold,
-         "start": start_date, "end": end_date},
+         "start": start_date, "end": end_date,
+         "integer_shares": True, "cash_ledger": True,
+         "cost_model": "common_net_profit"},
         signal_timing="close_D", execution_timing="next_open",
         market_cap_mode="current", allocation_rule="fixed_slot",
         universe_version="stock_universe_current",
+        fee_model="common_net_profit:fee0.015%+tax_by_year+slip_tier",
     )
 
     conn = sqlite3.connect(DB_PATH, timeout=120)
@@ -81,8 +155,11 @@ def run_backtest_high_profit_compound(
     warmup_start = (datetime.strptime(start_date, '%Y-%m-%d') - timedelta(days=280)).strftime('%Y-%m-%d')
 
     # 전체 거래일 목록
-    all_dates = [r[0] for r in conn.execute(
-        "SELECT DISTINCT substr(date,1,10) FROM price_history WHERE substr(date,1,10) BETWEEN ? AND ? ORDER BY 1",
+    # Keep the indexed date predicate sargable.  Applying substr(date, …) to
+    # every row forced a full-table scan and made this research-only strategy
+    # exceed the probe timeout before any signal work began.
+    all_dates = [str(r[0])[:10] for r in conn.execute(
+        "SELECT DISTINCT date FROM price_history WHERE date>=? AND date<=? ORDER BY date",
         (warmup_start, end_date)
     ).fetchall()]
     sim_dates = [d for d in all_dates if d >= start_date]
@@ -91,7 +168,8 @@ def run_backtest_high_profit_compound(
 
     # KOSPI MA60 사전 계산 (하락장 진입 금지 필터)
     _kospi_rows = conn.execute(
-        "SELECT date, close FROM price_history WHERE stock_code='^KS11' AND close>0 ORDER BY date"
+        "SELECT date, close FROM price_history WHERE stock_code='^KS11' AND date>=? AND date<=? AND close>0 ORDER BY date",
+        (warmup_start, end_date)
     ).fetchall()
     _k_dates_v13  = [r[0] for r in _kospi_rows]
     _k_prices_v13 = [float(r[1]) for r in _kospi_rows]
@@ -216,19 +294,40 @@ def run_backtest_high_profit_compound(
     def _catalyst_codes_as_of(as_of: str) -> set:
         return {code for code, avail in _catalyst_events if avail <= as_of}
 
-    # 섹터 필터
-    sector_codes = {r[0] for r in conn.execute(
-        f"SELECT stock_code FROM stock_universe WHERE sector_large IN ({sector_ph})"
-        " AND market IN ('KOSPI','KOSDAQ','유가증권','코스닥')"
-        " AND stock_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'",
-        sectors
-    ).fetchall()}
+    # 섹터 필터 + 비용 모델 입력(시총).  시총이 없거나 0인 후보는 아래에서
+    # 진입을 거부한다(fail-closed) — 비용 없는 결과를 조용히 만들지 않는다.
+    try:
+        _universe_rows = conn.execute(
+            f"SELECT stock_code, market_cap FROM stock_universe WHERE sector_large IN ({sector_ph})"
+            " AND market IN ('KOSPI','KOSDAQ','유가증권','코스닥')"
+            " AND stock_code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'",
+            sectors
+        ).fetchall()
+    except Exception as _exc:
+        raise RuntimeError(
+            "high_profit_compound requires stock_universe.market_cap for the shared cost model"
+        ) from _exc
+    sector_codes = {str(r[0]) for r in _universe_rows}
+    _mkt_cap_by_code: Dict[str, float] = {}
+    for _r in _universe_rows:
+        try:
+            _mc = float(_r[1])
+        except (TypeError, ValueError):
+            _mc = 0.0
+        if _mc > 0:
+            _mkt_cap_by_code[str(_r[0])] = _mc
 
     # 포지션 관리
-    holdings: dict = {}   # code → {entry, peak, entry_date}
+    holdings: dict = {}   # code → {entry, peak, entry_date, qty, invested, mkt_cap_억}
     trades: list = []
     capital = per_stock * max_positions
     cash = capital
+    min_cash = capital
+    cost_input_stats = {
+        "market_cap_missing": 0,
+        "affordability_rejections": 0,
+        "realized_exits": 0,
+    }
 
     def _close_as_of(code: str, date: str) -> float:
         r = conn.execute(
@@ -236,15 +335,6 @@ def run_backtest_high_profit_compound(
             (code, date)
         ).fetchone()
         return float(r[0]) if r else 0.0
-
-    def _ma_as_of(code: str, date: str, n: int) -> float:
-        rows = conn.execute(
-            "SELECT close FROM price_history WHERE stock_code=? AND date<=? AND close>0 ORDER BY date DESC LIMIT ?",
-            (code, date, n)
-        ).fetchall()
-        if len(rows) < n:
-            return 0.0
-        return sum(r[0] for r in rows) / n
 
     _insider_cache: dict = {}
     _catalyst_cache: set = set()
@@ -263,7 +353,10 @@ def run_backtest_high_profit_compound(
     _ca_factors = _load_jump_aligned_corp_factors(conn, list(sector_codes))
     _ca_prev_day = None
     for date_idx, date in enumerate(sim_dates):
-        _rebase_positions_for_corp_actions(_ca_factors, holdings, _ca_prev_day, date, ('entry', 'peak'), None)
+        _rebase_positions_for_corp_actions(_ca_factors, holdings, _ca_prev_day, date, ('entry', 'peak'), 'qty')
+        for _code, _h in holdings.items():
+            if _h.get("qty") is not None:
+                _h["qty"] = _integer_rebased_qty(_h["qty"], _code, date)
         _ca_prev_day = date
         # 임원매수 코드 (7일마다 갱신)
         if date_idx % 7 == 0 or not _insider_cache:
@@ -304,13 +397,26 @@ def run_backtest_high_profit_compound(
                 fill = _open_on(code, sell_date)
                 if fill <= 0:
                     continue
-                realized_pnl = (fill - h["entry"]) / h["entry"]
-                pnl_abs = round(per_stock * realized_pnl)
-                trades.append({"code": code, "buy_date": h["entry_date"], "sell_date": sell_date,
-                                "signal_date": date, "entry": h["entry"], "exit": fill,
-                                "pnl_pct": round(realized_pnl * 100, 2),
-                                "reason": reason, "pnl": pnl_abs})
-                cash += per_stock + pnl_abs
+                _trade_cost_stats: dict = {}
+                _cash_return, pnl_abs, pnl_pct = _settle_exit(
+                    h["entry"], fill, h["qty"], h["mkt_cap_억"], sell_date,
+                    invested=h["invested"], execution_stats=_trade_cost_stats,
+                )
+                cash += _cash_return
+                min_cash = min(min_cash, cash)
+                trades.append({
+                    "code": code, "buy_date": h["entry_date"], "sell_date": sell_date,
+                    "signal_date": date, "entry": h["entry"], "exit": fill,
+                    "qty": h["qty"],
+                    "gross_pnl": round((fill - h["entry"]) * h["qty"]),
+                    "costs": round(_trade_cost_stats.get("costs", 0.0)),
+                    "fees": round(_trade_cost_stats.get("fees", 0.0)),
+                    "tax": round(_trade_cost_stats.get("tax", 0.0)),
+                    "slippage": round(_trade_cost_stats.get("slippage", 0.0)),
+                    "pnl_pct": pnl_pct,
+                    "reason": reason, "pnl": pnl_abs,
+                })
+                cost_input_stats["realized_exits"] += 1
                 del holdings[code]
 
         # ── 매수 후보 탐색 ──
@@ -322,65 +428,81 @@ def run_backtest_high_profit_compound(
         if not buy_universe:
             continue
 
-        # 가격 조건 평가
-        ph = ",".join("?" * len(buy_universe))
-        # 데이터 기반 진입 조건:
-        # - MA20 위(반등 확인): 3배 달성 종목 avg vs_ma20=102.7% vs 손실 avg=98.4%
-        # - 52주 저점 대비 30%+ 반등: 저점에서 어느정도 올라온 종목(너무 초기 X)
-        # - 거래대금 20억+: 유동성 확보
-        # - 52주 고점 80% 조건 제거: 데이터에서 고점근처 vs 낙폭과대 3배달성률 차이없음
-        cands = conn.execute(
-            f"""SELECT p.stock_code,
-                       MAX(CASE WHEN rn=1 THEN p.close END) AS close,
-                       AVG(CASE WHEN rn<=20 THEN p.close END) AS ma20,
-                       MIN(CASE WHEN rn<=252 THEN p.close END) AS low52,
-                       AVG(CASE WHEN rn<=20 THEN COALESCE(NULLIF(p.trade_amount,0), p.close*p.volume) END) AS avg_ta20
-                FROM (
-                    SELECT stock_code, close, volume, trade_amount,
-                           ROW_NUMBER() OVER (PARTITION BY stock_code ORDER BY date DESC) AS rn
-                    FROM price_history
-                    WHERE stock_code IN ({ph}) AND date<=? AND close>0
-                ) p
-                WHERE rn<=252
-                GROUP BY p.stock_code
-                HAVING COUNT(*)>=60
-                   AND MAX(CASE WHEN rn=1 THEN p.close END) >= AVG(CASE WHEN rn<=20 THEN p.close END)
-                   AND MAX(CASE WHEN rn=1 THEN p.close END) >= MIN(CASE WHEN rn<=252 THEN p.close END) * 1.20
-                   AND MAX(CASE WHEN rn=1 THEN p.volume END) >= AVG(CASE WHEN rn<=20 THEN p.volume END) * 1.3
-                   AND AVG(CASE WHEN rn<=20 THEN COALESCE(NULLIF(p.trade_amount,0), p.close*p.volume) END)
-                       >= ?
-                ORDER BY AVG(CASE WHEN rn<=20 THEN COALESCE(NULLIF(p.trade_amount,0), p.close*p.volume) END) DESC""",
-            list(buy_universe) + [date, min_turnover_m * 1e8]
-        ).fetchall()
-
-        # KOSPI 필터: MA60 미만이면 신규진입 금지 (지속 약세장 차단)
-        # 실험결과: MA60 avg6=17.3% >> MA120×0.82 baseline avg6=10.2%
-        #           MA120×0.90=5.1%, MA20>=MA60(종목)=-69.5%하락 → MA60 KOSPI가 최적
+        # KOSPI 필터는 후보 가격 집계보다 먼저 적용한다. 약세장에서는 신규진입을
+        # 전부 금지하므로 후보별 252일 조회를 수행할 이유가 없다(전략 의미 동일).
         kospi_k = _k_price_v13(date)
         ki_v13 = _k_idx_v13.get(date)
         if ki_v13 is None:
             for d in reversed(_k_dates_v13):
-                if d <= date: ki_v13 = _k_idx_v13[d]; break
+                if d <= date:
+                    ki_v13 = _k_idx_v13[d]
+                    break
         kospi_ma60_v13 = (sum(_k_prices_v13[max(0, ki_v13-59):ki_v13+1]) / 60
                           if ki_v13 is not None and ki_v13 >= 60 else None)
         if kospi_ma60_v13 is not None and kospi_k < kospi_ma60_v13:
             continue  # KOSPI < MA60: 약세장 신규진입 금지
 
+        # 데이터 기반 진입 조건:
+        # - MA20 위(반등 확인): 3배 달성 종목 avg vs_ma20=102.7% vs 손실 avg=98.4%
+        # - 52주 저점 대비 30%+ 반등: 저점에서 어느정도 올라온 종목(너무 초기 X)
+        # - 거래대금 20억+: 유동성 확보
+        # - 52주 고점 80% 조건 제거: 데이터에서 고점근처 vs 낙폭과대 3배달성률 차이없음
+        # 후보별로 복합 인덱스를 타는 단일 종목 조회를 수행한다. 기존의 전체
+        # IN-list 윈도 함수는 매일 후보 전체를 정렬해 대형 임시 결과를 만들었고,
+        # 90초 probe 제한에서 연결이 끊기는 원인이 됐다. 최근 252개를 Python에서
+        # 집계하면 조건과 정렬 결과는 동일하다.
+        cands = []
+        turnover_floor = min_turnover_m * 1e8
+        for code in buy_universe:
+            rows = conn.execute(
+                """SELECT close, volume, trade_amount
+                   FROM price_history
+                   WHERE stock_code=? AND date<=? AND close>0
+                   ORDER BY date DESC LIMIT 252""",
+                (code, date),
+            ).fetchall()
+            if len(rows) < 60:
+                continue
+            recent20 = rows[:20]
+            close = float(rows[0][0])
+            ma20 = sum(float(r[0]) for r in recent20) / len(recent20)
+            low52 = min(float(r[0]) for r in rows)
+            latest_volume = float(rows[0][1] or 0)
+            avg_volume20 = sum(float(r[1] or 0) for r in recent20) / len(recent20)
+            avg_ta20 = sum(float(r[2]) if r[2] not in (None, 0) else float(r[0]) * float(r[1] or 0)
+                           for r in recent20) / len(recent20)
+            if (close >= ma20 and close >= low52 * 1.20
+                    and latest_volume >= avg_volume20 * 1.3
+                    and avg_ta20 >= turnover_floor):
+                cands.append((code, avg_ta20))
+        # Deterministic tie-break: identical turnover must not depend on set
+        # iteration order, otherwise the same fixture can serialize different
+        # trades across processes.
+        cands.sort(key=lambda row: (-row[1], row[0]))
+
         slots = max_positions - len(holdings)
         entry_date = _next_trade_date(date_idx)
         if not entry_date:
             continue
-        for row in cands[:slots]:
-            code = row[0]
+        for code, _avg_ta20 in cands[:slots]:
             entry_price = _open_on(code, entry_date)
             if entry_price <= 0:
                 continue
-            if cash < per_stock * 0.95:
-                break
+            _mkt_cap = _mkt_cap_by_code.get(code)
+            if not _mkt_cap or _mkt_cap <= 0:
+                cost_input_stats["market_cap_missing"] += 1
+                continue
+            _buy_rate, _ = _tx_cost(_mkt_cap, entry_date)
+            qty, cash_out = _buy_quantity(entry_price, min(per_stock, cash), _buy_rate)
+            if qty <= 0 or cash_out > cash + 1e-6:
+                cost_input_stats["affordability_rejections"] += 1
+                continue
+            cash -= cash_out
+            min_cash = min(min_cash, cash)
             holdings[code] = {"entry": entry_price, "peak": entry_price, "entry_date": entry_date,
-                              "signal_date": date}
+                              "signal_date": date, "qty": qty, "invested": cash_out,
+                              "mkt_cap_억": _mkt_cap}
             _note_evidence(code, date)
-            cash -= per_stock
 
     # 기간 종료 처리
     # 2026-09-23 수정: 이전엔 _close_as_of(date<=end_date로 가장 최근 종가를 그냥
@@ -407,21 +529,45 @@ def run_backtest_high_profit_compound(
         _prices = [float(r[1]) for r in _rows]
         _idx_map = {d: i for i, d in enumerate(_dates)}
         curr, _reason = _final_liquidation_quote_for_code(conn, code, _last_trading_day, _idx_map, _prices)
-        pnl = (curr - h["entry"]) / h["entry"]
-        pnl_abs = round(per_stock * pnl)
-        trades.append({"code": code, "buy_date": h["entry_date"], "sell_date": end_date,
-                       "entry": h["entry"], "exit": curr, "pnl_pct": round(pnl * 100, 2),
-                       "reason": "end" if curr > 0 else _reason, "pnl": pnl_abs})
+        _trade_cost_stats: dict = {}
+        _cash_return, pnl_abs, pnl_pct = _settle_exit(
+            h["entry"], curr, h["qty"], h["mkt_cap_억"], _last_trading_day,
+            invested=h["invested"], execution_stats=_trade_cost_stats,
+        )
+        cash += _cash_return
+        min_cash = min(min_cash, cash)
+        trades.append({
+            # Use the actual forced-liquidation trading day, not a calendar
+            # end date that can fall on a weekend/holiday in another tax year.
+            "code": code, "buy_date": h["entry_date"], "sell_date": _last_trading_day,
+            "entry": h["entry"], "exit": curr, "qty": h["qty"],
+            "gross_pnl": round((curr - h["entry"]) * h["qty"]),
+            "costs": round(_trade_cost_stats.get("costs", 0.0)),
+            "fees": round(_trade_cost_stats.get("fees", 0.0)),
+            "tax": round(_trade_cost_stats.get("tax", 0.0)),
+            "slippage": round(_trade_cost_stats.get("slippage", 0.0)),
+            "pnl_pct": pnl_pct,
+            "reason": "end" if curr > 0 else _reason, "pnl": pnl_abs,
+        })
+        cost_input_stats["realized_exits"] += 1
 
     # 수익률 계산
     total_pnl = sum(t["pnl"] for t in trades)
+    final_cash = round(cash)
+    if abs(final_cash - (capital + total_pnl)) > max(1.0, float(len(trades))):
+        raise RuntimeError(
+            "high_profit_compound cash reconciliation failed: "
+            f"cash={final_cash} expected={capital + total_pnl}"
+        )
     total_ret = round(total_pnl / capital * 100, 2) if capital > 0 else 0.0
     profit_cnt = sum(1 for t in trades if t["pnl"] > 0)
     win_rate = round(profit_cnt / len(trades) * 100, 1) if trades else 0.0
     avg_ret = round(sum(t["pnl_pct"] for t in trades) / len(trades), 2) if trades else 0.0
 
     summary = (f"[V13고수익집중] {start_date[:7]}~{end_date[:7]} "
-               f"수익률={total_ret:+.1f}% 승률={win_rate:.0f}% 거래={len(trades)}건 avg={avg_ret:+.1f}%")
+               f"수익률={total_ret:+.1f}% 승률={win_rate:.0f}% 거래={len(trades)}건 avg={avg_ret:+.1f}% "
+               f"비용=공통 시총누락={cost_input_stats['market_cap_missing']} "
+               f"최소현금={min_cash:.0f}")
     logging.info(summary)
 
     conn.execute(
@@ -433,13 +579,13 @@ def run_backtest_high_profit_compound(
          json.dumps(trades, ensure_ascii=False), summary, rid)
     )
     conn.commit()
-    # 2026-09-23 신규: execution_contract/cash_reconciliation 아티팩트가 이 전략만
-    # 한 번도 등록된 적이 없어 derive_status()가 영원히 legacy로 고정돼 있었다
-    # (golden_cross 등 6개 엔진에서 2026-07-14에 이미 고친 것과 동일 부류의 누락
-    # — 그때 이 파일은 이관 대상에서 빠졌다). final_cash는 `cash`가 기간종료
-    # 강제청산분을 반영 안 하므로 capital+total_pnl(모든 trades의 실현손익 합)로
-    # 직접 계산 — 다른 26개 전략과 동일하게 "최종현금=초기자본+총손익" 원칙.
-    _register_execution_artifacts(rid, capital, capital + total_pnl)
+    # execution_contract/cash_reconciliation 아티팩트는 정수주식·현금원장 엔진의
+    # 공통 계약이다. final_cash는 기간종료 강제청산까지 반영한 실제 원장 잔액이며,
+    # 위에서 capital+total_pnl과의 일치를 검증한 뒤 등록한다.
+    # Current market cap is a legacy research input, not as-of PIT.  Register
+    # the execution/cash artifacts only; claiming as-of coverage here would
+    # overstate the strategy's verification level.
+    _register_execution_artifacts(rid, capital, final_cash, asof_mktcap=False)
     evidence.persist(rid, trades)
     conn.close()
     return rid

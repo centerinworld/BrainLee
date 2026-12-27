@@ -22,7 +22,22 @@ def login_code_is_success(code: Any) -> bool:
 class CurrentKRXSession(collector.KRXSession):
     def _load_login_form(self, page):
         for attempt in range(5):
-            response = page.goto(collector.LOGIN_URL, wait_until="networkidle", timeout=30000)
+            # KRX keeps analytics/long-poll requests open. Waiting for
+            # networkidle can time out an otherwise usable login page and
+            # abort the entire daily collection before the PDF request starts.
+            try:
+                response = page.goto(
+                    collector.LOGIN_URL,
+                    wait_until="domcontentloaded",
+                    timeout=30000,
+                )
+            except Exception as exc:
+                response = None
+                LOG.warning(
+                    "KRX login page navigation timed out (attempt %s/5): %s",
+                    attempt + 1,
+                    exc,
+                )
             page.wait_for_timeout(1000)
             body = page.locator("body").inner_text()
             if response and response.status >= 400:
